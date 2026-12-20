@@ -1,0 +1,40 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+out/
+dist/
+*.exe
+*.app
+
+# External model weights, SoundFonts, and generated sessions
+models/
+*.gguf
+*.sf2
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.midifier
+
+# Golden parity blobs & local test outputs
+tests/golden/
+output/
+stems_out/
+
+# Python / uv
+.venv/
+python/.venv/
+python/.vendor/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
