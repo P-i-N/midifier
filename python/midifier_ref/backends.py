@@ -123,31 +123,85 @@ class DeFormerSeparator(ISeparatorBackend):
             ) from exc
 
         if checkpoint_path is None:
-            from huggingface_hub import hf_hub_download
+            local_cached = (
+                Path(__file__).resolve().parent.parent.parent
+                / "models"
+                / ".cache"
+                / "deformer"
+                / variant
+            )
+            if local_cached.is_file():
+                checkpoint_path = local_cached
+            else:
+                from huggingface_hub import hf_hub_download
 
-            checkpoint_path = hf_hub_download("facebook/DeFormer", variant)
+                checkpoint_path = hf_hub_download("facebook/DeFormer", variant)
 
         self._variant = Path(checkpoint_path).stem
         self._device = device
         model = load_model(str(checkpoint_path), device=device)
+        self._model = model.eval()
         self._separator = Separator(model)
 
     @property
     def id(self) -> str:
         return f"deformer:{self._variant}"
 
+    @torch.no_grad()
+    def _decode_single_window_low_mem(self, chunk_bcl: torch.Tensor) -> torch.Tensor:
+        """Bit-exact DeFormer forward pass decoding the 12 independent slots sequentially
+        instead of folding all 12 onto the batch dimension at once (reduces peak RAM/VRAM 12x).
+        """
+        m = self._model
+        b, _, length = chunk_bcl.shape
+        pad = m.cfg.stft_padding()
+        spec = m._stft(torch.nn.functional.pad(chunk_bcl, (0, pad)))
+        latent, levels = m._encode(spec)
+        slots = m.bottleneck(latent)  # [B, 12, Fr, T, C]
+
+        rev_levels = list(reversed(levels))
+        slot_wavs: list[torch.Tensor] = []
+        for k in range(m.n_slots):
+            xk = slots[:, k].permute(0, 3, 1, 2).contiguous()  # [B, C, Fr, T]
+            for fusion, upsample, (skip, sizes, sizes_in) in zip(m.fusions, m.upsamplers, rev_levels):
+                xk = fusion(xk, skip)
+                if hasattr(upsample, "slots"):
+                    xk = upsample.slots[k](xk, sizes, sizes_in)
+                else:
+                    xk = upsample(xk, sizes, sizes_in)
+            wk = m._istft(xk, b)[:, 0, :, :length]  # [B, 2, L]
+            slot_wavs.append(wk)
+        return torch.stack(slot_wavs, dim=1)  # [B, 12, 2, L]
+
     def separate(self, audio_stereo_44k: np.ndarray, sr: int = 44100) -> dict[StemKind, np.ndarray]:
         wav = audio_stereo_44k
         if wav.ndim == 1:
             wav = np.stack([wav, wav], axis=0)
+        if sr != self._model.cfg.sample_rate:
+            wav = resample_audio(wav, sr, self._model.cfg.sample_rate)
+
+        n_orig = wav.shape[1]
+        seg = self._model.cfg.segment_samples
         wav_t = torch.from_numpy(np.ascontiguousarray(wav, dtype=np.float32))
-        raw_stems = self._separator.separate(wav_t, sr)
+        padded = torch.nn.functional.pad(wav_t, (0, max(0, seg - n_orig)))
+        starts = self._separator._window_starts(padded.shape[-1])
+        weight = torch.hann_window(seg, periodic=True).clamp_min(1e-2)
+        acc = torch.zeros(self._model.n_slots, 2, padded.shape[-1], dtype=torch.float32)
+        norm = torch.zeros(padded.shape[-1], dtype=torch.float32)
+
+        for s in starts:
+            chunk = padded[:, s : s + seg].unsqueeze(0).to(self._device)
+            stems_chunk = self._decode_single_window_low_mem(chunk).squeeze(0).cpu()
+            acc[..., s : s + seg] += stems_chunk * weight
+            norm[s : s + seg] += weight
+
+        separated = (acc / norm.clamp_min(1e-8))[..., :n_orig]
         out: dict[StemKind, np.ndarray] = {}
-        for slug, tensor in raw_stems.items():
+        for idx, slug in enumerate(self._model.cfg.sources):
             if slug in SLUG_TO_STEM:
-                arr = tensor.detach().cpu().numpy().astype(np.float32) if torch.is_tensor(tensor) else np.asarray(tensor, dtype=np.float32)
-                if arr.ndim == 1:
-                    arr = np.stack([arr, arr], axis=0)
+                arr = separated[idx].numpy().astype(np.float32)
+                if sr != self._model.cfg.sample_rate:
+                    arr = resample_audio(arr, self._model.cfg.sample_rate, sr)
                 out[SLUG_TO_STEM[slug]] = np.ascontiguousarray(arr)
         return out
 
@@ -165,7 +219,14 @@ class BeatThisTracker(IBeatBackend):
             ) from exc
 
         self._ckpt = checkpoint
-        self._tracker = Audio2Beats(checkpoint_path=checkpoint, device=device, dbn=False)
+        local_cached = (
+            Path(__file__).resolve().parent.parent.parent
+            / "models"
+            / ".cache"
+            / f"beat_this_{checkpoint}.ckpt"
+        )
+        resolved_ckpt = str(local_cached) if local_cached.is_file() else checkpoint
+        self._tracker = Audio2Beats(checkpoint_path=resolved_ckpt, device=device, dbn=False)
 
     @property
     def id(self) -> str:
@@ -236,10 +297,17 @@ class BasicPitchOnnxBackend(IAmtBackend):
             inp = chunk[np.newaxis, :, np.newaxis].astype(np.float32)  # [1, 43844, 1]
             raw_outs = dict(zip(self._output_names, self._session.run(None, {self._input_name: inp}), strict=True))
 
-            # Match Basic Pitch output tensor names across ONNX export versions
-            contour = next(v for k, v in raw_outs.items() if "contour" in k or v.shape[-1] == 264)[0]
-            onset = next(v for k, v in raw_outs.items() if "onset" in k)[0]
-            note = next(v for k, v in raw_outs.items() if ("note" in k or "frame" in k) and v.shape[-1] == 88)[0]
+            # Match Basic Pitch output tensor names across ONNX export versions:
+            # Official nmp.onnx uses StatefulPartitionedCall:0 (contour [1,172,264]),
+            # StatefulPartitionedCall:1 (note/frame [1,172,88]), StatefulPartitionedCall:2 (onset [1,172,88]).
+            if "StatefulPartitionedCall:0" in raw_outs:
+                contour = raw_outs["StatefulPartitionedCall:0"][0]
+                note = raw_outs["StatefulPartitionedCall:1"][0]
+                onset = raw_outs["StatefulPartitionedCall:2"][0]
+            else:
+                contour = next(v for k, v in raw_outs.items() if "contour" in k or v.shape[-1] == 264)[0]
+                onset = next(v for k, v in raw_outs.items() if "onset" in k)[0]
+                note = next(v for k, v in raw_outs.items() if ("note" in k or "frame" in k) and v.shape[-1] == 88)[0]
 
             end_idx = note.shape[0] - trim if trim > 0 else note.shape[0]
             onset_chunks.append(onset[trim:end_idx])
@@ -288,21 +356,87 @@ class BasicPitchOnnxBackend(IAmtBackend):
         )
 
 
+class _AdtofSamePadWidthMaxPool(nn.Module):
+    def __init__(self, kernel_width: int = 3, stride_width: int = 3) -> None:
+        super().__init__()
+        self.kw = kernel_width
+        self.sw = stride_width
+        self.pool = nn.MaxPool2d(kernel_size=(1, kernel_width), stride=(1, stride_width))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        freq = x.shape[-1]
+        out_w = (freq + self.sw - 1) // self.sw
+        pad_needed = max(0, (out_w - 1) * self.sw + self.kw - freq)
+        pl = pad_needed // 2
+        pr = pad_needed - pl
+        if pl or pr:
+            x = torch.nn.functional.pad(x, (pl, pr, 0, 0))
+        return self.pool(x)
+
+
+class _AdtofFrameRnnModule(nn.Module):
+    """Pure-PyTorch ADTOF Frame_RNN (zero librosa/pretty_midi dependency)."""
+
+    def __init__(self, n_bins: int = 84) -> None:
+        super().__init__()
+        self.cnn_blocks = nn.ModuleList()
+        in_ch = 1
+        for filters in (32, 64):
+            self.cnn_blocks.append(
+                nn.Sequential(
+                    nn.Conv2d(in_ch, filters, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                    nn.BatchNorm2d(filters, eps=1e-3),
+                    nn.Conv2d(filters, filters, kernel_size=3, padding=1),
+                    nn.ReLU(),
+                    nn.BatchNorm2d(filters, eps=1e-3),
+                    _AdtofSamePadWidthMaxPool(3, 3),
+                    nn.Dropout2d(0.3),
+                )
+            )
+            in_ch = filters
+        f_out = ((n_bins + 2) // 3 + 2) // 3
+        rnn_in = 64 * f_out
+        self.gru_layers = nn.ModuleList([
+            nn.GRU(rnn_in if i == 0 else 120, 60, batch_first=True, bidirectional=True)
+            for i in range(3)
+        ])
+        self.output_layer = nn.Linear(120, 5)
+
+    def forward(self, x_btf: torch.Tensor) -> torch.Tensor:
+        b, t, _ = x_btf.shape
+        h = x_btf.unsqueeze(1)  # [B, 1, T, F]
+        for blk in self.cnn_blocks:
+            h = blk(h)
+        h = h.permute(0, 2, 3, 1).reshape(b, t, -1)  # TF channel-last flatten order!
+        for gru in self.gru_layers:
+            h, _ = gru(h)
+        return torch.sigmoid(self.output_layer(h))
+
+
 class AdtofPytorchBackend(IAmtBackend):
     """ADTOF Frame_RNN PyTorch drum transcription backend with stem-RMS velocity & cymbal/tom split."""
 
     def __init__(self, weights_path: str | Path | None = None, device: str = "cpu") -> None:
-        _ensure_vendor_on_path("ADTOF-pytorch")
         self._device = device
-        try:
-            import adtof_pytorch  # type: ignore[import-not-found]
-        except ImportError as exc:
-            raise RuntimeError(
-                "ADTOF-pytorch not found. Run `uv run scripts/prepare_models.py` first."
-            ) from exc
+        if weights_path is None:
+            candidates = [
+                VENDOR_DIR / "ADTOF-pytorch" / "src" / "adtof_pytorch" / "data" / "adtof_frame_rnn_pytorch_weights.pth",
+                VENDOR_DIR / "ADTOF-pytorch" / "data" / "adtof_frame_rnn_pytorch_weights.pth",
+            ]
+            found = next((p for p in candidates if p.is_file()), None)
+            if found is None:
+                raise RuntimeError(
+                    "ADTOF PyTorch weights not found. Run `uv run scripts/prepare_models.py` first."
+                )
+            weights_path = found
 
-        self._adtof_mod = adtof_pytorch
-        self._weights_path = Path(weights_path) if weights_path is not None else None
+        self._weights_path = Path(weights_path)
+        ckpt = torch.load(str(self._weights_path), map_location="cpu", weights_only=False)
+        sd = ckpt["model_weights"] if isinstance(ckpt, dict) and "model_weights" in ckpt else ckpt
+        self._model = _AdtofFrameRnnModule(n_bins=84)
+        self._model.load_state_dict({k: v.float() for k, v in sd.items()}, strict=True)
+        self._model.to(device).eval()
 
     @property
     def id(self) -> str:
@@ -325,43 +459,10 @@ class AdtofPytorchBackend(IAmtBackend):
             mono = resample_audio(mono, sr, 44100)
             sr = 44100
 
-        # If adtof_pytorch exposes raw frame activation helper, use it directly for spectral splitting
-        if hasattr(self._adtof_mod, "predict_activations"):
-            probs = np.asarray(self._adtof_mod.predict_activations(mono, sr=sr, device=self._device), dtype=np.float32)
-        elif hasattr(self._adtof_mod, "load_model") and hasattr(self._adtof_mod, "extract_features"):
-            model = self._adtof_mod.load_model(self._weights_path, device=self._device)
-            feats = self._adtof_mod.extract_features(mono, sr=sr)
-            with torch.no_grad():
-                x = torch.as_tensor(feats, dtype=torch.float32, device=self._device).unsqueeze(0)
-                probs = model(x).squeeze(0).cpu().numpy().astype(np.float32)
-        else:
-            # Fallback through temporary WAV + adtof_pytorch MIDI hook
-            import tempfile
-            import mido
-            import soundfile as sf
-            from .types import NoteEvent
-
-            with tempfile.TemporaryDirectory() as tmp:
-                wav_p = Path(tmp) / "drums.wav"
-                mid_p = Path(tmp) / "drums.mid"
-                sf.write(str(wav_p), mono, sr)
-                self._adtof_mod.transcribe_to_midi(str(wav_p), str(mid_p))
-                parsed = mido.MidiFile(str(mid_p))
-                notes: list[NoteEvent] = []
-                t_acc = 0.0
-                for msg in parsed:
-                    t_acc += msg.time
-                    if msg.type == "note_on" and msg.velocity > 0:
-                        notes.append(
-                            NoteEvent(
-                                pitch=msg.note,
-                                onset_sec=t_acc,
-                                offset_sec=t_acc + 0.10,
-                                velocity=msg.velocity,
-                                raw_note_id=len(notes),
-                            )
-                        )
-                return RawTrackTranscription(stem=stem, backend_id=self.id, notes=notes, frame_rate_hz=100.0)
+        feats = adtof_log_spec(mono, sr=sr)  # [T, 84]
+        with torch.no_grad():
+            x = torch.from_numpy(feats).unsqueeze(0).to(self._device)
+            probs = self._model(x).squeeze(0).cpu().numpy().astype(np.float32)
 
         notes = decode_adtof_activations(probs, mono, sr=sr, fps=100.0)
         return RawTrackTranscription(

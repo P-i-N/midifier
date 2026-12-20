@@ -150,6 +150,8 @@ class GGUFWriter:
         array: np.ndarray,
         ggml_type: GGMLType = GGMLType.F32,
     ) -> None:
+        if len(name.encode("utf-8")) >= 64:
+            raise ValueError(f"GGUF tensor name exceeds GGML_MAX_NAME (64 bytes): '{name}'")
         arr = np.ascontiguousarray(array)
         if arr.ndim < 1 or arr.ndim > 4:
             raise ValueError(f"ggml supports 1D..4D tensors, got shape {arr.shape} for '{name}'")

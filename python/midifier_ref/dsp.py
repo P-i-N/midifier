@@ -221,14 +221,18 @@ def beat_this_log_mel(
     sr: int = 22050,
     mel_fb: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Compute [T, 128] 50-fps Log-Mel spectrogram matching CPJKU/beat_this."""
+    """Compute [T, 128] 50-fps Log-Mel spectrogram matching CPJKU/beat_this
+    (torchaudio MelSpectrogram: n_fft=1024, hop=441, slaney, normalized='frame_length', power=1).
+    """
     mono = to_mono(audio)
     if sr != 22050:
         mono = resample_audio(mono, sr, 22050)
+    win = periodic_hann_window(1024)
+    win_norm = float(np.sqrt(np.sum(np.square(win, dtype=np.float64))))
     spec = stft_complex(mono, n_fft=1024, hop_length=441, center=True)  # [513, T]
-    power = np.abs(spec) ** 2  # power spectrum (magnitude^2)
+    mag = np.abs(spec) / np.float32(win_norm)  # power=1, normalized="frame_length"
     fb = slaney_mel_filterbank() if mel_fb is None else mel_fb
-    mel = fb @ power  # [128, T]
+    mel = fb @ mag  # [128, T]
     log_mel = np.log1p(1000.0 * np.maximum(mel, 0.0)).astype(np.float32)
     return np.ascontiguousarray(log_mel.T)  # [T, 128]
 
@@ -237,41 +241,45 @@ def madmom_log_filterbank(
     sr: int = 44100,
     n_fft: int = 2048,
     bands_per_octave: int = 12,
-    fmin: float = 30.0,
-    fmax: float = 17000.0,
+    fmin: float = 20.0,
+    fmax: float = 20000.0,
 ) -> np.ndarray:
-    """Logarithmic triangular filterbank (~84 bins) matching madmom / ADTOF."""
+    """Logarithmic triangular filterbank (84 bins -> 640 CNN features) matching ADTOF-pytorch."""
     factor = 2.0 ** (1.0 / bands_per_octave)
     freqs: list[float] = []
     f = fmin
-    while f <= fmax:
+    while f <= fmax * (1.0 + 1e-12):
         freqs.append(f)
         f *= factor
-    freqs.append(f)  # upper edge for last triangle
     centers = np.array(freqs, dtype=np.float64)
 
-    fft_freqs = np.linspace(0.0, sr / 2.0, n_fft // 2 + 1)
-    bins = np.round(centers / (sr / n_fft)).astype(int)
-    bins = np.clip(bins, 0, n_fft // 2)
-
-    # Deduplicate collapsed low-frequency FFT bins just like madmom
+    n_fft_bins = n_fft // 2
+    fft_freqs = np.fft.fftfreq(n_fft, 1.0 / sr)[:n_fft_bins]
     unique_bins: list[int] = []
-    for b in bins:
+    for freq in centers:
+        b = int(np.argmin(np.abs(fft_freqs - freq)))
         if not unique_bins or b > unique_bins[-1]:
-            unique_bins.append(int(b))
+            unique_bins.append(b)
 
-    n_bands = max(1, len(unique_bins) - 2)
-    fb = np.zeros((n_bands, n_fft // 2 + 1), dtype=np.float32)
-    for i in range(n_bands):
+    n_filters = max(1, len(unique_bins) - 2)
+    fb = np.zeros((n_filters, n_fft // 2 + 1), dtype=np.float32)
+    for i in range(n_filters):
         left, center, right = unique_bins[i], unique_bins[i + 1], unique_bins[i + 2]
+        if right - left < 2:
+            if 0 <= left < n_fft_bins:
+                fb[i, left] = 1.0
+            continue
         if center > left:
-            fb[i, left:center] = np.linspace(0.0, 1.0, center - left, endpoint=False)
+            for b in range(left, center):
+                fb[i, b] = (b - left) / float(center - left)
+        if 0 <= center < n_fft_bins:
+            fb[i, center] = 1.0
         if right > center:
-            fb[i, center : right + 1] = np.linspace(1.0, 0.0, right - center + 1)
-        band_sum = float(np.sum(fb[i]))
-        if band_sum > 0.0:
-            fb[i] /= band_sum
-    _ = fft_freqs  # keep reference explicit
+            for b in range(center + 1, min(right, n_fft_bins)):
+                fb[i, b] = (right - b) / float(right - center)
+    row_sums = np.sum(fb, axis=1, keepdims=True)
+    row_sums[row_sums == 0.0] = 1.0
+    fb /= row_sums
     return fb
 
 

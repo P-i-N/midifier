@@ -220,8 +220,12 @@ def prepare_production(
     # 2. DeFormer checkpoint -> GGUF
     deformer_pt_name = "deformer_m.pt" if deformer_variant == "m" else "deformer_s.pt"
     deformer_gguf_name = "deformer-m-f16.gguf" if deformer_variant == "m" else "deformer-s-f16.gguf"
-    print(f"[prepare_models] Fetching facebook/DeFormer ({deformer_pt_name})...")
-    deformer_ckpt = Path(hf_hub_download("facebook/DeFormer", deformer_pt_name, local_dir=str(cache_dir / "deformer")))
+    cached_deformer = cache_dir / "deformer" / deformer_pt_name
+    if cached_deformer.is_file():
+        deformer_ckpt = cached_deformer
+    else:
+        print(f"[prepare_models] Fetching facebook/DeFormer ({deformer_pt_name})...")
+        deformer_ckpt = Path(hf_hub_download("facebook/DeFormer", deformer_pt_name, local_dir=str(cache_dir / "deformer")))
     deformer_p = export_deformer_gguf(deformer_ckpt, output_dir / deformer_gguf_name, ggml_type=GGMLType.F16)
 
     # 3. beat_this checkpoint -> GGUF

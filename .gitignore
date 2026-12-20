@@ -1,7 +1,8 @@
-# Build artifacts
+# Build artifacts & fetched C++ third-party sources
 build/
 build-*/
 cmake-build-*/
+third_party/
 out/
 dist/
 *.exe
