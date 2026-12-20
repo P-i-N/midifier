@@ -6,6 +6,7 @@
 
 #include <array>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -13,6 +14,8 @@
 #include <vector>
 
 namespace midifier {
+
+using PipelineProgressCallback = std::function<void(float progress_0_to_1, const std::string& stage_message)>;
 
 struct PipelineConfig {
     std::filesystem::path models_dir;
@@ -25,19 +28,28 @@ struct PipelineConfig {
 struct PipelineSession {
     std::filesystem::path                         source_path;
     std::string                                   gpu_device_name;
-    bool                                          used_vulkan  = true;
-    int                                           sample_rate  = 44100;
-    double                                        duration_sec = 0.0;
+    bool                                          used_vulkan   = true;
+    bool                                          dynamic_tempo = true;
+    int                                           sample_rate   = 44100;
+    double                                        duration_sec  = 0.0;
     BeatGrid                                      beat_grid;
     std::array<StereoBuffer, kNumStems>           stems_audio;
     std::array<float, kNumStems>                  stem_rms_db{};
     std::array<std::optional<RawTrackTranscription>, kNumStems> raw_transcriptions;
     std::array<UserEditOverlay, kNumStems>        overlays;
+    std::array<TrackCleanupParams, kNumStems>     track_cleanup{};
+    std::array<int, kNumStems>                    track_gm_programs{};
+    std::array<bool, kNumStems>                   track_force_active{};
+    std::array<TrackMixerState, kNumStems>        track_mixer{};
     std::vector<MidiTrackData>                    tracks;
     std::map<std::string, double>                 timings_sec;
 
-    // Non-destructively recompute MIDI tracks from cached posteriors & user edit overlays (< 2 ms).
-    const std::vector<MidiTrackData>& recompute_tracks(const TrackCleanupParams& params);
+    PipelineSession();
+    void init_track_defaults(const TrackCleanupParams& base_cleanup = {});
+
+    // Non-destructively recompute MIDI tracks from per-track cleanup params, cached posteriors & user edit overlays (< 2 ms).
+    const std::vector<MidiTrackData>& recompute_tracks();
+    const std::vector<MidiTrackData>& recompute_tracks(const TrackCleanupParams& uniform_params);
 
     void export_midi(const std::filesystem::path& output_path) const;
     std::vector<std::filesystem::path> export_stems(const std::filesystem::path& out_dir, bool include_gated = false) const;
@@ -45,6 +57,7 @@ struct PipelineSession {
 };
 
 std::filesystem::path discover_models_dir(const std::filesystem::path& override_dir = {});
+std::filesystem::path discover_default_soundfont(const std::filesystem::path& models_dir_override = {});
 
 class MidifierPipeline {
 public:
@@ -53,8 +66,18 @@ public:
     const VulkanEngine&          engine() const { return *engine_; }
     const std::filesystem::path& models_dir() const { return models_dir_; }
 
-    PipelineSession run_buffer(const StereoBuffer& audio, const std::filesystem::path& source_label = {});
-    PipelineSession run_file(const std::filesystem::path& input_audio_path);
+    RawTrackTranscription transcribe_single_stem(
+        const StereoBuffer&       stem_audio,
+        StemKind                  stem,
+        const TrackCleanupParams& params);
+
+    PipelineSession run_buffer(
+        const StereoBuffer&          audio,
+        const std::filesystem::path& source_label = {},
+        PipelineProgressCallback     progress_cb  = {});
+    PipelineSession run_file(
+        const std::filesystem::path& input_audio_path,
+        PipelineProgressCallback     progress_cb = {});
 
 private:
     PipelineConfig                     cfg_;

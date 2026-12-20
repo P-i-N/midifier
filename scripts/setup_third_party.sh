@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TP_DIR="${ROOT_DIR}/third_party"
-mkdir -p "${TP_DIR}/miniaudio" "${TP_DIR}/pocketfft" "${TP_DIR}/nlohmann"
+mkdir -p "${TP_DIR}/miniaudio" "${TP_DIR}/pocketfft" "${TP_DIR}/nlohmann" "${TP_DIR}/tinysoundfont"
 
 if [ ! -f "${TP_DIR}/ggml/CMakeLists.txt" ]; then
     echo "[setup_third_party] Cloning ggml-org/ggml..."
@@ -27,6 +27,22 @@ if [ ! -f "${TP_DIR}/nlohmann/json.hpp" ]; then
     echo "[setup_third_party] Downloading nlohmann/json.hpp..."
     curl -fsSL https://github.com/nlohmann/json/releases/latest/download/json.hpp \
         -o "${TP_DIR}/nlohmann/json.hpp"
+fi
+
+if [ ! -f "${TP_DIR}/tinysoundfont/tsf.h" ]; then
+    echo "[setup_third_party] Downloading TinySoundFont tsf.h..."
+    curl -fsSL https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h \
+        -o "${TP_DIR}/tinysoundfont/tsf.h"
+fi
+
+if [ ! -f "${TP_DIR}/imgui/imgui.h" ]; then
+    echo "[setup_third_party] Cloning ocornut/imgui (docking branch)..."
+    git clone --depth 1 --branch docking https://github.com/ocornut/imgui.git "${TP_DIR}/imgui"
+fi
+
+if [ "${1:-}" = "--with-sdl3" ] && [ ! -f "${TP_DIR}/SDL/CMakeLists.txt" ]; then
+    echo "[setup_third_party] Cloning libsdl-org/SDL (release-3.2.x)..."
+    git clone --depth 1 --branch release-3.2.x https://github.com/libsdl-org/SDL.git "${TP_DIR}/SDL"
 fi
 
 if [ ! -f "${TP_DIR}/Vulkan-Headers/include/vulkan/vulkan.h" ]; then

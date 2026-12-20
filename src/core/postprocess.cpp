@@ -286,13 +286,15 @@ std::pair<std::vector<NoteEvent>, std::vector<PitchBendPoint>> decode_basic_pitc
         }
         const int vel = std::clamp(
             static_cast<int>(std::llround(24.0 + 103.0 * std::sqrt(std::clamp<double>(peak_act, 0.0, 1.0)))), 1, 127);
+        const int pitch     = kPianoMidiMin + c.k;
+        const int stable_id = c.t * 128 + pitch;
         notes.push_back(NoteEvent{
-            kPianoMidiMin + c.k,
+            pitch,
             static_cast<double>(c.t) / frame_rate_hz,
             static_cast<double>(t1) / frame_rate_hz,
             vel,
             peak_act,
-            static_cast<int>(notes.size()),
+            stable_id,
             false,
         });
         windows.push_back({c.t, t1, c.k});
@@ -302,7 +304,6 @@ std::pair<std::vector<NoteEvent>, std::vector<PitchBendPoint>> decode_basic_pitc
         if (a.onset_sec != b.onset_sec) return a.onset_sec < b.onset_sec;
         return a.pitch < b.pitch;
     });
-    for (size_t i = 0; i < notes.size(); ++i) notes[i].raw_note_id = static_cast<int>(i);
 
     std::vector<PitchBendPoint> bends;
     constexpr int kContourBins = 264;
@@ -451,7 +452,8 @@ std::vector<NoteEvent> decode_adtof_activations(
                 pitch = ((splash / ping) > 1.35) ? 49 : 51;
             }
 
-            notes.push_back(NoteEvent{pitch, onset_sec, onset_sec + 0.10, vel, p, static_cast<int>(notes.size()), false});
+            const int stable_id = f * 128 + pitch;
+            notes.push_back(NoteEvent{pitch, onset_sec, onset_sec + 0.10, vel, p, stable_id, false});
         }
     }
 
@@ -459,7 +461,6 @@ std::vector<NoteEvent> decode_adtof_activations(
         if (a.onset_sec != b.onset_sec) return a.onset_sec < b.onset_sec;
         return a.pitch < b.pitch;
     });
-    for (size_t i = 0; i < notes.size(); ++i) notes[i].raw_note_id = static_cast<int>(i);
     return notes;
 }
 
@@ -665,7 +666,8 @@ std::pair<std::vector<NoteEvent>, std::vector<PitchBendPoint>> resolve_track_not
     const RawTrackTranscription& raw_tx,
     const TrackCleanupParams&    params,
     const BeatGrid&              beat_grid,
-    const UserEditOverlay*       overlay) {
+    const UserEditOverlay*       overlay,
+    const StereoBuffer*          stem_audio) {
     const auto& spec    = stem_spec(raw_tx.stem);
     const bool is_drums = (raw_tx.stem == StemKind::Drums);
     const bool pb_en    = params.pitch_bend_enabled.value_or(spec.pitch_bend_default);
@@ -687,9 +689,27 @@ std::pair<std::vector<NoteEvent>, std::vector<PitchBendPoint>> resolve_track_not
             params.min_duration_ms,
             pb_en,
             spec.pitch_bend_range_semitones);
+    } else if (is_drums && stem_audio && !stem_audio->empty() && !raw_tx.onset_posterior.empty() &&
+               raw_tx.n_frames > 0 && std::abs(params.onset_threshold - 0.50f) > 1e-3f) {
+        const float scale = std::clamp(params.onset_threshold / 0.50f, 0.25f, 2.50f);
+        constexpr std::array<float, 5> kBase = {0.22f, 0.24f, 0.32f, 0.22f, 0.30f};
+        std::array<float, 5> scaled{};
+        for (size_t i = 0; i < 5; ++i) {
+            scaled[i] = std::clamp(kBase[i] * scale, 0.05f, 0.95f);
+        }
+        base_notes = decode_adtof_activations(
+            raw_tx.onset_posterior,
+            raw_tx.n_frames,
+            *stem_audio,
+            raw_tx.frame_rate_hz > 0.0 ? raw_tx.frame_rate_hz : 100.0,
+            scaled);
     } else {
         base_notes = raw_tx.notes;
         if (pb_en) bends = raw_tx.pitch_bends;
+    }
+
+    if (overlay && overlay->pitch_bends_override.has_value()) {
+        bends = pb_en ? *overlay->pitch_bends_override : std::vector<PitchBendPoint>{};
     }
 
     if (overlay) {

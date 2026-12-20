@@ -72,6 +72,7 @@ std::pair<std::vector<NoteEvent>, std::vector<PitchBendPoint>> resolve_track_not
     const RawTrackTranscription& raw_tx,
     const TrackCleanupParams&    params,
     const BeatGrid&              beat_grid,
-    const UserEditOverlay*       overlay = nullptr);
+    const UserEditOverlay*       overlay    = nullptr,
+    const StereoBuffer*          stem_audio = nullptr);
 
 } // namespace midifier

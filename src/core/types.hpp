@@ -128,9 +128,10 @@ struct TrackCleanupParams {
 };
 
 struct UserEditOverlay {
-    std::map<int, NoteEvent> locked_notes;
-    std::set<int>            deleted_raw_ids;
-    int                      next_user_id = -1000;
+    std::map<int, NoteEvent>                    locked_notes;
+    std::set<int>                               deleted_raw_ids;
+    int                                         next_user_id = -1000;
+    std::optional<std::vector<PitchBendPoint>>  pitch_bends_override;
 
     NoteEvent add_drawn_note(int pitch, double onset_s, double offset_s, int velocity = 96) {
         const int uid = next_user_id--;
@@ -152,10 +153,24 @@ struct UserEditOverlay {
         }
     }
 
+    bool empty() const {
+        return locked_notes.empty() && deleted_raw_ids.empty() && !pitch_bends_override.has_value();
+    }
+
     void clear() {
         locked_notes.clear();
         deleted_raw_ids.clear();
+        pitch_bends_override.reset();
     }
+};
+
+struct TrackMixerState {
+    bool  audio_mute = false;
+    bool  audio_solo = false;
+    float audio_gain = 1.0f;
+    bool  midi_mute  = false;
+    bool  midi_solo  = false;
+    float midi_gain  = 1.0f;
 };
 
 struct TempoSegment {

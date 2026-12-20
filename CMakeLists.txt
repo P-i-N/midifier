@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(midifier VERSION 0.2.0 LANGUAGES C CXX)
+project(midifier VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,8 +10,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-option(MIDIFIER_BUILD_CLI   "Build midifier-cli executable" ON)
-option(MIDIFIER_BUILD_TESTS "Build C++ parity test suite"   ON)
+option(MIDIFIER_BUILD_CLI   "Build midifier-cli executable"            ON)
+option(MIDIFIER_BUILD_GUI   "Build midifier interactive GUI executable" ON)
+option(MIDIFIER_BUILD_TESTS "Build C++ parity & workstation test suite" ON)
 
 # ============================================================================
 # Third-Party Dependencies (Offline third_party/ preferred, FetchContent fallback)
@@ -50,12 +51,13 @@ else()
     FetchContent_MakeAvailable(ggml)
 endif()
 
-# Single-header dependencies (miniaudio, PocketFFT, nlohmann/json)
+# Single-header dependencies (miniaudio, PocketFFT, nlohmann/json, TinySoundFont)
 set(MIDIFIER_TP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
 foreach(hdr_check
     "${MIDIFIER_TP_DIR}/miniaudio/miniaudio.h"
     "${MIDIFIER_TP_DIR}/pocketfft/pocketfft_hdronly.h"
     "${MIDIFIER_TP_DIR}/nlohmann/json.hpp"
+    "${MIDIFIER_TP_DIR}/tinysoundfont/tsf.h"
 )
     if(NOT EXISTS "${hdr_check}")
         message(FATAL_ERROR "Missing ${hdr_check}. Run ./scripts/setup_third_party.sh first.")
@@ -63,9 +65,10 @@ foreach(hdr_check
 endforeach()
 
 find_package(Threads REQUIRED)
+find_package(Vulkan REQUIRED)
 
 # ============================================================================
-# midifier_core — Pure C++20 DSP, ggml-vulkan inference, post-process & MIDI
+# midifier_core — Pure C++20 DSP, ggml-vulkan inference, post-process, MIDI & Project I/O
 # ============================================================================
 add_library(midifier_core STATIC
     src/core/audio_io.cpp
@@ -75,6 +78,7 @@ add_library(midifier_core STATIC
     src/core/vk_engine.cpp
     src/core/models.cpp
     src/core/pipeline.cpp
+    src/core/project.cpp
 )
 
 target_include_directories(midifier_core PUBLIC
@@ -109,7 +113,81 @@ if(MIDIFIER_BUILD_CLI)
 endif()
 
 # ============================================================================
-# CTest Numerical Parity Suite (against Phase 1 golden_tensors.gguf)
+# SDL3 + Dear ImGui (docking) + midifier_app Workstation Library & GUI Binary
+# ============================================================================
+if(MIDIFIER_BUILD_GUI OR MIDIFIER_BUILD_TESTS)
+    find_package(SDL3 QUIET)
+    if(NOT TARGET SDL3::SDL3)
+        if(EXISTS "${MIDIFIER_TP_DIR}/SDL/CMakeLists.txt")
+            set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+            set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+            set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+            add_subdirectory("${MIDIFIER_TP_DIR}/SDL" EXCLUDE_FROM_ALL)
+        else()
+            FetchContent_Declare(
+                SDL3
+                GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+                GIT_TAG        release-3.2.x
+                GIT_SHALLOW    TRUE
+            )
+            set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+            set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+            set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+            FetchContent_MakeAvailable(SDL3)
+        endif()
+    endif()
+
+    set(IMGUI_DIR "${MIDIFIER_TP_DIR}/imgui")
+    if(NOT EXISTS "${IMGUI_DIR}/imgui.h")
+        message(FATAL_ERROR "Missing ${IMGUI_DIR}/imgui.h. Run ./scripts/setup_third_party.sh first.")
+    endif()
+
+    add_library(midifier_imgui STATIC
+        "${IMGUI_DIR}/imgui.cpp"
+        "${IMGUI_DIR}/imgui_draw.cpp"
+        "${IMGUI_DIR}/imgui_tables.cpp"
+        "${IMGUI_DIR}/imgui_widgets.cpp"
+        "${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp"
+        "${IMGUI_DIR}/backends/imgui_impl_vulkan.cpp"
+    )
+    target_include_directories(midifier_imgui PUBLIC
+        "${IMGUI_DIR}"
+        "${IMGUI_DIR}/backends"
+    )
+    target_link_libraries(midifier_imgui PUBLIC
+        SDL3::SDL3
+        Vulkan::Vulkan
+    )
+
+    add_library(midifier_app STATIC
+        src/app/audio_engine.cpp
+        src/app/command_history.cpp
+        src/app/workstation.cpp
+    )
+    target_include_directories(midifier_app PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
+        "${MIDIFIER_TP_DIR}"
+    )
+    target_link_libraries(midifier_app PUBLIC
+        midifier_core
+        midifier_imgui
+        SDL3::SDL3
+        Vulkan::Vulkan
+    )
+    if(MSVC)
+        target_compile_options(midifier_app PRIVATE /W3 /bigobj)
+    else()
+        target_compile_options(midifier_app PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+endif()
+
+if(MIDIFIER_BUILD_GUI)
+    add_executable(midifier src/app/main_gui.cpp)
+    target_link_libraries(midifier PRIVATE midifier_app)
+endif()
+
+# ============================================================================
+# CTest Numerical Parity & Phase 3 Workstation Test Suite
 # ============================================================================
 if(MIDIFIER_BUILD_TESTS)
     enable_testing()
@@ -119,4 +197,22 @@ if(MIDIFIER_BUILD_TESTS)
         NAME midifier_vulkan_golden_parity
         COMMAND midifier_test_parity "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
     )
+
+    add_executable(midifier_test_phase3 tests/cpp/test_phase3.cpp)
+    target_link_libraries(midifier_test_phase3 PRIVATE midifier_app)
+    add_test(
+        NAME midifier_phase3_workstation_suite
+        COMMAND midifier_test_phase3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden"
+            "${CMAKE_CURRENT_SOURCE_DIR}/models"
+    )
+
+    if(MIDIFIER_BUILD_GUI)
+        add_test(
+            NAME midifier_gui_headless_smoke
+            COMMAND midifier --headless-smoke-test
+                --models-dir "${CMAKE_CURRENT_SOURCE_DIR}/models"
+                --open-audio "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/golden_clip.wav"
+        )
+    endif()
 endif()
