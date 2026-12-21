@@ -11,6 +11,18 @@ if [ ! -f "${TP_DIR}/ggml/CMakeLists.txt" ]; then
     git clone --depth 1 https://github.com/ggml-org/ggml.git "${TP_DIR}/ggml"
 fi
 
+GGML_PATCH="${ROOT_DIR}/scripts/patches/ggml_vulkan_fusions.patch"
+if [ -f "${GGML_PATCH}" ] && [ -d "${TP_DIR}/ggml/.git" ]; then
+    if git -C "${TP_DIR}/ggml" apply --reverse --check "${GGML_PATCH}" >/dev/null 2>&1; then
+        echo "[setup_third_party] ggml Vulkan fusion patch already applied."
+    elif git -C "${TP_DIR}/ggml" apply --check "${GGML_PATCH}" >/dev/null 2>&1; then
+        echo "[setup_third_party] Applying ggml Vulkan fusion patch..."
+        git -C "${TP_DIR}/ggml" apply "${GGML_PATCH}"
+    else
+        echo "[setup_third_party] WARNING: ${GGML_PATCH} could not be applied cleanly to ${TP_DIR}/ggml" >&2
+    fi
+fi
+
 if [ ! -f "${TP_DIR}/miniaudio/miniaudio.h" ]; then
     echo "[setup_third_party] Downloading miniaudio.h..."
     curl -fsSL https://raw.githubusercontent.com/mackron/miniaudio/master/miniaudio.h \

@@ -40,6 +40,7 @@ from export_gguf import (  # noqa: E402
     export_basic_pitch_gguf,
     export_beat_this_gguf,
     export_deformer_gguf,
+    requantize_muscriptor_gguf_q8_0,
 )
 from midifier_ref.backends import (  # noqa: E402
     VENDOR_DIR,
@@ -204,7 +205,8 @@ def prepare_production(
     output_dir: Path,
     deformer_variant: str = "s",
     fast_beat: bool = False,
-    with_muscriptor: bool = False,
+    with_muscriptor: bool = True,
+    muscriptor_size: str = "large",
 ) -> Path:
     from huggingface_hub import hf_hub_download
 
@@ -253,17 +255,26 @@ def prepare_production(
     }
 
     if with_muscriptor:
-        print("[prepare_models] Fetching optional DamRsn/muscriptor-gguf...")
-        mus_p = Path(
-            hf_hub_download(
-                "DamRsn/muscriptor-gguf",
-                "muscriptor-small-q8_0.gguf",
-                local_dir=str(output_dir),
+        mus_f16_name = f"v1/muscriptor-{muscriptor_size}-f16.gguf"
+        mus_q8_dest = output_dir / f"muscriptor-{muscriptor_size}-q8_0.gguf"
+        if not mus_q8_dest.is_file():
+            print(
+                f"[prepare_models] Fetching DamRsn/muscriptor-gguf ({mus_f16_name}, CC BY-NC 4.0) "
+                f"and converting to Q8_0..."
             )
-        )
-        entries["muscriptor_amt"] = mus_p
+            mus_f16_cached = Path(
+                hf_hub_download(
+                    "DamRsn/muscriptor-gguf",
+                    mus_f16_name,
+                    local_dir=str(cache_dir / "muscriptor"),
+                )
+            )
+            requantize_muscriptor_gguf_q8_0(mus_f16_cached, mus_q8_dest)
+        entries["muscriptor_amt"] = mus_q8_dest
 
     profile = f"deformer-{deformer_variant}_beat-{beat_tier}"
+    if with_muscriptor:
+        profile += f"_muscriptor-{muscriptor_size}-q8"
     return _write_manifest(output_dir, entries, profile=profile)
 
 
@@ -272,7 +283,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--output", type=Path, default=Path("../models"), help="Target models/ directory")
     p.add_argument("--deformer-variant", choices=["s", "m"], default="s", help="DeFormer checkpoint size (s=46M, m=152.5M)")
     p.add_argument("--fast", action="store_true", help="Use smaller beat_this small0 checkpoint instead of final0")
-    p.add_argument("--with-muscriptor", action="store_true", help="Also fetch optional MuScriptor GGUF for Phase 4")
+    p.add_argument("--with-muscriptor", dest="with_muscriptor", action="store_true", default=True, help="Fetch & quantize MuScriptor GGUF (default: enabled)")
+    p.add_argument("--no-muscriptor", dest="with_muscriptor", action="store_false", help="Skip MuScriptor (use Basic Pitch + ADTOF only)")
+    p.add_argument("--muscriptor-size", choices=["small", "medium", "large"], default="large", help="MuScriptor model size (default: large 1.4B)")
     p.add_argument("--tiny-ci", action="store_true", help="Generate offline deterministic miniature models/ bundle for CI")
     args = p.parse_args(argv)
 
@@ -285,6 +298,7 @@ def main(argv: list[str] | None = None) -> int:
             deformer_variant=args.deformer_variant,
             fast_beat=args.fast,
             with_muscriptor=args.with_muscriptor,
+            muscriptor_size=args.muscriptor_size,
         )
 
     print(f"[prepare_models] Ready! Manifest written to {manifest}")

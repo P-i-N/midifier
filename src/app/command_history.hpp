@@ -40,6 +40,31 @@ private:
     UserEditOverlay after_;
 };
 
+// Undoable Stage 1 BeatGrid & Trim command (Move/Add/Remove/Promote Pivots, BPM, Metrum, Start/End)
+struct BeatSetupSnapshot {
+    BeatGrid source_beat_grid;
+    double   song_start_sec = 0.0;
+    double   song_end_sec   = 0.0;
+};
+
+class BeatGridTransitionCommand final : public IEditCommand {
+public:
+    BeatGridTransitionCommand(
+        std::string       label,
+        BeatSetupSnapshot before,
+        BeatSetupSnapshot after);
+
+    std::string description() const override { return label_; }
+    StemKind    stem() const override { return StemKind::Drums; }
+    void        apply(PipelineSession& session) override;
+    void        undo(PipelineSession& session) override;
+
+private:
+    std::string       label_;
+    BeatSetupSnapshot before_;
+    BeatSetupSnapshot after_;
+};
+
 class CommandHistory {
 public:
     explicit CommandHistory(size_t max_depth = 256) : max_depth_(max_depth) {}

@@ -23,6 +23,14 @@ void print_usage(const char* prog) {
         << "  --quantize-strength <0..1>    Soft quantize pull (default: 0.65)\n"
         << "  --fixed-tempo                 Export constant median BPM instead of dynamic tempo map\n"
         << "  --no-debleed                  Disable sibling cross-stem harmonic bleed suppression\n"
+        << "  --separator <model>           Stem separator: deformer (12-stem, default), hybrid (HTDemucs->DeFormer), or htdemucs (6-stem, ~50x faster)\n"
+        << "  --amt-model <model>           Default MIDI model for compatible stems: auto, muscriptor, basic_pitch, some_vocal, adtof\n"
+        << "  --track-model <stem>:<model>  Per-track MIDI model override (repeatable, e.g. vocals:some_vocal strings:basic_pitch)\n"
+        << "  --no-auto-prune               Disable 4-probe silent-stem auto-pruning in DeFormer Stage B\n"
+        << "  --fast                        Fast mode: 25% window overlap (~1.5x faster separation)\n"
+        << "  --turbo                       Turbo mode: 12.5% window overlap (~1.7x faster separation)\n"
+        << "  --overlap <0.10..0.50>        Custom DeFormer overlap ratio (default: 0.50)\n"
+        << "  --stems <preset|csv>          Stems to decode: default (10, no Sitar), musical (11), band (7), core4 (4), all (12), or csv slugs\n"
         << "  --vk-device <idx>             Vulkan compute device index (default: 0)\n"
         << "  --cpu-only                    Force CPU backend instead of Vulkan GPU\n"
         << "  -h, --help                    Show this help message\n";
@@ -76,6 +84,108 @@ int main(int argc, char** argv) {
             cfg.dynamic_tempo = false;
         } else if (arg == "--no-debleed") {
             cfg.cleanup.debleed_enabled = false;
+        } else if (arg == "--separator") {
+            const std::string val = next_arg();
+            if (val == "htdemucs" || val == "htdemucs_6s" || val == "fast") {
+                cfg.separator_kind = midifier::SeparatorKind::HTDemucs6;
+            } else if (val == "hybrid" || val == "smart") {
+                cfg.separator_kind = midifier::SeparatorKind::Hybrid;
+            } else if (val == "deformer" || val == "deformer_s" || val == "detailed") {
+                cfg.separator_kind = midifier::SeparatorKind::DeFormer12;
+            } else {
+                std::cerr << "Unknown --separator model: " << val << " (use 'htdemucs', 'hybrid', or 'deformer')\n";
+                return 1;
+            }
+        } else if (arg == "--amt-model") {
+            const std::string val = next_arg();
+            const auto mk = midifier::amt_model_from_slug(val);
+            if (mk == midifier::AmtModelKind::Auto && val != "auto") {
+                std::cerr << "Unknown --amt-model: " << val << " (use auto, muscriptor, basic_pitch, some_vocal, or adtof)\n";
+                return 1;
+            }
+            for (int k = 0; k < midifier::kNumStems; ++k) {
+                const auto sk = static_cast<midifier::StemKind>(k);
+                if (midifier::amt_model_supports_stem(mk, sk)) {
+                    cfg.track_amt_model[static_cast<size_t>(k)] = mk;
+                }
+            }
+        } else if (arg == "--track-model") {
+            const std::string val = next_arg();
+            const size_t colon    = val.find(':');
+            if (colon == std::string::npos) {
+                std::cerr << "Invalid --track-model syntax (expected <stem>:<model>): " << val << "\n";
+                return 1;
+            }
+            const std::string stem_tok  = val.substr(0, colon);
+            const std::string model_tok = val.substr(colon + 1);
+            int stem_idx = -1;
+            for (int k = 0; k < midifier::kNumStems; ++k) {
+                if (stem_tok == midifier::kStemRouting[static_cast<size_t>(k)].slug) {
+                    stem_idx = k;
+                    break;
+                }
+            }
+            if (stem_idx < 0) {
+                std::cerr << "Unknown stem slug in --track-model: " << stem_tok << "\n";
+                return 1;
+            }
+            const auto mk = midifier::amt_model_from_slug(model_tok);
+            if (mk == midifier::AmtModelKind::Auto && model_tok != "auto") {
+                std::cerr << "Unknown model in --track-model: " << model_tok << "\n";
+                return 1;
+            }
+            if (!midifier::amt_model_supports_stem(mk, static_cast<midifier::StemKind>(stem_idx))) {
+                std::cerr << "Model '" << model_tok << "' does not support stem '" << stem_tok << "'\n";
+                return 1;
+            }
+            cfg.track_amt_model[static_cast<size_t>(stem_idx)] = mk;
+        } else if (arg == "--no-auto-prune") {
+            cfg.auto_prune_silent_stems = false;
+        } else if (arg == "--fast") {
+            cfg.separation_overlap = 0.25f;
+        } else if (arg == "--turbo") {
+            cfg.separation_overlap = 0.125f;
+        } else if (arg == "--overlap") {
+            cfg.separation_overlap = std::stof(next_arg());
+        } else if (arg == "--stems") {
+            const std::string val = next_arg();
+            if (val == "all") {
+                cfg.stem_decode_mask = midifier::kStemMaskAll12;
+            } else if (val == "default") {
+                cfg.stem_decode_mask = midifier::kStemMaskDefault10;
+            } else if (val == "musical") {
+                cfg.stem_decode_mask = midifier::kStemMaskMusical11;
+            } else if (val == "band") {
+                cfg.stem_decode_mask = midifier::kStemMaskBand7;
+            } else if (val == "core4") {
+                cfg.stem_decode_mask = midifier::kStemMaskCore4;
+            } else {
+                uint16_t mask = 0;
+                size_t start  = 0;
+                while (start <= val.size()) {
+                    const size_t comma = val.find(',', start);
+                    const std::string tok = (comma == std::string::npos) ? val.substr(start) : val.substr(start, comma - start);
+                    bool matched = false;
+                    for (int k = 0; k < midifier::kNumStems; ++k) {
+                        if (tok == midifier::kStemRouting[static_cast<size_t>(k)].slug) {
+                            mask |= static_cast<uint16_t>(1u << k);
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (!matched && !tok.empty()) {
+                        std::cerr << "Unknown stem slug in --stems: " << tok << "\n";
+                        return 1;
+                    }
+                    if (comma == std::string::npos) break;
+                    start = comma + 1;
+                }
+                if (mask == 0) {
+                    std::cerr << "Error: --stems selected zero stems.\n";
+                    return 1;
+                }
+                cfg.stem_decode_mask = mask;
+            }
         } else if (arg == "--vk-device") {
             cfg.vulkan_device = std::stoi(next_arg());
         } else if (arg == "--cpu-only") {

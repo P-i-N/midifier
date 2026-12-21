@@ -70,6 +70,8 @@ find_package(Vulkan REQUIRED)
 # ============================================================================
 # midifier_core — Pure C++20 DSP, ggml-vulkan inference, post-process, MIDI & Project I/O
 # ============================================================================
+add_library(midifier_glibc_compat OBJECT src/core/linux_glibc_compat.c)
+
 add_library(midifier_core STATIC
     src/core/audio_io.cpp
     src/core/dsp.cpp
@@ -77,6 +79,9 @@ add_library(midifier_core STATIC
     src/core/postprocess.cpp
     src/core/vk_engine.cpp
     src/core/models.cpp
+    src/core/htdemucs.cpp
+    src/core/muscriptor.cpp
+    src/core/some_amt.cpp
     src/core/pipeline.cpp
     src/core/project.cpp
 )
@@ -92,10 +97,27 @@ target_link_libraries(midifier_core PUBLIC
     ggml-cpu
     ggml-vulkan
     Threads::Threads
+    midifier_glibc_compat
 )
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(midifier_core PUBLIC dl m)
+endif()
+
+find_package(OpenMP QUIET)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(midifier_core PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    target_link_options(midifier_core PUBLIC
+        "LINKER:--wrap=cosh"
+        "LINKER:--wrap=sinh"
+        "LINKER:--wrap=acosf"
+        "LINKER:--wrap=atan2f"
+        "LINKER:--wrap=log10f"
+        "LINKER:--wrap=sqrtf"
+    )
 endif()
 
 if(MSVC)

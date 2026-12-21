@@ -12,6 +12,20 @@
 
 namespace midifier {
 
+enum class WorkflowStage : int {
+    Empty       = 0,
+    BeatSetup   = 1,
+    StemsReady  = 2,
+    Transcribed = 3,
+};
+
+struct TimeRange {
+    double start_sec = 0.0;
+    double end_sec   = 0.0;
+
+    double duration() const { return end_sec > start_sec ? (end_sec - start_sec) : 0.0; }
+};
+
 enum class StemKind : int {
     Drums       = 0,
     Bass        = 1,
@@ -59,6 +73,69 @@ inline constexpr std::array<StemRoutingSpec, kNumStems> kStemRouting = {{
 
 inline const StemRoutingSpec& stem_spec(StemKind s) {
     return kStemRouting[static_cast<size_t>(s)];
+}
+
+enum class AmtModelKind : int {
+    Auto       = 0, // Smart default per track (SOME Vocal for Vocals, MuScriptor for polyphonic/drums, BasicPitch fallback)
+    MuScriptor = 1, // MuScriptor-Large (1.4B) multi-instrument Transformer
+    BasicPitch = 2, // Spotify Basic Pitch (HCQT Conv2D — sensitive to quiet strings/pads & continuous bends)
+    SomeVocal  = 3, // OpenVPI SOME Conformer (dedicated singing voice & monophonic expressive melody)
+    Adtof      = 4, // ADTOF Conv+BiGRU (dedicated 5-class drum kit)
+};
+
+inline constexpr int kNumAmtModels = 5;
+
+inline const char* amt_model_slug(AmtModelKind kind) {
+    switch (kind) {
+        case AmtModelKind::Auto:       return "auto";
+        case AmtModelKind::MuScriptor: return "muscriptor";
+        case AmtModelKind::BasicPitch: return "basic_pitch";
+        case AmtModelKind::SomeVocal:  return "some_vocal";
+        case AmtModelKind::Adtof:      return "adtof";
+    }
+    return "auto";
+}
+
+inline const char* amt_model_display_name(AmtModelKind kind) {
+    switch (kind) {
+        case AmtModelKind::Auto:       return "Auto";
+        case AmtModelKind::MuScriptor: return "MuScriptor-Large";
+        case AmtModelKind::BasicPitch: return "Basic Pitch";
+        case AmtModelKind::SomeVocal:  return "SOME Vocal";
+        case AmtModelKind::Adtof:      return "ADTOF Drums";
+    }
+    return "Auto";
+}
+
+inline const char* amt_model_short_label(AmtModelKind kind) {
+    switch (kind) {
+        case AmtModelKind::Auto:       return "Auto";
+        case AmtModelKind::MuScriptor: return "MuScr";
+        case AmtModelKind::BasicPitch: return "BasicP";
+        case AmtModelKind::SomeVocal:  return "SOME";
+        case AmtModelKind::Adtof:      return "ADTOF";
+    }
+    return "Auto";
+}
+
+inline AmtModelKind amt_model_from_slug(const std::string& slug) {
+    if (slug == "muscriptor") return AmtModelKind::MuScriptor;
+    if (slug == "basic_pitch" || slug == "basicpitch" || slug == "bp") return AmtModelKind::BasicPitch;
+    if (slug == "some_vocal" || slug == "some" || slug == "vocal") return AmtModelKind::SomeVocal;
+    if (slug == "adtof" || slug == "drums") return AmtModelKind::Adtof;
+    return AmtModelKind::Auto;
+}
+
+inline bool amt_model_supports_stem(AmtModelKind kind, StemKind stem) {
+    if (stem == StemKind::Sfx) return false;
+    switch (kind) {
+        case AmtModelKind::Auto:       return true;
+        case AmtModelKind::MuScriptor: return true;
+        case AmtModelKind::BasicPitch: return stem != StemKind::Drums;
+        case AmtModelKind::SomeVocal:  return stem != StemKind::Drums;
+        case AmtModelKind::Adtof:      return stem == StemKind::Drums;
+    }
+    return false;
 }
 
 struct StereoBuffer {
@@ -122,7 +199,7 @@ struct TrackCleanupParams {
     bool        debleed_enabled      = true;
     float       debleed_margin_db    = 12.0f;
     std::string quantize_subdivision = "1/16"; // "off","1/4","1/8","1/16","1/8T","1/16T","auto"
-    float       quantize_strength    = 0.65f;
+    float       quantize_strength    = 1.0f;
     std::optional<bool> pitch_bend_enabled;
     std::optional<bool> mono_priority;
 };
@@ -178,9 +255,17 @@ struct TempoSegment {
     double bpm      = 120.0;
 };
 
+struct BarPivot {
+    double time_sec      = 0.0;
+    double bpm           = 120.0;
+    int    beats_per_bar = 4;
+    int    beat_unit     = 4;
+};
+
 struct BeatGrid {
     std::vector<double>       beats_sec;
     std::vector<double>       downbeats_sec;
+    std::vector<BarPivot>     bar_pivots;    // User-editable pivots, each carrying its own BPM & metrum
     int                       beats_per_bar = 4;
     int                       beat_unit     = 4;
     double                    median_bpm    = 120.0;

@@ -10,6 +10,8 @@
 #include <SDL3/SDL_dialog.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <atomic>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,11 +24,18 @@
 
 namespace {
 
+std::atomic<bool> g_SignalQuitRequested{false};
+
+void handle_termination_signal(int /*signum*/) {
+    g_SignalQuitRequested.store(true, std::memory_order_release);
+}
+
 struct GuiCliOptions {
     std::filesystem::path models_dir;
     std::filesystem::path soundfont_path;
     std::filesystem::path open_path;
     std::filesystem::path capture_screenshots_dir;
+    std::string           theme_slug;
     int                   vulkan_device       = 0;
     bool                  force_cpu           = false;
     bool                  headless_smoke_test = false;
@@ -44,6 +53,8 @@ GuiCliOptions parse_cli(int argc, char** argv) {
             opt.open_path = argv[++i];
         } else if (arg == "--capture-screenshots" && i + 1 < argc) {
             opt.capture_screenshots_dir = argv[++i];
+        } else if (arg == "--theme" && i + 1 < argc) {
+            opt.theme_slug = argv[++i];
         } else if (arg == "--device" && i + 1 < argc) {
             opt.vulkan_device = std::atoi(argv[++i]);
         } else if (arg == "--cpu") {
@@ -69,8 +80,11 @@ GuiCliOptions parse_cli(int argc, char** argv) {
 }
 
 void configure_ui_fonts(ImGuiIO& io, float scale) {
-    const float px = std::round(15.0f * std::max(1.0f, scale));
-    const std::vector<std::filesystem::path> candidates = {
+    const float px_reg   = std::round(15.0f * std::max(1.0f, scale));
+    const float px_mono  = std::round(14.0f * std::max(1.0f, scale));
+    const float px_title = std::round(23.0f * std::max(1.0f, scale));
+
+    const std::vector<std::filesystem::path> sans_candidates = {
         std::filesystem::current_path() / "third_party/imgui/misc/fonts/Roboto-Medium.ttf",
         std::filesystem::current_path().parent_path() / "third_party/imgui/misc/fonts/Roboto-Medium.ttf",
         "/usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf",
@@ -78,16 +92,50 @@ void configure_ui_fonts(ImGuiIO& io, float scale) {
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
     };
-    for (const auto& p : candidates) {
+    const std::vector<std::filesystem::path> mono_candidates = {
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Bold.ttf",
+        std::filesystem::current_path() / "third_party/imgui/misc/fonts/Cousine-Regular.ttf",
+        std::filesystem::current_path().parent_path() / "third_party/imgui/misc/fonts/Cousine-Regular.ttf",
+        "/usr/share/fonts/Adwaita/AdwaitaMono-Regular.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "C:\\Windows\\Fonts\\consolab.ttf",
+    };
+
+    auto& fonts   = midifier::ui_fonts();
+    fonts.regular = nullptr;
+    fonts.mono    = nullptr;
+    fonts.title   = nullptr;
+
+    std::filesystem::path chosen_sans;
+    for (const auto& p : sans_candidates) {
         if (std::filesystem::is_regular_file(p)) {
-            if (io.Fonts->AddFontFromFileTTF(p.string().c_str(), px) != nullptr) {
-                return;
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(p.string().c_str(), px_reg)) {
+                fonts.regular = f;
+                chosen_sans   = p;
+                break;
             }
         }
     }
-    ImFontConfig cfg{};
-    cfg.SizePixels = px;
-    io.Fonts->AddFontDefaultVector(&cfg);
+    if (!fonts.regular) {
+        ImFontConfig cfg{};
+        cfg.SizePixels = px_reg;
+        fonts.regular  = io.Fonts->AddFontDefaultVector(&cfg);
+    }
+
+    for (const auto& p : mono_candidates) {
+        if (std::filesystem::is_regular_file(p)) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(p.string().c_str(), px_mono)) {
+                fonts.mono = f;
+                break;
+            }
+        }
+    }
+    if (!fonts.mono) fonts.mono = fonts.regular;
+
+    if (!chosen_sans.empty()) {
+        fonts.title = io.Fonts->AddFontFromFileTTF(chosen_sans.string().c_str(), px_title);
+    }
+    if (!fonts.title) fonts.title = fonts.regular;
 }
 
 bool write_rgba8_png(const std::filesystem::path& path, int width, int height, const uint8_t* rgba) {
@@ -215,7 +263,27 @@ int run_headless_smoke_test(const GuiCliOptions& opt) {
                 return 1;
             }
         } else {
+            // Exercise complete 3-stage guided workflow:
+            // Stage 1: Fast Beat & Metrum detection
             ui.start_open_audio_async(opt.open_path);
+            ui.wait_for_worker();
+            // Render Stage 1 BeatSetup frame
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ui.render_frame();
+            ImGui::Render();
+
+            // Stage 2: Stem Decomposition (respecting Start/End markers)
+            ui.start_separate_stems_async();
+            ui.wait_for_worker();
+            // Render Stage 2 StemsReady frame
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ui.render_frame();
+            ImGui::Render();
+
+            // Stage 3: MIDI Transcription with auto-quantization
+            ui.start_transcribe_midi_async();
             ui.wait_for_worker();
         }
     }
@@ -224,7 +292,10 @@ int run_headless_smoke_test(const GuiCliOptions& opt) {
     for (int frame = 0; frame < 6; ++frame) {
         io.DeltaTime = 1.0f / 60.0f;
         if (frame == 2) ui.select_stem(midifier::StemKind::Drums);
-        if (frame == 4) ui.select_stem(midifier::StemKind::Piano);
+        if (frame == 4) {
+            ui.select_stem(midifier::StemKind::Piano);
+            ui.set_show_piano_roll(true);
+        }
         ImGui::NewFrame();
         ui.render_frame();
         ImGui::Render();
@@ -760,7 +831,10 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
     io.IniFilename = nullptr;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     io.DisplaySize = ImVec2(static_cast<float>(kWidth), static_cast<float>(kHeight));
-    midifier::WorkstationUI::apply_midifier_theme();
+    const auto start_theme = opt.theme_slug.empty()
+                                 ? midifier::DawThemeId::MidnightStudio
+                                 : midifier::daw_theme_from_slug(opt.theme_slug);
+    midifier::WorkstationUI::apply_midifier_theme(start_theme, false);
     configure_ui_fonts(io, 1.0f);
 
     ImGui_ImplVulkan_InitInfo init_info{};
@@ -783,15 +857,6 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
         midifier::WorkstationUI ui(audio, opt.models_dir, opt.vulkan_device, opt.force_cpu);
         ui.set_spectrogram_hooks({upload_spectrogram_texture_vk, destroy_spectrogram_texture_vk});
 
-        if (!opt.open_path.empty()) {
-            if (opt.open_path.extension() == ".midifier" || opt.open_path.extension() == ".json") {
-                ui.load_project_file(opt.open_path);
-            } else {
-                ui.start_open_audio_async(opt.open_path);
-                ui.wait_for_worker();
-            }
-        }
-
         auto render_to_png = [&](const std::filesystem::path& out_png, int settle_frames = 4) {
             for (int f = 0; f < settle_frames; ++f) {
                 io.DeltaTime   = 1.0f / 60.0f;
@@ -807,10 +872,11 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
                 bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 check_vk_result(vkBeginCommandBuffer(cmd, &bi));
 
+                const auto& th = midifier::current_daw_theme();
                 VkClearValue cv{};
-                cv.color.float32[0] = 0.06f;
-                cv.color.float32[1] = 0.07f;
-                cv.color.float32[2] = 0.09f;
+                cv.color.float32[0] = th.bg_root.x;
+                cv.color.float32[1] = th.bg_root.y;
+                cv.color.float32[2] = th.bg_root.z;
                 cv.color.float32[3] = 1.00f;
 
                 VkRenderPassBeginInfo rpi{};
@@ -849,7 +915,42 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
             std::cout << "[midifier] Wrote screenshot: " << out_png.string() << (ok ? " [OK]\n" : " [FAILED]\n");
         };
 
-        auto& proj = ui.project();
+        render_to_png(opt.capture_screenshots_dir / "00_landing_welcome.png", 3);
+
+        if (!opt.open_path.empty()) {
+            if (opt.open_path.extension() == ".midifier" || opt.open_path.extension() == ".json") {
+                ui.load_project_file(opt.open_path);
+            } else {
+                // Stage 1: Beat & Trim
+                ui.start_open_audio_async(opt.open_path);
+                ui.wait_for_worker();
+                auto& s1 = ui.project().session;
+                if (s1.duration_sec > 3.0) {
+                    s1.song_start_sec = 0.50;
+                    s1.song_end_sec   = s1.duration_sec - 0.50;
+                }
+                audio.seek_seconds(1.25);
+                render_to_png(opt.capture_screenshots_dir / "01_stage1_beat_trim.png", 4);
+
+                // Stage 2: Stems + Silence region preview
+                ui.start_separate_stems_async();
+                ui.wait_for_worker();
+                auto& s2 = ui.project().session;
+                s2.stem_silence_regions[static_cast<size_t>(midifier::StemKind::Keys)].push_back({1.0, 2.0});
+                audio.update_silence_regions(s2.stem_silence_regions);
+                ui.set_timeline_tool(midifier::TimelineTool::Silence);
+                audio.seek_seconds(1.50);
+                render_to_png(opt.capture_screenshots_dir / "02_stage2_stems_silence.png", 4);
+
+                // Stage 3: Quantized MIDI (Track List primary, Piano Roll hidden by default)
+                ui.start_transcribe_midi_async();
+                ui.wait_for_worker();
+                ui.set_timeline_tool(midifier::TimelineTool::Seek);
+                render_to_png(opt.capture_screenshots_dir / "03_stage3_tracks_midi.png", 4);
+            }
+        }
+
+        auto& proj       = ui.project();
         const double dur = std::max(2.0, proj.session.duration_sec);
 
         // Pick expressive melodic track (prefer Wind & Brass, Piano, or first active pitched track)
@@ -863,8 +964,9 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
             }
         }
 
-        // Screenshot 1: Full 4-Zone DAW Workstation Overview (Loop Region, Playhead, Spectrogram, Pitch-Bend)
+        // Screenshot 4: Optional Piano Roll toggled ON
         ui.select_stem(lead_stem);
+        ui.set_show_piano_roll(true);
         proj.ui.loop_enabled            = true;
         proj.ui.loop_start_sec          = 0.50;
         proj.ui.loop_end_sec            = std::min(dur, 3.00);
@@ -880,7 +982,7 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
         audio.seek_seconds(std::min(dur * 0.42, 1.65));
 
         const auto lead_idx = static_cast<size_t>(lead_stem);
-        if (!proj.session.tracks[lead_idx].notes.empty()) {
+        if (lead_idx < proj.session.tracks.size() && !proj.session.tracks[lead_idx].notes.empty()) {
             const auto& first_n = proj.session.tracks[lead_idx].notes.front();
             ui.history().execute(
                 midifier::make_edit_velocity_cmd(proj.session, lead_stem, {{first_n.raw_note_id, 118}}),
@@ -891,7 +993,7 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
             }
             ui.set_selected_notes(std::move(sel));
         }
-        render_to_png(opt.capture_screenshots_dir / "01_workstation_overview.png", 5);
+        render_to_png(opt.capture_screenshots_dir / "04_optional_piano_roll.png", 5);
 
         // Screenshot 2: Channel 10 GM Drum Map Editor & Inactive/Gated Stems Drawer
         ui.select_stem(midifier::StemKind::Drums);
@@ -967,6 +1069,9 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
 } // namespace
 
 int main(int argc, char** argv) {
+    std::signal(SIGINT, handle_termination_signal);
+    std::signal(SIGTERM, handle_termination_signal);
+
     const GuiCliOptions opt = parse_cli(argc, argv);
     if (opt.headless_smoke_test) {
         return run_headless_smoke_test(opt);
@@ -1030,7 +1135,10 @@ int main(int argc, char** argv) {
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
-    midifier::WorkstationUI::apply_midifier_theme();
+    const auto initial_theme = opt.theme_slug.empty()
+                                   ? midifier::load_ui_theme_preference()
+                                   : midifier::daw_theme_from_slug(opt.theme_slug);
+    midifier::WorkstationUI::apply_midifier_theme(initial_theme, false);
     ImGuiStyle& style   = ImGui::GetStyle();
     style.ScaleAllSizes(main_scale);
     configure_ui_fonts(io, main_scale);
@@ -1092,18 +1200,24 @@ int main(int argc, char** argv) {
         }
 
         bool done = false;
-        while (!done && !workstation.should_quit()) {
+        while (!done && !workstation.should_quit() && !g_SignalQuitRequested.load(std::memory_order_acquire)) {
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT) {
+                    workstation.cancel_active_job();
                     done = true;
                 } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
                            event.window.windowID == SDL_GetWindowID(window)) {
+                    workstation.cancel_active_job();
                     done = true;
                 } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
                     workstation.enqueue_external_path(std::filesystem::path(event.drop.data), "drop");
                 }
+            }
+
+            if (done || workstation.should_quit() || g_SignalQuitRequested.load(std::memory_order_acquire)) {
+                break;
             }
 
             if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
@@ -1129,9 +1243,10 @@ int main(int argc, char** argv) {
             ImGui::Render();
             ImDrawData* draw_data      = ImGui::GetDrawData();
             const bool  is_minimized   = (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f);
-            wd->ClearValue.color.float32[0] = 0.06f;
-            wd->ClearValue.color.float32[1] = 0.07f;
-            wd->ClearValue.color.float32[2] = 0.09f;
+            const auto& th = midifier::current_daw_theme();
+            wd->ClearValue.color.float32[0] = th.bg_root.x;
+            wd->ClearValue.color.float32[1] = th.bg_root.y;
+            wd->ClearValue.color.float32[2] = th.bg_root.z;
             wd->ClearValue.color.float32[3] = 1.00f;
             if (!is_minimized) {
                 frame_render(wd, draw_data);
@@ -1139,7 +1254,13 @@ int main(int argc, char** argv) {
             }
         }
 
-        workstation.wait_for_worker();
+        // Immediately hide window & silence audio on quit so closing mid-transcription feels instant,
+        // then signal cooperative GPU cancellation and await clean RAII teardown (< 1s).
+        workstation.cancel_active_job();
+        audio_engine.stop_device();
+        SDL_HideWindow(window);
+        SDL_PumpEvents();
+        workstation.shutdown_gracefully();
     }
 
     audio_engine.stop_device();

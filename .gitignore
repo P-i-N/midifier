@@ -34,7 +34,8 @@ __pycache__/
 .ruff_cache/
 *.egg-info/
 
-# IDE / OS
+# IDE / OS / Local UI state
+imgui.ini
 .vscode/
 .idea/
 .DS_Store

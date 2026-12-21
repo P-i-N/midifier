@@ -1,4 +1,5 @@
 #include "app/command_history.hpp"
+#include "core/postprocess.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,6 +39,34 @@ void OverlayTransitionCommand::apply(PipelineSession& session) {
 void OverlayTransitionCommand::undo(PipelineSession& session) {
     session.overlays[static_cast<size_t>(stem_)] = before_;
     session.recompute_tracks();
+}
+
+BeatGridTransitionCommand::BeatGridTransitionCommand(
+    std::string       label,
+    BeatSetupSnapshot before,
+    BeatSetupSnapshot after)
+    : label_(std::move(label)), before_(std::move(before)), after_(std::move(after)) {}
+
+void BeatGridTransitionCommand::apply(PipelineSession& session) {
+    session.source_beat_grid = after_.source_beat_grid;
+    session.song_start_sec   = after_.song_start_sec;
+    session.song_end_sec     = after_.song_end_sec;
+    session.beat_grid =
+        slice_beat_grid(session.source_beat_grid, session.song_start_sec, session.song_end_sec, session.dynamic_tempo);
+    if (session.workflow_stage == WorkflowStage::Transcribed) {
+        session.recompute_tracks();
+    }
+}
+
+void BeatGridTransitionCommand::undo(PipelineSession& session) {
+    session.source_beat_grid = before_.source_beat_grid;
+    session.song_start_sec   = before_.song_start_sec;
+    session.song_end_sec     = before_.song_end_sec;
+    session.beat_grid =
+        slice_beat_grid(session.source_beat_grid, session.song_start_sec, session.song_end_sec, session.dynamic_tempo);
+    if (session.workflow_stage == WorkflowStage::Transcribed) {
+        session.recompute_tracks();
+    }
 }
 
 void CommandHistory::push_undo(std::unique_ptr<IEditCommand> cmd) {

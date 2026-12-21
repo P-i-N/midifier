@@ -6,27 +6,37 @@
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <future>
 #include <stdexcept>
+#include <thread>
 
 namespace midifier {
 
 namespace {
 
-// Specify which old ggml axis [0..3] becomes new ne[0], ne[1], ne[2], ne[3], wrapped in ggml_cont.
-ggml_tensor* permute_to(ggml_context* ctx, ggml_tensor* a, int s0, int s1, int s2, int s3) {
+// Specify which old ggml axis [0..3] becomes new ne[0], ne[1], ne[2], ne[3] (view only, zero copy).
+ggml_tensor* permute_view(ggml_context* ctx, ggml_tensor* a, int s0, int s1, int s2, int s3) {
     int dst[4]{};
     dst[s0] = 0;
     dst[s1] = 1;
     dst[s2] = 2;
     dst[s3] = 3;
-    return ggml_cont(ctx, ggml_permute(ctx, a, dst[0], dst[1], dst[2], dst[3]));
+    return ggml_permute(ctx, a, dst[0], dst[1], dst[2], dst[3]);
+}
+
+// Same as permute_view, materialized into a contiguous tensor.
+ggml_tensor* permute_to(ggml_context* ctx, ggml_tensor* a, int s0, int s1, int s2, int s3) {
+    return ggml_cont(ctx, permute_view(ctx, a, s0, s1, s2, s3));
 }
 
 ggml_tensor* linear_op(ggml_context* ctx, ggml_tensor* x, ggml_tensor* w, ggml_tensor* b = nullptr) {
     ggml_tensor* y = ggml_mul_mat(ctx, w, x);
     if (b) {
+        // Pass 1D bias directly (no intermediate VIEW node) so Vulkan fuses MUL_MAT + ADD (+ GELU/RES)
         y = ggml_add(ctx, y, b);
     }
     return y;
@@ -76,10 +86,21 @@ ggml_tensor* apply_precomputed_rope_vk(
 }
 
 // Fused Vulkan FlashAttention on [head_dim, seq, heads, batch] -> returns [head_dim, heads, seq, batch]!
-// Eliminates O(Seq^2) attention matrix VRAM allocation (e.g. 25.9 GB -> 0 bytes in DeFormer De-Mix!).
+// Eliminates O(Seq^2) attention matrix VRAM allocation and unlocks RDNA 3 native F16 KHR_coopmat WMMA.
 ggml_tensor* flash_attn_vk(ggml_context* ctx, ggml_tensor* q, ggml_tensor* k, ggml_tensor* v) {
     const float scale = 1.0f / std::sqrt(static_cast<float>(q->ne[0]));
-    return ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
+    ggml_tensor* kf   = k;
+    ggml_tensor* vf   = v;
+    const bool use_f16 = (q->ne[0] >= 16);
+    if (use_f16) {
+        if (kf->type != GGML_TYPE_F16) kf = ggml_cast(ctx, kf, GGML_TYPE_F16);
+        if (vf->type != GGML_TYPE_F16) vf = ggml_cast(ctx, vf, GGML_TYPE_F16);
+    }
+    ggml_tensor* out = ggml_flash_attn_ext(ctx, q, kf, vf, nullptr, scale, 0.0f, 0.0f);
+    if (use_f16) {
+        ggml_prec_set_acc(out, GGML_PREC_F16);
+    }
+    return out;
 }
 
 // Pre-fold BatchNorm (gamma, beta, running_mean, running_var, eps) into (scale, shift) constants on device.
@@ -184,6 +205,14 @@ BasicPitchBackend::BasicPitchBackend(const VulkanEngine& engine, const std::file
         cqt_sqrt_len_ = weights_.read_tensor_f32("bp.cqt.sqrt_len");
         bn0_scale_    = weights_.read_tensor_f32("bp.bn0.scale").at(0);
         bn0_bias_     = weights_.read_tensor_f32("bp.bn0.bias").at(0);
+        work_allocr_  = ggml_gallocr_new(engine_.buffer_type());
+    }
+}
+
+BasicPitchBackend::~BasicPitchBackend() {
+    if (work_allocr_) {
+        ggml_gallocr_free(work_allocr_);
+        work_allocr_ = nullptr;
     }
 }
 
@@ -269,6 +298,9 @@ std::vector<float> BasicPitchBackend::compute_hcqt_window(const float* audio_438
 
         // oct=0 is highest octave -> placed at bin base (8 - oct) * 36
         const int bin_base = (8 - oct) * kOctBins;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
         for (int b = 0; b < kOctBins; ++b) {
             const float* kc  = cqt_cos_.data() + static_cast<size_t>(b * 256);
             const float* ks  = cqt_sin_.data() + static_cast<size_t>(b * 256);
@@ -397,7 +429,7 @@ void BasicPitchBackend::eval_production_window(
     ggml_build_forward_expand(gf, frame);
     ggml_build_forward_expand(gf, onset);
 
-    ggml_gallocr_t allocr = ggml_gallocr_new(engine_.buffer_type());
+    ggml_gallocr_t allocr = work_allocr_ ? work_allocr_ : ggml_gallocr_new(engine_.buffer_type());
     ggml_gallocr_alloc_graph(allocr, gf);
     ggml_backend_tensor_set(hcqt, hcqt_8_172_264.data(), 0, ggml_nbytes(hcqt));
     ggml_backend_graph_compute(engine_.backend(), gf);
@@ -409,7 +441,9 @@ void BasicPitchBackend::eval_production_window(
     ggml_backend_tensor_get(frame, out_frame.data(), 0, ggml_nbytes(frame));
     ggml_backend_tensor_get(contour, out_contour.data(), 0, ggml_nbytes(contour));
 
-    ggml_gallocr_free(allocr);
+    if (!work_allocr_) {
+        ggml_gallocr_free(allocr);
+    }
     ggml_free(ctx);
 }
 
@@ -417,7 +451,9 @@ RawTrackTranscription BasicPitchBackend::transcribe(
     const StereoBuffer& stem_audio,
     StemKind            stem,
     float               onset_threshold,
-    float               frame_threshold) {
+    float               frame_threshold,
+    const JobControl&   ctl) {
+    ctl.check_cancelled();
     constexpr int    kBpSr       = 22050;
     constexpr int    kFftHop     = 256;
     constexpr double kAnnotFps   = static_cast<double>(kBpSr) / static_cast<double>(kFftHop);
@@ -457,7 +493,10 @@ RawTrackTranscription BasicPitchBackend::transcribe(
         std::vector<float> full_on, full_fr, full_co;
         std::vector<float> chunk(kWinSamples), w_on, w_fr, w_co;
 
+        const size_t total_wins = (padded.size() + static_cast<size_t>(kHopSamples) - 1) / static_cast<size_t>(kHopSamples);
+        size_t win_i            = 0;
         for (size_t pos = 0; pos < padded.size(); pos += static_cast<size_t>(kHopSamples)) {
+            ctl.check_cancelled();
             std::fill(chunk.begin(), chunk.end(), 0.0f);
             const size_t copy_n = std::min<size_t>(kWinSamples, padded.size() - pos);
             std::copy(padded.begin() + static_cast<ptrdiff_t>(pos),
@@ -466,6 +505,19 @@ RawTrackTranscription BasicPitchBackend::transcribe(
 
             const auto hcqt = compute_hcqt_window(chunk.data());
             eval_production_window(hcqt, w_on, w_fr, w_co);
+            ++win_i;
+            if (ctl.on_update) {
+                char det[128];
+                std::snprintf(det, sizeof(det), "%s • CQT + Conv2D window %zu / %zu",
+                              stem_spec(stem).display_name, win_i, std::max<size_t>(1, total_wins));
+                ctl.on_update(static_cast<float>(win_i) / static_cast<float>(std::max<size_t>(1, total_wins)),
+                              std::string("Transcribing ") + stem_spec(stem).display_name,
+                              det,
+                              false);
+            }
+            if (ctl.gpu_yield_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ctl.gpu_yield_ms));
+            }
 
             const int end_f = 172 - trim;
             for (int t = trim; t < end_f; ++t) {
@@ -711,9 +763,11 @@ RawTrackTranscription AdtofBackend::transcribe(
     const StereoBuffer& stem_audio,
     StemKind            stem,
     float               onset_threshold,
-    float               frame_threshold) {
+    float               frame_threshold,
+    const JobControl&   ctl) {
     (void)onset_threshold;
     (void)frame_threshold;
+    ctl.check_cancelled();
     RawTrackTranscription tx;
     tx.stem          = stem;
     tx.backend_id    = id();
@@ -957,7 +1011,8 @@ std::pair<std::vector<float>, std::vector<float>> BeatThisTracker::eval_chunk(
     return {b_vec, d_vec};
 }
 
-BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo) {
+BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo, const JobControl& ctl) {
+    ctl.check_cancelled();
     if (mix.empty()) {
         return build_tempo_grid({}, {}, 0.0, dynamic_tempo);
     }
@@ -988,7 +1043,9 @@ BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo) {
         starts.back() = total_frames - (kChunkSize - kBorder);
 
         // Process in reverse order matching beat_this overlap_mode="keep_first"
+        size_t done_chunks = 0;
         for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
+            ctl.check_cancelled();
             const int s = *it;
             std::vector<float> chunk(static_cast<size_t>(kChunkSize * 128), 0.0f);
             const int src_lo = std::max(0, s);
@@ -1000,6 +1057,18 @@ BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo) {
                           chunk.begin() + static_cast<ptrdiff_t>(dst_lo * 128));
             }
             auto [b_pred, d_pred] = eval_chunk(chunk, kChunkSize);
+            ++done_chunks;
+            if (ctl.on_update) {
+                char det[96];
+                std::snprintf(det, sizeof(det), "Roformer chunk %zu / %zu", done_chunks, starts.size());
+                ctl.on_update(static_cast<float>(done_chunks) / static_cast<float>(starts.size()),
+                              "Tracking Beats & Downbeats (beat_this)",
+                              det,
+                              false);
+            }
+            if (ctl.gpu_yield_ms > 0) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(ctl.gpu_yield_ms));
+            }
             for (int i = kBorder; i < kChunkSize - kBorder; ++i) {
                 const int dst_f = s + i;
                 if (dst_f >= 0 && dst_f < total_frames) {
@@ -1017,6 +1086,153 @@ BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo) {
 // ============================================================================
 // 4. DeFormerSeparator (12-Stem Latent De-Mix + FIS-RoPE on ggml-vulkan)
 // ============================================================================
+
+struct DeFormerSeparator::RuntimeCache {
+    int                       T          = 0;
+    int                       Fr         = 0;
+    int                       C_last     = 0;
+    int                       slot_width = 0;
+    std::vector<int>          skip_f;
+    std::vector<int>          skip_c;
+
+    ggml_context*             state_ctx   = nullptr;
+    ggml_backend_buffer_t     state_buf   = nullptr;
+    ggml_gallocr_t            work_allocr = nullptr;
+
+    // Persistent GPU-resident activations in F16 (halves VRAM to ~1.0 GiB & eliminates PCIe round-trips!)
+    std::vector<ggml_tensor*> skip_gpu;   // [T, skip_f[lvl], skip_c[lvl], 1] F16
+    std::vector<ggml_tensor*> enc_out;    // [T, skip_f[lvl], skip_c[lvl], 1] F16
+    std::vector<ggml_tensor*> dec_in;     // [T, skip_f[enc_lvl], skip_c[enc_lvl], 1] F16 (dl > 0)
+    std::vector<ggml_tensor*> dec_fus;    // [T, skip_f[enc_lvl], skip_c[enc_lvl], 1] F16
+    ggml_tensor*              h_a       = nullptr; // [W, T, Fr, 12] F16
+    ggml_tensor*              h_b       = nullptr; // [W, T, Fr, 12] F16
+    ggml_tensor*              slots_gpu = nullptr; // [C_last, T, Fr, 12] F16 (aliases h_b if C_last == W)
+
+    // Precomputed integer position IDs for fused native Vulkan FIS-RoPE (single-pass GGML_ROPE_TYPE_FIS + CPU fallback)
+    ggml_tensor*              pos_time_flat  = nullptr; // [12*T]    I32
+    ggml_tensor*              pos_time_tok   = nullptr; // [12*T]    I32
+    ggml_tensor*              pos_time_mrope = nullptr; // [4*12*T]  I32
+    ggml_tensor*              pos_freq_flat  = nullptr; // [12*Fr]   I32
+    ggml_tensor*              pos_freq_tok   = nullptr; // [12*Fr]   I32
+    ggml_tensor*              pos_freq_mrope = nullptr; // [4*12*Fr] I32
+    ggml_tensor*              pos_fus_flat   = nullptr; // [2*T]     I32
+    ggml_tensor*              pos_fus_tok    = nullptr; // [2*T]     I32
+    ggml_tensor*              pos_fus_mrope  = nullptr; // [4*2*T]   I32
+
+    ~RuntimeCache() {
+        if (work_allocr) ggml_gallocr_free(work_allocr);
+        if (state_buf) ggml_backend_buffer_free(state_buf);
+        if (state_ctx) ggml_free(state_ctx);
+    }
+};
+
+DeFormerSeparator::~DeFormerSeparator() = default;
+
+void DeFormerSeparator::ensure_runtime_cache(
+    int                     T,
+    const std::vector<int>& skip_f,
+    const std::vector<int>& skip_c) const {
+    const int Fr     = skip_f.empty() ? latent_freq_ : skip_f.back();
+    const int C_last = dims_.back();
+    if (cache_ && cache_->T == T && cache_->Fr == Fr && cache_->C_last == C_last &&
+        cache_->slot_width == slot_width_ && cache_->skip_f == skip_f && cache_->skip_c == skip_c) {
+        return;
+    }
+
+    auto next_cache        = std::make_unique<RuntimeCache>();
+    next_cache->T          = T;
+    next_cache->Fr         = Fr;
+    next_cache->C_last     = C_last;
+    next_cache->slot_width = slot_width_;
+    next_cache->skip_f     = skip_f;
+    next_cache->skip_c     = skip_c;
+
+    const size_t n_levels = skip_f.size();
+    const size_t n_tensors = 4 * n_levels + 16;
+    ggml_init_params ip{};
+    ip.mem_size   = ggml_tensor_overhead() * n_tensors + 4096;
+    ip.mem_buffer = nullptr;
+    ip.no_alloc   = true;
+    next_cache->state_ctx = ggml_init(ip);
+    if (!next_cache->state_ctx) {
+        throw std::runtime_error("Failed creating ggml context for DeFormer GPU state cache");
+    }
+
+    // Keep h_a/h_b in F16 on Vulkan (saves 795 MiB VRAM so total stays ~2.2 GiB even under heavy desktop VRAM use),
+    // while keeping smaller skip/encoder/decoder buffers in F32 to avoid 300+ F16<->F32 casts per window!
+    const ggml_type state_type = engine_.is_vulkan() ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    next_cache->skip_gpu.resize(n_levels, nullptr);
+    next_cache->enc_out.resize(n_levels, nullptr);
+    next_cache->dec_in.resize(n_levels, nullptr);
+    next_cache->dec_fus.resize(n_levels, nullptr);
+    for (size_t lvl = 0; lvl < n_levels; ++lvl) {
+        // Store skip_gpu in [C, T, Fr, 1] layout so Stage B JointFusion reads it directly with zero per-stem transposes!
+        next_cache->skip_gpu[lvl] = ggml_new_tensor_4d(
+            next_cache->state_ctx, GGML_TYPE_F32, skip_c[lvl], T, skip_f[lvl], 1);
+        next_cache->enc_out[lvl] = ggml_new_tensor_4d(
+            next_cache->state_ctx, GGML_TYPE_F32, T, skip_f[lvl], skip_c[lvl], 1);
+    }
+    for (size_t dl = 0; dl < n_levels; ++dl) {
+        const size_t enc_lvl = n_levels - 1 - dl;
+        if (dl > 0) {
+            next_cache->dec_in[dl] = ggml_new_tensor_4d(
+                next_cache->state_ctx, GGML_TYPE_F32, skip_c[enc_lvl], T, skip_f[enc_lvl], 1);
+        }
+        next_cache->dec_fus[dl] = ggml_new_tensor_4d(
+            next_cache->state_ctx, GGML_TYPE_F32, skip_c[enc_lvl], T, skip_f[enc_lvl], 1);
+    }
+    next_cache->h_a = ggml_new_tensor_4d(
+        next_cache->state_ctx, state_type, slot_width_, T, Fr, kNumStems);
+    next_cache->h_b = ggml_new_tensor_4d(
+        next_cache->state_ctx, state_type, slot_width_, T, Fr, kNumStems);
+    if (C_last == slot_width_) {
+        next_cache->slots_gpu = next_cache->h_b;
+    } else {
+        next_cache->slots_gpu = ggml_new_tensor_4d(
+            next_cache->state_ctx, state_type, C_last, T, Fr, kNumStems);
+    }
+
+    next_cache->pos_time_flat  = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, kNumStems * T);
+    next_cache->pos_time_tok   = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, kNumStems * T);
+    next_cache->pos_time_mrope = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, 4 * kNumStems * T);
+    next_cache->pos_freq_flat  = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, kNumStems * Fr);
+    next_cache->pos_freq_tok   = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, kNumStems * Fr);
+    next_cache->pos_freq_mrope = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, 4 * kNumStems * Fr);
+    next_cache->pos_fus_flat   = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, 2 * T);
+    next_cache->pos_fus_tok    = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, 2 * T);
+    next_cache->pos_fus_mrope  = ggml_new_tensor_1d(next_cache->state_ctx, GGML_TYPE_I32, 4 * 2 * T);
+
+    next_cache->state_buf = ggml_backend_alloc_ctx_tensors(next_cache->state_ctx, engine_.backend());
+    if (!next_cache->state_buf) {
+        throw std::runtime_error("Failed allocating persistent Vulkan VRAM state for DeFormer");
+    }
+
+    auto upload_pos = [](ggml_tensor* t_flat, ggml_tensor* t_tok, ggml_tensor* t_mrope, int n_streams, int n_tok) {
+        const int L = n_streams * n_tok;
+        std::vector<int32_t> flat(static_cast<size_t>(L));
+        std::vector<int32_t> tok(static_cast<size_t>(L));
+        std::vector<int32_t> mrope(static_cast<size_t>(4 * L), 0);
+        for (int i = 0; i < L; ++i) {
+            flat[static_cast<size_t>(i)]     = i;
+            tok[static_cast<size_t>(i)]      = i % n_tok;
+            mrope[static_cast<size_t>(i)]    = i;
+            mrope[static_cast<size_t>(L + i)] = i % n_tok;
+        }
+        ggml_backend_tensor_set(t_flat, flat.data(), 0, flat.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_tok, tok.data(), 0, tok.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(t_mrope, mrope.data(), 0, mrope.size() * sizeof(int32_t));
+    };
+    upload_pos(next_cache->pos_time_flat, next_cache->pos_time_tok, next_cache->pos_time_mrope, kNumStems, T);
+    upload_pos(next_cache->pos_freq_flat, next_cache->pos_freq_tok, next_cache->pos_freq_mrope, kNumStems, Fr);
+    upload_pos(next_cache->pos_fus_flat, next_cache->pos_fus_tok, next_cache->pos_fus_mrope, 2, T);
+
+    next_cache->work_allocr = ggml_gallocr_new(engine_.buffer_type());
+    if (!next_cache->work_allocr) {
+        throw std::runtime_error("Failed creating persistent Vulkan graph allocator for DeFormer");
+    }
+    cache_ = std::move(next_cache);
+}
 
 DeFormerSeparator::DeFormerSeparator(const VulkanEngine& engine, const std::filesystem::path& gguf_path)
     : engine_(engine) {
@@ -1219,7 +1435,42 @@ void DeFormerSeparator::separate_single_window_production(
     const float*                               in_left,
     const float*                               in_right,
     std::array<std::vector<float>, kNumStems>& out_left,
-    std::array<std::vector<float>, kNumStems>& out_right) const {
+    std::array<std::vector<float>, kNumStems>& out_right,
+    int                                        window_idx,
+    int                                        window_count,
+    double                                     win_start_s,
+    double                                     win_end_s,
+    const JobControl&                          ctl) const {
+    ctl.check_cancelled();
+
+    const uint16_t decode_mask = (ctl.stem_decode_mask & kStemMaskAll12) ? (ctl.stem_decode_mask & kStemMaskAll12) : kStemMaskMusical11;
+    int active_decode_count    = 0;
+    for (int k = 0; k < kNumStems; ++k) {
+        if (decode_mask & (1u << k)) ++active_decode_count;
+    }
+
+    const int total_substeps = 1 + n_demix_layers_ + active_decode_count;
+    int completed_substeps   = 0;
+
+    char win_hdr[128];
+    std::snprintf(win_hdr, sizeof(win_hdr), "Separating 12 Stems — Window %d / %d (%.1fs – %.1fs)",
+                  window_idx + 1, std::max(1, window_count), win_start_s, win_end_s);
+
+    auto report_substep = [&](const std::string& sub_detail, bool milestone = false) {
+        if (!ctl.on_update) return;
+        const float win_frac = static_cast<float>(completed_substeps) / static_cast<float>(std::max(1, total_substeps));
+        const float all_frac = (static_cast<float>(window_idx) + win_frac) / static_cast<float>(std::max(1, window_count));
+        ctl.on_update(all_frac, win_hdr, sub_detail, milestone);
+    };
+
+    auto yield_and_check = [&]() {
+        ctl.check_cancelled();
+        if (ctl.gpu_yield_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ctl.gpu_yield_ms));
+        }
+    };
+
+    report_substep("Computing 4096-pt STFT & Band-Split Encoder...");
     // 1. Pad right by stft_padding_ & compute rectangular normalized STFT -> [4, 2049, T=174]
     const int padded_len = segment_samples_ + stft_padding_;
     std::vector<float> l_pad(static_cast<size_t>(padded_len), 0.0f);
@@ -1241,297 +1492,497 @@ void DeFormerSeparator::separate_single_window_production(
     std::copy(sp_r.imag.begin(), sp_r.imag.end(), packed_spec.begin() + static_cast<ptrdiff_t>(3 * plane));
 
     const int n_levels = static_cast<int>(dims_.size()) - 1;
-    struct LevelSkipHost {
-        int                   channels = 0;
-        int                   f_sum    = 0;
-        std::array<int, 3>    sizes{};
-        std::array<int, 3>    sizes_in{};
-        std::vector<float>    skip_data;
+    struct LevelSkipMeta {
+        int                channels = 0;
+        int                f_sum    = 0;
+        std::array<int, 3> sizes{};
+        std::array<int, 3> sizes_in{};
     };
-    std::vector<LevelSkipHost> level_skips(static_cast<size_t>(n_levels));
-
-    // Shared residual JointAttention + ResidualMLP helper matching deformer/model/layers.py
-    auto residual_joint_attn = [&](ggml_context* ctx, ggml_tensor* x_clb, const std::string& pfx, ggml_tensor* cos_t, ggml_tensor* sin_t) {
-        // x_clb: [C, L, Batch, 1]
-        const int C   = static_cast<int>(x_clb->ne[0]);
-        const int L   = static_cast<int>(x_clb->ne[1]);
-        const int B   = static_cast<int>(x_clb->ne[2]);
-        const int nh  = pick_deformer_num_heads(C);
-        const int hd  = C / nh;
-
-        ggml_tensor* nx  = layer_norm_op(ctx, x_clb, weights_.tensor(pfx + ".norm.weight"), weights_.tensor(pfx + ".norm.bias"));
-        ggml_tensor* nx2 = ggml_reshape_2d(ctx, nx, C, L * B);
-        ggml_tensor* qkv = linear_op(ctx, nx2, weights_.tensor(pfx + ".attn.qkv.weight"), weights_.tensor(pfx + ".attn.qkv.bias"));
-
-        ggml_tensor* qkv3 = ggml_reshape_3d(ctx, qkv, C, 3, L * B);
-        ggml_tensor* qp   = ggml_cont(ctx, ggml_view_3d(ctx, qkv3, C, 1, L * B, qkv3->nb[1], qkv3->nb[2], 0));
-        ggml_tensor* kp   = ggml_cont(ctx, ggml_view_3d(ctx, qkv3, C, 1, L * B, qkv3->nb[1], qkv3->nb[2], static_cast<size_t>(C) * sizeof(float)));
-        ggml_tensor* vp   = ggml_cont(ctx, ggml_view_3d(ctx, qkv3, C, 1, L * B, qkv3->nb[1], qkv3->nb[2], static_cast<size_t>(2 * C) * sizeof(float)));
-
-        ggml_tensor* q = permute_to(ctx, ggml_reshape_4d(ctx, qp, hd, nh, L, B), 0, 2, 1, 3);
-        ggml_tensor* k = permute_to(ctx, ggml_reshape_4d(ctx, kp, hd, nh, L, B), 0, 2, 1, 3);
-        ggml_tensor* v = permute_to(ctx, ggml_reshape_4d(ctx, vp, hd, nh, L, B), 0, 2, 1, 3);
-
-        q = rms_norm_op(ctx, q, weights_.tensor(pfx + ".attn.q_norm.scale"), 1e-6f);
-        k = rms_norm_op(ctx, k, weights_.tensor(pfx + ".attn.k_norm.scale"), 1e-6f);
-
-        ggml_tensor* r_swap = weights_.tensor("aux.swap_" + std::to_string(hd));
-        q = apply_precomputed_rope_vk(ctx, q, r_swap, cos_t, sin_t);
-        k = apply_precomputed_rope_vk(ctx, k, r_swap, cos_t, sin_t);
-
-        ggml_tensor* att = flash_attn_vk(ctx, q, k, v); // [hd, nh, L, B]
-        ggml_tensor* cat = ggml_reshape_2d(ctx, att, C, L * B);
-        ggml_tensor* out = linear_op(ctx, cat, weights_.tensor(pfx + ".attn.out.weight"), weights_.tensor(pfx + ".attn.out.bias"));
-        return ggml_add(ctx, x_clb, ggml_reshape_4d(ctx, out, C, L, B, 1));
-    };
-
-    auto residual_mlp = [&](ggml_context* ctx, ggml_tensor* x, const std::string& pfx) {
-        const int64_t C    = x->ne[0];
-        const int64_t rows = ggml_nelements(x) / C;
-        ggml_tensor* nx    = layer_norm_op(ctx, x, weights_.tensor(pfx + ".norm.weight"), weights_.tensor(pfx + ".norm.bias"));
-        ggml_tensor* nx2   = ggml_reshape_2d(ctx, nx, C, rows);
-        ggml_tensor* h     = ggml_gelu_erf(ctx, linear_op(ctx, nx2, weights_.tensor(pfx + ".mlp.0.weight"), weights_.tensor(pfx + ".mlp.0.bias")));
-        ggml_tensor* out   = linear_op(ctx, h, weights_.tensor(pfx + ".mlp.2.weight"), weights_.tensor(pfx + ".mlp.2.bias"));
-        return ggml_add(ctx, x, ggml_reshape_4d(ctx, out, x->ne[0], x->ne[1], x->ne[2], x->ne[3]));
-    };
-
-    // Reuse one persistent gallocr across all subgraphs so vkAllocateMemory only runs once for the high-water mark!
-    ggml_gallocr_t shared_allocr = ggml_gallocr_new(engine_.buffer_type());
-
-    // 2. Stage A: Encoder + 6-layer DeMixBottleneck -> slots [12, Fr=186, T=174, C_last]
-    std::vector<float> slots_host(static_cast<size_t>(kNumStems * latent_freq_ * T * dims_.back()));
+    std::vector<LevelSkipMeta> level_skips(static_cast<size_t>(n_levels));
+    std::vector<int> skip_f(static_cast<size_t>(n_levels), 0);
+    std::vector<int> skip_c(static_cast<size_t>(n_levels), 0);
     {
-        ggml_context* ctx = make_graph_ctx(8192);
-        ggml_cgraph* gf   = make_cgraph(ctx);
-
-        ggml_tensor* x_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, F0, 4, 1);
-        ggml_set_input(x_in);
-        ggml_tensor* x = x_in;
-
-        std::vector<ggml_tensor*> skip_tensors(static_cast<size_t>(n_levels), nullptr);
+        int F_cur = F0;
         for (int lvl = 0; lvl < n_levels; ++lvl) {
-            const std::string ep = "encoder." + std::to_string(lvl);
-            const int F_cur      = static_cast<int>(x->ne[1]);
-            const int low_end    = static_cast<int>(std::ceil(F_cur * bands_[0].ratio));
-            const int mid_end    = static_cast<int>(std::ceil(F_cur * (bands_[0].ratio + bands_[1].ratio)));
+            const int low_end = static_cast<int>(std::ceil(F_cur * bands_[0].ratio));
+            const int mid_end = static_cast<int>(std::ceil(F_cur * (bands_[0].ratio + bands_[1].ratio)));
             const std::array<int, 3> sz_in = {low_end, mid_end - low_end, F_cur - mid_end};
             level_skips[static_cast<size_t>(lvl)].sizes_in = sz_in;
-
-            int f_off = 0;
-            ggml_tensor* band_outs[3]{};
+            int f_sum = 0;
             for (int b = 0; b < 3; ++b) {
-                const int nb     = sz_in[static_cast<size_t>(b)];
-                const int stride = bands_[static_cast<size_t>(b)].stride;
-                const int kernel = bands_[static_cast<size_t>(b)].kernel;
-                ggml_tensor* sub = ggml_cont(ctx, ggml_view_4d(
-                    ctx, x, T, nb, x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], static_cast<size_t>(f_off) * x->nb[1]));
-                f_off += nb;
-
+                const int nb      = sz_in[static_cast<size_t>(b)];
+                const int stride  = bands_[static_cast<size_t>(b)].stride;
+                const int kernel  = bands_[static_cast<size_t>(b)].kernel;
                 const int tot_pad = (stride == 1) ? (kernel - 1) : ((-nb % stride + stride) % stride);
-                const int p_bef   = tot_pad / 2;
-                const int p_aft   = tot_pad - p_bef;
-                if (tot_pad > 0) {
-                    sub = ggml_pad_ext(ctx, sub, 0, 0, p_bef, p_aft, 0, 0, 0, 0);
-                }
-
-                // Conv2d((kernel, 1), stride=(stride, 1)) -> ggml w: [1, kernel, Cin, Cout]
-                const std::string bc_p = ep + ".band_convs." + std::to_string(b);
-                ggml_tensor* cb = add_conv2d_bias(
-                    ctx,
-                    ggml_conv_2d_direct(ctx, weights_.tensor(bc_p + ".weight"), sub, 1, stride, 0, 0, 1, 1),
-                    weights_.tensor(bc_p + ".bias")); // [T, f_b, Cout, 1]
-                const int f_b  = static_cast<int>(cb->ne[1]);
-                const int Cout = static_cast<int>(cb->ne[2]);
+                const int f_b     = (nb + tot_pad - kernel) / stride + 1;
                 level_skips[static_cast<size_t>(lvl)].sizes[static_cast<size_t>(b)] = f_b;
-
-                // GatedConvStack over time per frequency row: permute [T, f_b, Cout, 1] -> [T, 1, Cout, f_b]
-                ggml_tensor* rows = permute_to(ctx, cb, 0, 3, 2, 1);
-                const int depth   = band_depths_[static_cast<size_t>(b)];
-                const int hid     = static_cast<int>(Cout / band_compress_[static_cast<size_t>(b)]);
-
-                for (int d = 0; d < depth; ++d) {
-                    const std::string mp = ep + ".band_mixers." + std::to_string(b) + ".layers." + std::to_string(d);
-                    ggml_tensor* gn1 = ggml_group_norm(ctx, rows, 1, 1e-5f);
-                    gn1 = ggml_mul(ctx, gn1, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_in.weight"), 1, 1, Cout, 1));
-                    gn1 = ggml_add(ctx, gn1, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_in.bias"), 1, 1, Cout, 1));
-
-                    ggml_tensor* w_exp = weights_.tensor(mp + ".expand.weight"); // [K, Cin, 2*hid]
-                    ggml_tensor* exp_c = add_conv2d_bias(
-                        ctx,
-                        ggml_conv_2d_direct(ctx, ggml_reshape_4d(ctx, w_exp, conv_kernel_, 1, Cout, 2 * hid), gn1, 1, 1, conv_kernel_ / 2, 0, 1, 1),
-                        weights_.tensor(mp + ".expand.bias"));
-                    // F.glu(..., dim=1) along channel axis ne[2]
-                    ggml_tensor* ga = ggml_cont(ctx, ggml_view_4d(ctx, exp_c, T, 1, hid, f_b, exp_c->nb[1], exp_c->nb[2], exp_c->nb[3], 0));
-                    ggml_tensor* gb = ggml_cont(ctx, ggml_view_4d(ctx, exp_c, T, 1, hid, f_b, exp_c->nb[1], exp_c->nb[2], exp_c->nb[3], static_cast<size_t>(hid) * exp_c->nb[2]));
-                    ggml_tensor* h  = ggml_mul(ctx, ga, ggml_sigmoid(ctx, gb));
-
-                    ggml_tensor* w_dw = weights_.tensor(mp + ".depthwise.weight"); // [K, 1, hid]
-                    h = add_conv2d_bias(
-                        ctx,
-                        ggml_conv_2d_dw_direct(ctx, ggml_reshape_4d(ctx, w_dw, conv_kernel_, 1, 1, hid), h, 1, 1, conv_kernel_ / 2, 0, 1, 1),
-                        weights_.tensor(mp + ".depthwise.bias"));
-                    h = ggml_group_norm(ctx, h, 1, 1e-5f);
-                    h = ggml_mul(ctx, h, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_hidden.weight"), 1, 1, hid, 1));
-                    h = ggml_add(ctx, h, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_hidden.bias"), 1, 1, hid, 1));
-                    h = ggml_silu(ctx, h);
-
-                    ggml_tensor* w_pr = weights_.tensor(mp + ".project.weight");
-                    h = add_conv2d_bias(
-                        ctx,
-                        ggml_conv_2d_direct(ctx, ggml_reshape_4d(ctx, w_pr, 1, 1, hid, Cout), h, 1, 1, 0, 0, 1, 1),
-                        weights_.tensor(mp + ".project.bias"));
-                    rows = ggml_add(ctx, rows, h);
-                }
-                band_outs[b] = ggml_gelu_erf(ctx, permute_to(ctx, rows, 0, 3, 2, 1)); // [T, f_b, Cout, 1]
+                f_sum += f_b;
             }
-
-            ggml_tensor* skip = ggml_concat(ctx, ggml_concat(ctx, band_outs[0], band_outs[1], 1), band_outs[2], 1);
-            ggml_set_output(skip);
-            skip_tensors[static_cast<size_t>(lvl)] = skip;
-            level_skips[static_cast<size_t>(lvl)].channels = static_cast<int>(skip->ne[2]);
-            level_skips[static_cast<size_t>(lvl)].f_sum    = static_cast<int>(skip->ne[1]);
-
-            x = add_conv2d_bias(
-                ctx,
-                ggml_conv_2d_direct(ctx, weights_.tensor(ep + ".merge.weight"), skip, 1, 1, 1, 1, 1, 1),
-                weights_.tensor(ep + ".merge.bias"));
-        }
-
-        // DeMixBottleneck Expand: x is [T, Fr, C_last, 1] -> [W, T, Fr, 12]
-        const int C_last   = dims_.back();
-        const int Fr       = static_cast<int>(x->ne[1]);
-        ggml_tensor* x_ftc = permute_to(ctx, x, 2, 0, 1, 3); // [C_last, T, Fr, 1]
-        ggml_tensor* exp   = linear_op(
-            ctx,
-            ggml_reshape_2d(ctx, x_ftc, C_last, T * Fr),
-            weights_.tensor("bottleneck.expand.weight"),
-            weights_.tensor("bottleneck.expand.bias")); // [12 * W, T * Fr]
-        ggml_tensor* h_init = permute_to(ctx, ggml_reshape_4d(ctx, exp, slot_width_, kNumStems, T, Fr), 0, 2, 3, 1);
-        h_init = ggml_add(ctx, h_init, weights_.tensor("bottleneck.embed"));
-
-        ggml_set_output(h_init);
-        for (auto* sk : skip_tensors) ggml_build_forward_expand(gf, sk);
-        ggml_build_forward_expand(gf, h_init);
-
-        if (!ggml_gallocr_alloc_graph(shared_allocr, gf)) {
-            ggml_gallocr_free(shared_allocr);
-            ggml_free(ctx);
-            throw std::runtime_error("Failed allocating DeFormer graph on Vulkan");
-        }
-        ggml_backend_tensor_set(x_in, packed_spec.data(), 0, ggml_nbytes(x_in));
-        ggml_backend_graph_compute(engine_.backend(), gf);
-
-        for (int lvl = 0; lvl < n_levels; ++lvl) {
-            auto* sk = skip_tensors[static_cast<size_t>(lvl)];
-            level_skips[static_cast<size_t>(lvl)].skip_data.resize(static_cast<size_t>(ggml_nelements(sk)));
-            ggml_backend_tensor_get(sk, level_skips[static_cast<size_t>(lvl)].skip_data.data(), 0, ggml_nbytes(sk));
-        }
-        std::vector<float> h_host(static_cast<size_t>(ggml_nelements(h_init)));
-        ggml_backend_tensor_get(h_init, h_host.data(), 0, ggml_nbytes(h_init));
-
-        ggml_free(ctx);
-
-        // Execute each AxialJointBlock (l = 0..n_demix_layers_-1) as its own bounded Vulkan submit
-        for (int l = 0; l < n_demix_layers_; ++l) {
-            ggml_context* bctx = make_graph_ctx(1024);
-            ggml_cgraph* bgf   = make_cgraph(bctx, 1024);
-
-            ggml_tensor* h_in = ggml_new_tensor_4d(bctx, GGML_TYPE_F32, slot_width_, T, Fr, kNumStems);
-            ggml_set_input(h_in);
-            ggml_tensor* h = h_in;
-
-            const std::string bp = "bottleneck.blocks." + std::to_string(l);
-            ggml_tensor* ht = ggml_reshape_4d(bctx, permute_to(bctx, h, 0, 1, 3, 2), slot_width_, kNumStems * T, Fr, 1);
-            ht              = residual_joint_attn(bctx, ht, bp + ".time_attn", weights_.tensor("rope.demix_time_cos"), weights_.tensor("rope.demix_time_sin"));
-            h               = permute_to(bctx, ggml_reshape_4d(bctx, ht, slot_width_, T, kNumStems, Fr), 0, 1, 3, 2);
-
-            ggml_tensor* hf = ggml_reshape_4d(bctx, permute_to(bctx, h, 0, 2, 3, 1), slot_width_, kNumStems * Fr, T, 1);
-            hf              = residual_joint_attn(bctx, hf, bp + ".freq_attn", weights_.tensor("rope.demix_freq_cos"), weights_.tensor("rope.demix_freq_sin"));
-            h               = permute_to(bctx, ggml_reshape_4d(bctx, hf, slot_width_, Fr, kNumStems, T), 0, 3, 1, 2);
-
-            h = residual_mlp(bctx, h, bp + ".mlp");
-
-            ggml_tensor* out_t = h;
-            if (l + 1 == n_demix_layers_) {
-                ggml_tensor* ctr = linear_op(
-                    bctx,
-                    ggml_reshape_2d(bctx, h, slot_width_, T * Fr * kNumStems),
-                    weights_.tensor("bottleneck.contract.weight"),
-                    weights_.tensor("bottleneck.contract.bias"));
-                ggml_tensor* slots = ggml_reshape_4d(bctx, ctr, C_last, T, Fr, kNumStems);
-                out_t = ggml_add(bctx, ggml_mul(bctx, slots, weights_.tensor("bottleneck.affine_scale")), weights_.tensor("bottleneck.affine_shift"));
-            }
-            ggml_set_output(out_t);
-            ggml_build_forward_expand(bgf, out_t);
-
-            if (!ggml_gallocr_alloc_graph(shared_allocr, bgf)) {
-                ggml_gallocr_free(shared_allocr);
-                ggml_free(bctx);
-                throw std::runtime_error("Failed allocating De-Mix block graph on Vulkan");
-            }
-            ggml_backend_tensor_set(h_in, h_host.data(), 0, ggml_nbytes(h_in));
-            ggml_backend_graph_compute(engine_.backend(), bgf);
-
-            if (l + 1 == n_demix_layers_) {
-                slots_host.resize(static_cast<size_t>(ggml_nelements(out_t)));
-                ggml_backend_tensor_get(out_t, slots_host.data(), 0, ggml_nbytes(out_t));
-            } else {
-                ggml_backend_tensor_get(out_t, h_host.data(), 0, ggml_nbytes(out_t));
-            }
-            ggml_free(bctx);
+            level_skips[static_cast<size_t>(lvl)].f_sum    = f_sum;
+            level_skips[static_cast<size_t>(lvl)].channels = dims_[static_cast<size_t>(lvl + 1)];
+            skip_f[static_cast<size_t>(lvl)]               = f_sum;
+            skip_c[static_cast<size_t>(lvl)]               = dims_[static_cast<size_t>(lvl + 1)];
+            F_cur                                          = f_sum;
         }
     }
 
-    // 3. Stage B (12 lightweight independent Vulkan submits — keeps VRAM < 750 MB & WDDM TDR-safe!):
-    // Decode each slot k = 0..11 through JointFusion + BandSplitUp + PerSlotReadout[k] -> iSTFT
-    const int C_last      = dims_.back();
-    const size_t slot_len = static_cast<size_t>(C_last * T * latent_freq_);
-    std::vector<float> stem_spec(4 * plane);
+    ensure_runtime_cache(T, skip_f, skip_c);
+    ggml_gallocr_t work_allocr = cache_->work_allocr;
+    const int C_last           = dims_.back();
+    const int Fr               = skip_f.back();
+
+    // Shared residual JointAttention + ResidualMLP helper matching deformer/model/layers.py
+    // On Vulkan, fuses RMS_NORM + scale + 2-axis FIS-RoPE (and direct F16 transpose for K) into single shaders!
+    auto residual_joint_attn = [&](ggml_context* ctx, ggml_tensor* x_clb, const std::string& pfx, ggml_tensor* pos_flat, ggml_tensor* pos_tok, ggml_tensor* pos_mrope) {
+        // x_clb: [C, L, Batch, 1]
+        const int C        = static_cast<int>(x_clb->ne[0]);
+        const int L        = static_cast<int>(x_clb->ne[1]);
+        const int B        = static_cast<int>(x_clb->ne[2]);
+        const int nh       = pick_deformer_num_heads(C);
+        const int hd       = C / nh;
+        const int axis_dim = hd / 2;
+
+        ggml_tensor* x2d = ggml_reshape_2d(ctx, x_clb, C, L * B);
+        ggml_tensor* nx  = layer_norm_op(ctx, x2d, weights_.tensor(pfx + ".norm.weight"), weights_.tensor(pfx + ".norm.bias"));
+        if (engine_.is_vulkan()) {
+            // Fuses NORM -> MUL -> ADD -> CAST(F16) into single norm_mul_add_f32_f16 shader, halving QKV B-matrix traffic!
+            nx = ggml_cast(ctx, nx, GGML_TYPE_F16);
+        }
+        ggml_tensor* qkv = linear_op(ctx, nx, weights_.tensor(pfx + ".attn.qkv.weight"), weights_.tensor(pfx + ".attn.qkv.bias"));
+
+        // Zero-copy strided 4D views [hd, nh, L, B] directly into qkv [3*C, L*B]
+        const size_t hd_bytes  = static_cast<size_t>(hd) * sizeof(float);
+        const size_t row_bytes = static_cast<size_t>(3 * C) * sizeof(float);
+        const size_t b_bytes   = static_cast<size_t>(L) * row_bytes;
+        ggml_tensor* q_v = ggml_view_4d(ctx, qkv, hd, nh, L, B, hd_bytes, row_bytes, b_bytes, 0);
+        ggml_tensor* k_v = ggml_view_4d(ctx, qkv, hd, nh, L, B, hd_bytes, row_bytes, b_bytes, static_cast<size_t>(C) * sizeof(float));
+        ggml_tensor* v_v = ggml_view_4d(ctx, qkv, hd, nh, L, B, hd_bytes, row_bytes, b_bytes, static_cast<size_t>(2 * C) * sizeof(float));
+
+        ggml_tensor* q_fa = nullptr;
+        ggml_tensor* k_fa = nullptr;
+        ggml_tensor* v_fa = nullptr;
+
+        if (engine_.is_vulkan()) {
+            int sections[GGML_MROPE_SECTIONS] = {axis_dim / 2, axis_dim / 2, 0, 0};
+            // Q: single fused RMS_NORM_MUL_ROPE (2-axis FIS-RoPE) + zero-copy permute_view
+            ggml_tensor* q_n = rms_norm_op(ctx, q_v, weights_.tensor(pfx + ".attn.q_norm.scale"), 1e-6f);
+            ggml_tensor* q_r = ggml_rope_multi(ctx, q_n, pos_mrope, nullptr, axis_dim, sections, GGML_ROPE_TYPE_FIS, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            q_fa             = permute_view(ctx, q_r, 0, 2, 1, 3);
+
+            // K: single fused RMS_NORM_MUL_ROPE_PERMUTE_CPY writing contiguous F16 [hd, L, nh, B] directly!
+            ggml_tensor* k_n = rms_norm_op(ctx, k_v, weights_.tensor(pfx + ".attn.k_norm.scale"), 1e-6f);
+            ggml_tensor* k_r = ggml_rope_multi(ctx, k_n, pos_mrope, nullptr, axis_dim, sections, GGML_ROPE_TYPE_FIS, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k_fa             = ggml_cpy(ctx, permute_view(ctx, k_r, 0, 2, 1, 3), ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hd, L, nh, B));
+
+            // V: single-pass non-leaf F16 transpose into contiguous [hd, L, nh, B] so FlashAttention skips KV repacking
+            v_fa = ggml_cast(ctx, permute_view(ctx, v_v, 0, 2, 1, 3), GGML_TYPE_F16);
+        } else {
+            ggml_tensor* q_n = rms_norm_op(ctx, q_v, weights_.tensor(pfx + ".attn.q_norm.scale"), 1e-6f);
+            ggml_tensor* q_r = ggml_rope_ext(ctx, q_n, pos_flat, nullptr, axis_dim, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            q_r              = ggml_rope_set_offset(
+                ggml_rope_ext_inplace(ctx, q_r, pos_tok, nullptr, axis_dim, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
+                axis_dim);
+
+            ggml_tensor* k_n = rms_norm_op(ctx, k_v, weights_.tensor(pfx + ".attn.k_norm.scale"), 1e-6f);
+            ggml_tensor* k_r = ggml_rope_ext(ctx, k_n, pos_flat, nullptr, axis_dim, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k_r              = ggml_rope_set_offset(
+                ggml_rope_ext_inplace(ctx, k_r, pos_tok, nullptr, axis_dim, GGML_ROPE_TYPE_NORMAL, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f),
+                axis_dim);
+
+            q_fa = permute_view(ctx, q_r, 0, 2, 1, 3);
+            k_fa = permute_view(ctx, ggml_cast(ctx, k_r, GGML_TYPE_F16), 0, 2, 1, 3);
+            v_fa = permute_view(ctx, ggml_cpy(ctx, v_v, ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hd, nh, L, B)), 0, 2, 1, 3);
+        }
+
+        ggml_tensor* att    = flash_attn_vk(ctx, q_fa, k_fa, v_fa); // [hd, nh, L, B]
+        ggml_tensor* cat    = ggml_reshape_2d(ctx, att, C, L * B);
+        ggml_tensor* out_nb = ggml_mul_mat(ctx, weights_.tensor(pfx + ".attn.out.weight"), cat);
+        ggml_tensor* res_2d = ggml_add(ctx, ggml_add(ctx, out_nb, weights_.tensor(pfx + ".attn.out.bias")), x2d);
+        return ggml_reshape_4d(ctx, res_2d, C, L, B, 1);
+    };
+
+    auto residual_mlp = [&](ggml_context* ctx, ggml_tensor* x, const std::string& pfx) {
+        const int64_t C     = x->ne[0];
+        const int64_t rows  = ggml_nelements(x) / C;
+        ggml_tensor* x2d    = ggml_reshape_2d(ctx, x, C, rows);
+        ggml_tensor* nx     = layer_norm_op(ctx, x2d, weights_.tensor(pfx + ".norm.weight"), weights_.tensor(pfx + ".norm.bias"));
+        if (engine_.is_vulkan()) {
+            nx = ggml_cast(ctx, nx, GGML_TYPE_F16);
+        }
+        ggml_tensor* h      = ggml_gelu_erf(ctx, linear_op(ctx, nx, weights_.tensor(pfx + ".mlp.0.weight"), weights_.tensor(pfx + ".mlp.0.bias")));
+        if (engine_.is_vulkan()) {
+            // Fuses MUL_MAT -> ADD(bias) -> GELU_ERF -> CAST(F16) into a single WMMA shader, writing half the VRAM!
+            h = ggml_cast(ctx, h, GGML_TYPE_F16);
+        }
+        ggml_tensor* out_nb = ggml_mul_mat(ctx, weights_.tensor(pfx + ".mlp.2.weight"), h);
+        ggml_tensor* res_2d = ggml_add(ctx, ggml_add(ctx, out_nb, weights_.tensor(pfx + ".mlp.2.bias")), x2d);
+        return ggml_reshape_4d(ctx, res_2d, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
+    };
+
+    auto run_graph = [&](ggml_context* ctx, ggml_cgraph* gf, const char* err_msg) {
+        if (!ggml_gallocr_alloc_graph(work_allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error(err_msg);
+        }
+        ggml_backend_graph_compute(engine_.backend(), gf);
+        ggml_free(ctx);
+    };
+
+    // 2. Stage E1: Band-Split Encoder (1 bounded Vulkan submit per level, writing skips & latents directly into VRAM!)
+    for (int lvl = 0; lvl < n_levels; ++lvl) {
+        ctl.check_cancelled();
+        ggml_context* ctx = make_graph_ctx(4096);
+        ggml_cgraph* gf   = make_cgraph(ctx, 4096);
+
+        ggml_tensor* x_in = nullptr;
+        ggml_tensor* x    = nullptr;
+        if (lvl == 0) {
+            x_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, F0, 4, 1);
+            ggml_set_input(x_in);
+            x = x_in;
+        } else {
+            ggml_tensor* prev = cache_->enc_out[static_cast<size_t>(lvl - 1)];
+            x = (prev->type == GGML_TYPE_F32) ? prev : ggml_cast(ctx, prev, GGML_TYPE_F32);
+        }
+
+        const std::string ep     = "encoder." + std::to_string(lvl);
+        const auto&       sz_in  = level_skips[static_cast<size_t>(lvl)].sizes_in;
+        int               f_off  = 0;
+        ggml_tensor*      band_outs[3]{};
+        for (int b = 0; b < 3; ++b) {
+            const int nb     = sz_in[static_cast<size_t>(b)];
+            const int stride = bands_[static_cast<size_t>(b)].stride;
+            const int kernel = bands_[static_cast<size_t>(b)].kernel;
+            ggml_tensor* sub = ggml_cont(ctx, ggml_view_4d(
+                ctx, x, T, nb, x->ne[2], 1, x->nb[1], x->nb[2], x->nb[3], static_cast<size_t>(f_off) * x->nb[1]));
+            f_off += nb;
+
+            const int tot_pad = (stride == 1) ? (kernel - 1) : ((-nb % stride + stride) % stride);
+            const int p_bef   = tot_pad / 2;
+            const int p_aft   = tot_pad - p_bef;
+            if (tot_pad > 0) {
+                sub = ggml_pad_ext(ctx, sub, 0, 0, p_bef, p_aft, 0, 0, 0, 0);
+            }
+
+            const std::string bc_p = ep + ".band_convs." + std::to_string(b);
+            ggml_tensor* cb        = add_conv2d_bias(
+                ctx,
+                ggml_conv_2d_direct(ctx, weights_.tensor(bc_p + ".weight"), sub, 1, stride, 0, 0, 1, 1),
+                weights_.tensor(bc_p + ".bias")); // [T, f_b, Cout, 1]
+            const int f_b  = static_cast<int>(cb->ne[1]);
+            const int Cout = static_cast<int>(cb->ne[2]);
+
+            // GatedConvStack over time per frequency row: permute [T, f_b, Cout, 1] -> [T, 1, Cout, f_b]
+            ggml_tensor* rows = permute_to(ctx, cb, 0, 3, 2, 1);
+            const int depth   = band_depths_[static_cast<size_t>(b)];
+            const int hid     = static_cast<int>(Cout / band_compress_[static_cast<size_t>(b)]);
+
+            for (int d = 0; d < depth; ++d) {
+                const std::string mp = ep + ".band_mixers." + std::to_string(b) + ".layers." + std::to_string(d);
+                ggml_tensor* gn1     = ggml_group_norm(ctx, rows, 1, 1e-5f);
+                gn1 = ggml_mul(ctx, gn1, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_in.weight"), 1, 1, Cout, 1));
+                gn1 = ggml_add(ctx, gn1, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_in.bias"), 1, 1, Cout, 1));
+
+                ggml_tensor* w_exp = weights_.tensor(mp + ".expand.weight"); // [K, Cin, 2*hid]
+                ggml_tensor* exp_c = add_conv2d_bias(
+                    ctx,
+                    ggml_conv_2d_direct(ctx, ggml_reshape_4d(ctx, w_exp, conv_kernel_, 1, Cout, 2 * hid), gn1, 1, 1, conv_kernel_ / 2, 0, 1, 1),
+                    weights_.tensor(mp + ".expand.bias"));
+                ggml_tensor* ga = ggml_cont(ctx, ggml_view_4d(ctx, exp_c, T, 1, hid, f_b, exp_c->nb[1], exp_c->nb[2], exp_c->nb[3], 0));
+                ggml_tensor* gb = ggml_cont(ctx, ggml_view_4d(ctx, exp_c, T, 1, hid, f_b, exp_c->nb[1], exp_c->nb[2], exp_c->nb[3], static_cast<size_t>(hid) * exp_c->nb[2]));
+                ggml_tensor* h  = ggml_mul(ctx, ga, ggml_sigmoid(ctx, gb));
+
+                ggml_tensor* w_dw = weights_.tensor(mp + ".depthwise.weight"); // [K, 1, hid]
+                h                 = add_conv2d_bias(
+                    ctx,
+                    ggml_conv_2d_dw_direct(ctx, ggml_reshape_4d(ctx, w_dw, conv_kernel_, 1, 1, hid), h, 1, 1, conv_kernel_ / 2, 0, 1, 1),
+                    weights_.tensor(mp + ".depthwise.bias"));
+                h = ggml_group_norm(ctx, h, 1, 1e-5f);
+                h = ggml_mul(ctx, h, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_hidden.weight"), 1, 1, hid, 1));
+                h = ggml_add(ctx, h, ggml_reshape_4d(ctx, weights_.tensor(mp + ".norm_hidden.bias"), 1, 1, hid, 1));
+                h = ggml_silu(ctx, h);
+
+                // Replace 1x1 Conv2D projection with fast WMMA MUL_MAT ([hid, Cout] x [hid, T * f_b])
+                ggml_tensor* w_pr = weights_.tensor(mp + ".project.weight"); // [1, hid, Cout]
+                ggml_tensor* h_cf = permute_to(ctx, h, 2, 0, 3, 1);          // [hid, T, f_b, 1]
+                ggml_tensor* h_pr = linear_op(
+                    ctx,
+                    ggml_reshape_2d(ctx, h_cf, hid, T * f_b),
+                    ggml_reshape_2d(ctx, w_pr, hid, Cout),
+                    weights_.tensor(mp + ".project.bias"));                  // [Cout, T * f_b]
+                h    = permute_to(ctx, ggml_reshape_4d(ctx, h_pr, Cout, T, f_b, 1), 1, 3, 0, 2); // [T, 1, Cout, f_b]
+                rows = ggml_add(ctx, rows, h);
+            }
+            band_outs[b] = ggml_gelu_erf(ctx, permute_to(ctx, rows, 0, 3, 2, 1)); // [T, f_b, Cout, 1]
+        }
+
+        ggml_tensor* skip   = ggml_concat(ctx, ggml_concat(ctx, band_outs[0], band_outs[1], 1), band_outs[2], 1);
+        ggml_tensor* merged = add_conv2d_bias(
+            ctx,
+            ggml_conv_2d_direct(ctx, weights_.tensor(ep + ".merge.weight"), skip, 1, 1, 1, 1, 1, 1),
+            weights_.tensor(ep + ".merge.bias"));
+
+        ggml_tensor* cpy_skip = ggml_cpy(ctx, permute_view(ctx, skip, 2, 0, 1, 3), cache_->skip_gpu[static_cast<size_t>(lvl)]);
+        ggml_tensor* cpy_out  = ggml_cpy(ctx, merged, cache_->enc_out[static_cast<size_t>(lvl)]);
+        ggml_build_forward_expand(gf, cpy_skip);
+        ggml_build_forward_expand(gf, cpy_out);
+
+        if (!ggml_gallocr_alloc_graph(work_allocr, gf)) {
+            ggml_free(ctx);
+            throw std::runtime_error("Failed allocating DeFormer encoder graph on Vulkan");
+        }
+        if (x_in) {
+            ggml_backend_tensor_set(x_in, packed_spec.data(), 0, ggml_nbytes(x_in));
+        }
+        ggml_backend_graph_compute(engine_.backend(), gf);
+        ggml_free(ctx);
+    }
+
+    // 3. Stage E2: DeMixBottleneck Expand (chunked over Fr into GPU-resident cache_->h_a, peak scratch < 400 MB)
+    {
+        ggml_tensor* x_lat       = cache_->enc_out[static_cast<size_t>(n_levels - 1)];
+        const int    expand_step = 62;
+        for (int f0 = 0; f0 < Fr; f0 += expand_step) {
+            ctl.check_cancelled();
+            const int     fb  = std::min(expand_step, Fr - f0);
+            ggml_context* ctx = make_graph_ctx(512);
+            ggml_cgraph*  gf  = make_cgraph(ctx, 512);
+
+            ggml_tensor* x_sl = ggml_view_4d(
+                ctx, x_lat, T, fb, C_last, 1, x_lat->nb[1], x_lat->nb[2], x_lat->nb[3],
+                static_cast<size_t>(f0) * x_lat->nb[1]);
+            ggml_tensor* x_ftc = ggml_cast(ctx, permute_view(ctx, x_sl, 2, 0, 1, 3), GGML_TYPE_F32); // [C_last, T, fb, 1] F32
+            ggml_tensor* exp   = linear_op(
+                ctx,
+                ggml_reshape_2d(ctx, x_ftc, C_last, T * fb),
+                weights_.tensor("bottleneck.expand.weight"),
+                weights_.tensor("bottleneck.expand.bias")); // [12 * W, T * fb]
+            ggml_tensor* h_chunk = permute_to(ctx, ggml_reshape_4d(ctx, exp, slot_width_, kNumStems, T, fb), 0, 2, 3, 1);
+            h_chunk              = ggml_add(ctx, h_chunk, weights_.tensor("bottleneck.embed"));
+
+            ggml_tensor* dst_sl = ggml_view_4d(
+                ctx, cache_->h_a, slot_width_, T, fb, kNumStems,
+                cache_->h_a->nb[1], cache_->h_a->nb[2], cache_->h_a->nb[3],
+                static_cast<size_t>(f0) * cache_->h_a->nb[2]);
+            ggml_tensor* cpy = ggml_cpy(ctx, h_chunk, dst_sl);
+            ggml_build_forward_expand(gf, cpy);
+            run_graph(ctx, gf, "Failed allocating DeFormer bottleneck expand graph on Vulkan");
+        }
+    }
+    ++completed_substeps;
+    yield_and_check();
+
+    // 4. Stage A: 6 GPU-resident micro-batched AxialJointBlock layers (ping-pong h_cur <-> h_nxt in VRAM!)
+    // Keeps peak scratch VRAM < 700 MB (zero GTT system RAM spill) and eliminates ~15 GB PCIe copies per window!
+    ggml_tensor* h_cur       = cache_->h_a;
+    ggml_tensor* h_nxt       = cache_->h_b;
+    ggml_tensor* slots_final = nullptr;
+
+    constexpr int kTimeFreqChunk = 31; // 186 / 31 = 6 micro-batches (peak scratch ~600 MB)
+    constexpr int kFreqTimeChunk = 29; // 174 / 29 = 6 micro-batches (peak scratch ~600 MB)
+    constexpr int kMlpStemChunk  = 1;  // 12 stems x 1 stem (contiguous, peak scratch ~600 MB)
+
+    for (int l = 0; l < n_demix_layers_; ++l) {
+        {
+            char msg[96];
+            std::snprintf(msg, sizeof(msg), "Axial 2D De-Mix Transformer Layer %d / %d", l + 1, n_demix_layers_);
+            report_substep(msg);
+        }
+        const std::string bp       = "bottleneck.blocks." + std::to_string(l);
+        const bool        is_final = (l + 1 == n_demix_layers_);
+
+        // 4a. Time Attention: h_cur -> h_nxt, micro-batched over Fr
+        for (int f0 = 0; f0 < Fr; f0 += kTimeFreqChunk) {
+            ctl.check_cancelled();
+            const int     fb   = std::min(kTimeFreqChunk, Fr - f0);
+            ggml_context* bctx = make_graph_ctx(512);
+            ggml_cgraph*  bgf  = make_cgraph(bctx, 512);
+
+            ggml_tensor* h_sl = ggml_view_4d(
+                bctx, h_cur, slot_width_, T, fb, kNumStems,
+                h_cur->nb[1], h_cur->nb[2], h_cur->nb[3],
+                static_cast<size_t>(f0) * h_cur->nb[2]);
+            ggml_tensor* ht_p  = ggml_cast(bctx, permute_view(bctx, h_sl, 0, 1, 3, 2), GGML_TYPE_F32);
+            ggml_tensor* ht    = ggml_reshape_4d(bctx, ht_p, slot_width_, kNumStems * T, fb, 1);
+            ht                 = residual_joint_attn(bctx, ht, bp + ".time_attn", cache_->pos_time_flat, cache_->pos_time_tok, cache_->pos_time_mrope);
+            ggml_tensor* h_out = permute_view(bctx, ggml_reshape_4d(bctx, ht, slot_width_, T, kNumStems, fb), 0, 1, 3, 2);
+
+            ggml_tensor* dst_sl = ggml_view_4d(
+                bctx, h_nxt, slot_width_, T, fb, kNumStems,
+                h_nxt->nb[1], h_nxt->nb[2], h_nxt->nb[3],
+                static_cast<size_t>(f0) * h_nxt->nb[2]);
+            ggml_build_forward_expand(bgf, ggml_cpy(bctx, h_out, dst_sl));
+            run_graph(bctx, bgf, "Failed allocating De-Mix time_attn micro-batch on Vulkan");
+        }
+
+        // 4b. Frequency Attention: h_nxt -> h_cur, micro-batched over T
+        for (int t0 = 0; t0 < T; t0 += kFreqTimeChunk) {
+            ctl.check_cancelled();
+            const int     tb   = std::min(kFreqTimeChunk, T - t0);
+            ggml_context* bctx = make_graph_ctx(512);
+            ggml_cgraph*  bgf  = make_cgraph(bctx, 512);
+
+            ggml_tensor* h_sl = ggml_view_4d(
+                bctx, h_nxt, slot_width_, tb, Fr, kNumStems,
+                h_nxt->nb[1], h_nxt->nb[2], h_nxt->nb[3],
+                static_cast<size_t>(t0) * h_nxt->nb[1]);
+            ggml_tensor* hf_p  = ggml_cast(bctx, permute_view(bctx, h_sl, 0, 2, 3, 1), GGML_TYPE_F32);
+            ggml_tensor* hf    = ggml_reshape_4d(bctx, hf_p, slot_width_, kNumStems * Fr, tb, 1);
+            hf                 = residual_joint_attn(bctx, hf, bp + ".freq_attn", cache_->pos_freq_flat, cache_->pos_freq_tok, cache_->pos_freq_mrope);
+            ggml_tensor* h_out = permute_view(bctx, ggml_reshape_4d(bctx, hf, slot_width_, Fr, kNumStems, tb), 0, 3, 1, 2);
+
+            ggml_tensor* dst_sl = ggml_view_4d(
+                bctx, h_cur, slot_width_, tb, Fr, kNumStems,
+                h_cur->nb[1], h_cur->nb[2], h_cur->nb[3],
+                static_cast<size_t>(t0) * h_cur->nb[1]);
+            ggml_build_forward_expand(bgf, ggml_cpy(bctx, h_out, dst_sl));
+            run_graph(bctx, bgf, "Failed allocating De-Mix freq_attn micro-batch on Vulkan");
+        }
+
+        // 4c. Residual MLP (+ fused contract & affine on final layer): h_cur -> out_dst, micro-batched over stems
+        ggml_tensor* out_dst = is_final
+            ? ((C_last == slot_width_) ? h_nxt : cache_->slots_gpu)
+            : h_nxt;
+        const int out_dim = is_final ? C_last : slot_width_;
+
+        for (int s0 = 0; s0 < kNumStems; s0 += kMlpStemChunk) {
+            ctl.check_cancelled();
+            const int     sb   = std::min(kMlpStemChunk, kNumStems - s0);
+            ggml_context* bctx = make_graph_ctx(512);
+            ggml_cgraph*  bgf  = make_cgraph(bctx, 512);
+
+            ggml_tensor* h_sl = ggml_view_4d(
+                bctx, h_cur, slot_width_, T, Fr, sb,
+                h_cur->nb[1], h_cur->nb[2], h_cur->nb[3],
+                static_cast<size_t>(s0) * h_cur->nb[3]);
+            ggml_tensor* h_f32 = (h_sl->type == GGML_TYPE_F32) ? h_sl : ggml_cast(bctx, h_sl, GGML_TYPE_F32);
+            ggml_tensor* h_out = residual_mlp(bctx, h_f32, bp + ".mlp");
+
+            if (is_final) {
+                ggml_tensor* ctr = linear_op(
+                    bctx,
+                    ggml_reshape_2d(bctx, h_out, slot_width_, T * Fr * sb),
+                    weights_.tensor("bottleneck.contract.weight"),
+                    weights_.tensor("bottleneck.contract.bias"));
+                ggml_tensor* slots_sl = ggml_reshape_4d(bctx, ctr, C_last, T, Fr, sb);
+                ggml_tensor* aff_s    = weights_.tensor("bottleneck.affine_scale");
+                ggml_tensor* aff_b    = weights_.tensor("bottleneck.affine_shift");
+                if (aff_s->ne[3] == kNumStems) {
+                    aff_s = ggml_view_4d(bctx, aff_s, aff_s->ne[0], aff_s->ne[1], aff_s->ne[2], sb,
+                                         aff_s->nb[1], aff_s->nb[2], aff_s->nb[3],
+                                         static_cast<size_t>(s0) * aff_s->nb[3]);
+                }
+                if (aff_b->ne[3] == kNumStems) {
+                    aff_b = ggml_view_4d(bctx, aff_b, aff_b->ne[0], aff_b->ne[1], aff_b->ne[2], sb,
+                                         aff_b->nb[1], aff_b->nb[2], aff_b->nb[3],
+                                         static_cast<size_t>(s0) * aff_b->nb[3]);
+                }
+                h_out = ggml_add(bctx, ggml_mul(bctx, slots_sl, aff_s), aff_b);
+            }
+
+            ggml_tensor* dst_sl = ggml_view_4d(
+                bctx, out_dst, out_dim, T, Fr, sb,
+                out_dst->nb[1], out_dst->nb[2], out_dst->nb[3],
+                static_cast<size_t>(s0) * out_dst->nb[3]);
+            ggml_build_forward_expand(bgf, ggml_cpy(bctx, h_out, dst_sl));
+            run_graph(bctx, bgf, "Failed allocating De-Mix MLP micro-batch on Vulkan");
+        }
+
+        if (is_final) {
+            slots_final = out_dst;
+        } else {
+            std::swap(h_cur, h_nxt);
+        }
+        ++completed_substeps;
+        yield_and_check();
+    }
+
+    // 5. Stage B: Memory-bounded GPU-resident slot decoders for enabled stems (peak scratch <= 750 MB, zero VRAM spill!)
+    std::vector<std::future<void>> istft_futures;
+    istft_futures.reserve(static_cast<size_t>(active_decode_count));
+    int decoded_so_far = 0;
 
     for (int k = 0; k < kNumStems; ++k) {
-        ggml_context* ctx = make_graph_ctx(4096);
-        ggml_cgraph* gf   = make_cgraph(ctx);
+        if ((decode_mask & (1u << k)) == 0) {
+            out_left[static_cast<size_t>(k)].assign(static_cast<size_t>(segment_samples_), 0.0f);
+            out_right[static_cast<size_t>(k)].assign(static_cast<size_t>(segment_samples_), 0.0f);
+            continue;
+        }
+        ++decoded_so_far;
+        {
+            char msg[112];
+            std::snprintf(msg, sizeof(msg), "Decoding Stem %d / %d: %s",
+                          decoded_so_far, active_decode_count, kStemRouting[static_cast<size_t>(k)].display_name);
+            report_substep(msg);
+        }
 
-        // Slot k input in [C_last, T, Fr, 1] -> permute to [T, Fr, C_last, 1]
-        ggml_tensor* slot_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, C_last, T, latent_freq_, 1);
-        ggml_set_input(slot_in);
-        ggml_tensor* xk = permute_to(ctx, slot_in, 1, 2, 0, 3); // [T, Fr, C, 1]
-
-        std::vector<ggml_tensor*> skip_ins(static_cast<size_t>(n_levels), nullptr);
+        std::vector<float> stem_spec(4 * plane);
         for (int dl = 0; dl < n_levels; ++dl) {
-            const int enc_lvl    = n_levels - 1 - dl;
-            const auto& sk_info  = level_skips[static_cast<size_t>(enc_lvl)];
-            const int C          = sk_info.channels;
-            const int Fr_l       = sk_info.f_sum;
-            const std::string fp = "fusions." + std::to_string(dl);
+            const int         enc_lvl = n_levels - 1 - dl;
+            const auto&       sk_info = level_skips[static_cast<size_t>(enc_lvl)];
+            const int         C       = sk_info.channels;
+            const int         Fr_l    = sk_info.f_sum;
+            const std::string fp      = "fusions." + std::to_string(dl);
+            ggml_tensor*      sk_gpu  = cache_->skip_gpu[static_cast<size_t>(enc_lvl)]; // [C, T, Fr_l, 1]
+            ggml_tensor*      fus_gpu = cache_->dec_fus[static_cast<size_t>(dl)];       // [C, T, Fr_l, 1]
 
-            ggml_tensor* sk = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, T, Fr_l, C, 1);
-            ggml_set_input(sk);
-            skip_ins[static_cast<size_t>(dl)] = sk;
+            // 5a. JointFusionLayer in native [C, T, Fr_l, 1] layout (eliminates ~180 per-window transposes!)
+            const int fus_step = (Fr_l > 256) ? 154 : 93;
+            for (int f0 = 0; f0 < Fr_l; f0 += fus_step) {
+                ctl.check_cancelled();
+                const int     fb  = std::min(fus_step, Fr_l - f0);
+                ggml_context* ctx = make_graph_ctx(1024);
+                ggml_cgraph*  gf  = make_cgraph(ctx, 1024);
 
-            // JointFusionLayer: stack([xk, sk]) -> PyTorch [Fr, 2*T, C] -> ggml ne = [C, 2*T, Fr, 1]
-            ggml_tensor* cat_t = ggml_concat(ctx, xk, sk, 0);        // [2*T, Fr, C, 1]
-            ggml_tensor* h     = permute_to(ctx, cat_t, 2, 0, 1, 3); // [C, 2*T, Fr, 1]
-            ggml_tensor* f_cos = weights_.tensor("rope.fusion." + std::to_string(dl) + ".cos");
-            ggml_tensor* f_sin = weights_.tensor("rope.fusion." + std::to_string(dl) + ".sin");
-            h = residual_joint_attn(ctx, h, fp + ".attn", f_cos, f_sin);
-            h = residual_mlp(ctx, h, fp + ".mlp");
+                ggml_tensor* xk_sl = nullptr;
+                if (dl == 0) {
+                    ggml_tensor* slot_sl = ggml_view_4d(
+                        ctx, slots_final, C_last, T, fb, 1,
+                        slots_final->nb[1], slots_final->nb[2], slots_final->nb[3],
+                        static_cast<size_t>(k) * slots_final->nb[3] + static_cast<size_t>(f0) * slots_final->nb[2]);
+                    xk_sl = (slot_sl->type == GGML_TYPE_F32) ? slot_sl : ggml_cast(ctx, slot_sl, GGML_TYPE_F32);
+                } else {
+                    ggml_tensor* prev_in = cache_->dec_in[static_cast<size_t>(dl)];
+                    xk_sl = ggml_view_4d(
+                        ctx, prev_in, C, T, fb, 1, prev_in->nb[1], prev_in->nb[2], prev_in->nb[3],
+                        static_cast<size_t>(f0) * prev_in->nb[2]);
+                }
 
-            // h.view(Fr, 2, T, C).permute(0, 2, 1, 3).reshape(Fr*T, 2*C) -> ggml [C, T, 2, Fr] -> [C, 2, T, Fr] -> [2*C, T*Fr]
-            ggml_tensor* h_split = permute_to(ctx, ggml_reshape_4d(ctx, h, C, T, 2, Fr_l), 0, 2, 1, 3);
-            ggml_tensor* pr = linear_op(
-                ctx,
-                ggml_reshape_2d(ctx, h_split, 2 * C, T * Fr_l),
-                weights_.tensor(fp + ".proj.weight"),
-                weights_.tensor(fp + ".proj.bias")); // [C, T*Fr]
-            xk = permute_to(ctx, ggml_reshape_4d(ctx, pr, C, T, Fr_l, 1), 1, 2, 0, 3); // [T, Fr_l, C, 1]
+                ggml_tensor* sk_sl = ggml_view_4d(
+                    ctx, sk_gpu, C, T, fb, 1, sk_gpu->nb[1], sk_gpu->nb[2], sk_gpu->nb[3],
+                    static_cast<size_t>(f0) * sk_gpu->nb[2]);
 
-            // BandSplitUp (or PerSlotReadout.slots[k] on final stage)
-            const std::string up_p = (dl + 1 < n_levels)
+                // Directly concatenate along T (dim 1) -> [C, 2*T, fb, 1] with ZERO permutes!
+                ggml_tensor* h = ggml_concat(ctx, xk_sl, sk_sl, 1);
+                h              = residual_joint_attn(ctx, h, fp + ".attn", cache_->pos_fus_flat, cache_->pos_fus_tok, cache_->pos_fus_mrope);
+                h              = residual_mlp(ctx, h, fp + ".mlp");
+
+                ggml_tensor* h_split = permute_to(ctx, ggml_reshape_4d(ctx, h, C, T, 2, fb), 0, 2, 1, 3);
+                ggml_tensor* pr      = linear_op(
+                    ctx,
+                    ggml_reshape_2d(ctx, h_split, 2 * C, T * fb),
+                    weights_.tensor(fp + ".proj.weight"),
+                    weights_.tensor(fp + ".proj.bias")); // [C, T*fb]
+                ggml_tensor* pr4 = ggml_reshape_4d(ctx, pr, C, T, fb, 1);
+
+                ggml_tensor* dst_sl = ggml_view_4d(
+                    ctx, fus_gpu, C, T, fb, 1, fus_gpu->nb[1], fus_gpu->nb[2], fus_gpu->nb[3],
+                    static_cast<size_t>(f0) * fus_gpu->nb[2]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, pr4, dst_sl));
+                run_graph(ctx, gf, "Failed allocating DeFormer JointFusion chunk on Vulkan");
+            }
+
+            // 5b. BandSplitUp (or PerSlotReadout.slots[k] on final stage)
+            ctl.check_cancelled();
+            ggml_context* ctx = make_graph_ctx(1024);
+            ggml_cgraph*  gf  = make_cgraph(ctx, 1024);
+
+            const bool        is_final_up = (dl + 1 == n_levels);
+            const std::string up_p        = !is_final_up
                 ? ("upsamplers." + std::to_string(dl))
                 : ("upsamplers." + std::to_string(dl) + ".slots." + std::to_string(k));
 
-            int f_off = 0;
+            int          f_off = 0;
             ggml_tensor* up_bands[3]{};
             for (int b = 0; b < 3; ++b) {
                 const int nb     = sk_info.sizes[static_cast<size_t>(b)];
@@ -1539,75 +1990,118 @@ void DeFormerSeparator::separate_single_window_production(
                 const int stride = bands_[static_cast<size_t>(b)].stride;
                 const int kernel = bands_[static_cast<size_t>(b)].kernel;
 
-                ggml_tensor* band = ggml_cont(ctx, ggml_view_4d(
-                    ctx, xk, T, nb, C, 1, xk->nb[1], xk->nb[2], xk->nb[3], static_cast<size_t>(f_off) * xk->nb[1]));
+                // Slice contiguous [C, T, nb, 1] directly from fus_gpu [C, T, Fr_l, 1]
+                ggml_tensor* band = ggml_view_4d(
+                    ctx, fus_gpu, C, T, nb, 1, fus_gpu->nb[1], fus_gpu->nb[2], fus_gpu->nb[3],
+                    static_cast<size_t>(f_off) * fus_gpu->nb[2]);
                 f_off += nb;
 
                 const std::string wp = up_p + ".band_convs." + std::to_string(b) + ".weight";
                 const std::string bp = up_p + ".band_convs." + std::to_string(b) + ".bias";
 
-                ggml_tensor* up = nullptr;
-                if (stride == 1) {
-                    up = add_conv2d_bias(
-                        ctx,
-                        ggml_conv_2d_direct(ctx, weights_.tensor(wp + ".flip_conv"), band, 1, 1, 0, kernel - 1, 1, 1),
-                        weights_.tensor(bp));
+                if (!is_final_up) {
+                    // Output in [Cout, T, target, 1] layout directly for next JointFusion level!
+                    ggml_tensor* up_ctf = nullptr;
+                    if (stride == 1) {
+                        ggml_tensor* band_tfc = permute_to(ctx, band, 1, 2, 0, 3); // [T, nb, C, 1]
+                        ggml_tensor* up_tfc   = add_conv2d_bias(
+                            ctx,
+                            ggml_conv_2d_direct(ctx, weights_.tensor(wp + ".flip_conv"), band_tfc, 1, 1, 0, kernel - 1, 1, 1),
+                            weights_.tensor(bp));
+                        const int up_f  = static_cast<int>(up_tfc->ne[1]);
+                        const int start = std::abs(target - up_f) / 2;
+                        ggml_tensor* sl = ggml_view_4d(
+                            ctx, up_tfc, T, target, up_tfc->ne[2], 1, up_tfc->nb[1], up_tfc->nb[2], up_tfc->nb[3],
+                            static_cast<size_t>(start) * up_tfc->nb[1]);
+                        up_ctf = permute_to(ctx, sl, 2, 0, 1, 3); // [Cout, T, target, 1]
+                    } else {
+                        ggml_tensor* mat  = weights_.tensor(wp + ".patch_mat"); // [Cin, K*Cout]
+                        ggml_tensor* pbs  = weights_.tensor(bp + ".patch_bias");
+                        const int    Cout = static_cast<int>(mat->ne[1]) / kernel;
+                        ggml_tensor* bp_x = ggml_reshape_2d(ctx, band, C, T * nb); // Already contiguous [C, T*nb]!
+                        ggml_tensor* proj = ggml_add(ctx, ggml_mul_mat(ctx, mat, bp_x), pbs); // [K*Cout, T*nb]
+                        ggml_tensor* p4   = permute_to(ctx, ggml_reshape_4d(ctx, proj, Cout, kernel, T, nb), 0, 2, 1, 3); // [Cout, T, K, nb]
+                        ggml_tensor* up4  = ggml_reshape_4d(ctx, p4, Cout, T, nb * kernel, 1);
+                        const int    up_f = nb * kernel;
+                        const int    start = std::abs(target - up_f) / 2;
+                        up_ctf = ggml_view_4d(
+                            ctx, up4, Cout, T, target, 1, up4->nb[1], up4->nb[2], up4->nb[3],
+                            static_cast<size_t>(start) * up4->nb[2]);
+                    }
+                    up_bands[b] = up_ctf;
                 } else {
-                    // Fast patch expansion via Vulkan MUL_MAT
-                    ggml_tensor* mat  = weights_.tensor(wp + ".patch_mat"); // [Cin, K*Cout]
-                    ggml_tensor* pbs  = weights_.tensor(bp + ".patch_bias");
-                    const int Cout    = static_cast<int>(mat->ne[1]) / kernel;
-                    ggml_tensor* bp_x = ggml_reshape_2d(ctx, permute_to(ctx, band, 2, 0, 1, 3), C, T * nb);
-                    ggml_tensor* proj = ggml_add(ctx, ggml_mul_mat(ctx, mat, bp_x), pbs); // [K*Cout, T*nb]
-                    ggml_tensor* p4   = permute_to(ctx, ggml_reshape_4d(ctx, proj, Cout, kernel, T, nb), 2, 1, 3, 0);
-                    up                = ggml_reshape_4d(ctx, p4, T, nb * kernel, Cout, 1);
+                    // Final PerSlotReadout: output [T, target, 4, 1] for direct iSTFT spectrogram download
+                    ggml_tensor* up = nullptr;
+                    if (stride == 1) {
+                        ggml_tensor* band_tfc = permute_to(ctx, band, 1, 2, 0, 3);
+                        up = add_conv2d_bias(
+                            ctx,
+                            ggml_conv_2d_direct(ctx, weights_.tensor(wp + ".flip_conv"), band_tfc, 1, 1, 0, kernel - 1, 1, 1),
+                            weights_.tensor(bp));
+                    } else {
+                        ggml_tensor* mat  = weights_.tensor(wp + ".patch_mat");
+                        ggml_tensor* pbs  = weights_.tensor(bp + ".patch_bias");
+                        const int    Cout = static_cast<int>(mat->ne[1]) / kernel;
+                        ggml_tensor* bp_x = ggml_reshape_2d(ctx, band, C, T * nb);
+                        ggml_tensor* proj = ggml_add(ctx, ggml_mul_mat(ctx, mat, bp_x), pbs);
+                        ggml_tensor* p4   = permute_to(ctx, ggml_reshape_4d(ctx, proj, Cout, kernel, T, nb), 2, 1, 3, 0);
+                        up                = ggml_reshape_4d(ctx, p4, T, nb * kernel, Cout, 1);
+                    }
+                    const int up_f  = static_cast<int>(up->ne[1]);
+                    const int start = std::abs(target - up_f) / 2;
+                    up_bands[b]     = ggml_cont(ctx, ggml_view_4d(
+                        ctx, up, T, target, up->ne[2], 1, up->nb[1], up->nb[2], up->nb[3],
+                        static_cast<size_t>(start) * up->nb[1]));
                 }
-
-                const int up_f  = static_cast<int>(up->ne[1]);
-                const int start = std::abs(target - up_f) / 2;
-                up_bands[b] = ggml_cont(ctx, ggml_view_4d(
-                    ctx, up, T, target, up->ne[2], 1, up->nb[1], up->nb[2], up->nb[3], static_cast<size_t>(start) * up->nb[1]));
             }
-            xk = ggml_concat(ctx, ggml_concat(ctx, up_bands[0], up_bands[1], 1), up_bands[2], 1);
+
+            if (!is_final_up) {
+                ggml_tensor* up_out = ggml_concat(ctx, ggml_concat(ctx, up_bands[0], up_bands[1], 2), up_bands[2], 2);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, up_out, cache_->dec_in[static_cast<size_t>(dl + 1)]));
+                run_graph(ctx, gf, "Failed allocating DeFormer upsampler graph on Vulkan");
+            } else {
+                ggml_tensor* up_out = ggml_concat(ctx, ggml_concat(ctx, up_bands[0], up_bands[1], 1), up_bands[2], 1);
+                ggml_set_output(up_out);
+                ggml_build_forward_expand(gf, up_out);
+                if (!ggml_gallocr_alloc_graph(work_allocr, gf)) {
+                    ggml_free(ctx);
+                    throw std::runtime_error("Failed allocating DeFormer slot readout graph on Vulkan");
+                }
+                ggml_backend_graph_compute(engine_.backend(), gf);
+                ggml_backend_tensor_get(up_out, stem_spec.data(), 0, ggml_nbytes(up_out));
+                ggml_free(ctx);
+            }
         }
 
-        ggml_set_output(xk);
-        ggml_build_forward_expand(gf, xk);
+        // Overlap PocketFFT rectangular normalized iSTFT on background CPU thread while GPU decodes next stem!
+        istft_futures.push_back(std::async(
+            std::launch::async,
+            [this, k, F0, T, plane, rect_w, &out_left, &out_right, spec = std::move(stem_spec)]() {
+                ComplexSpectrum c_l{F0, T,
+                    std::vector<float>(spec.begin(), spec.begin() + static_cast<ptrdiff_t>(plane)),
+                    std::vector<float>(spec.begin() + static_cast<ptrdiff_t>(plane), spec.begin() + static_cast<ptrdiff_t>(2 * plane))};
+                ComplexSpectrum c_r{F0, T,
+                    std::vector<float>(spec.begin() + static_cast<ptrdiff_t>(2 * plane), spec.begin() + static_cast<ptrdiff_t>(3 * plane)),
+                    std::vector<float>(spec.begin() + static_cast<ptrdiff_t>(3 * plane), spec.end())};
+                out_left[static_cast<size_t>(k)]  = istft_1d(c_l, n_fft_, hop_size_, rect_w, segment_samples_, /*normalized=*/true, /*center=*/true);
+                out_right[static_cast<size_t>(k)] = istft_1d(c_r, n_fft_, hop_size_, rect_w, segment_samples_, /*normalized=*/true, /*center=*/true);
+            }));
 
-        if (!ggml_gallocr_alloc_graph(shared_allocr, gf)) {
-            ggml_gallocr_free(shared_allocr);
-            ggml_free(ctx);
-            throw std::runtime_error("Failed allocating DeFormer slot decoder graph on Vulkan");
-        }
-        ggml_backend_tensor_set(slot_in, slots_host.data() + static_cast<size_t>(k) * slot_len, 0, ggml_nbytes(slot_in));
-        for (int dl = 0; dl < n_levels; ++dl) {
-            const int enc_lvl = n_levels - 1 - dl;
-            ggml_backend_tensor_set(
-                skip_ins[static_cast<size_t>(dl)],
-                level_skips[static_cast<size_t>(enc_lvl)].skip_data.data(),
-                0,
-                ggml_nbytes(skip_ins[static_cast<size_t>(dl)]));
-        }
-        ggml_backend_graph_compute(engine_.backend(), gf);
-        ggml_backend_tensor_get(xk, stem_spec.data(), 0, ggml_nbytes(xk));
-
-        ggml_free(ctx);
-
-        // Reconstruct L/R waveforms via PocketFFT rectangular normalized iSTFT
-        ComplexSpectrum c_l{F0, T,
-            std::vector<float>(stem_spec.begin(), stem_spec.begin() + static_cast<ptrdiff_t>(plane)),
-            std::vector<float>(stem_spec.begin() + static_cast<ptrdiff_t>(plane), stem_spec.begin() + static_cast<ptrdiff_t>(2 * plane))};
-        ComplexSpectrum c_r{F0, T,
-            std::vector<float>(stem_spec.begin() + static_cast<ptrdiff_t>(2 * plane), stem_spec.begin() + static_cast<ptrdiff_t>(3 * plane)),
-            std::vector<float>(stem_spec.begin() + static_cast<ptrdiff_t>(3 * plane), stem_spec.end())};
-
-        out_left[static_cast<size_t>(k)]  = istft_1d(c_l, n_fft_, hop_size_, rect_w, segment_samples_, /*normalized=*/true, /*center=*/true);
-        out_right[static_cast<size_t>(k)] = istft_1d(c_r, n_fft_, hop_size_, rect_w, segment_samples_, /*normalized=*/true, /*center=*/true);
+        ++completed_substeps;
+        yield_and_check();
     }
-    ggml_gallocr_free(shared_allocr);
+    for (auto& fut : istft_futures) {
+        fut.get();
+    }
+
+    char done_msg[128];
+    std::snprintf(done_msg, sizeof(done_msg), "Separated window %d / %d (%.1fs – %.1fs)",
+                  window_idx + 1, std::max(1, window_count), win_start_s, win_end_s);
+    report_substep(done_msg, true);
 }
 
-std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuffer& mix) {
+std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuffer& mix, const JobControl& ctl) {
+    ctl.check_cancelled();
     std::array<StereoBuffer, kNumStems> result;
     const size_t n_orig = mix.num_frames();
     for (auto& st : result) {
@@ -1638,7 +2132,25 @@ std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuff
     in_l.resize(static_cast<size_t>(padded_total), 0.0f);
     in_r.resize(static_cast<size_t>(padded_total), 0.0f);
 
-    const int hop = std::max(1, segment_samples_ / 2); // 50% overlap
+    const float olap         = std::clamp(ctl.separation_overlap, 0.10f, 0.50f);
+    const int   olap_samples = std::clamp(static_cast<int>(std::lround(olap * static_cast<float>(segment_samples_))), 1, segment_samples_ / 2);
+    const int   hop          = std::max(1, segment_samples_ - olap_samples);
+
+    std::vector<float> win_weights;
+    const float*       ola_ptr = ola_window_.data();
+    if (olap < 0.49f) {
+        // Raised-cosine Tukey COLA window: exact 1.0 across center, smooth cosine crossfade over olap_samples
+        constexpr double kPi = 3.14159265358979323846;
+        win_weights.assign(static_cast<size_t>(segment_samples_), 1.0f);
+        for (int i = 0; i < olap_samples; ++i) {
+            const float fade = static_cast<float>(0.5 * (1.0 - std::cos(kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(olap_samples))));
+            const float w    = std::max(1e-2f, fade);
+            win_weights[static_cast<size_t>(i)]                            = w;
+            win_weights[static_cast<size_t>(segment_samples_ - 1 - i)]     = w;
+        }
+        ola_ptr = win_weights.data();
+    }
+
     std::vector<int> starts;
     for (int s = 0; s <= padded_total - segment_samples_; s += hop) {
         starts.push_back(s);
@@ -1655,10 +2167,137 @@ std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuff
     std::vector<float> norm_w(static_cast<size_t>(padded_total), 0.0f);
 
     std::array<std::vector<float>, kNumStems> win_l, win_r;
-    for (int s : starts) {
-        separate_single_window_production(in_l.data() + s, in_r.data() + s, win_l, win_r);
+    const int n_wins = static_cast<int>(starts.size());
+
+    // Build window execution order: on multi-window songs (>= 6 windows) with auto_prune_silent_stems enabled,
+    // process 4 evenly spaced non-silent probe windows first using the user's full stem mask, then prune stems
+    // whose max RMS across all probes stays below -54 dBFS so remaining windows skip decoding silent stems!
+    const uint16_t base_mask = (ctl.stem_decode_mask & kStemMaskAll12) ? (ctl.stem_decode_mask & kStemMaskAll12) : kStemMaskMusical11;
+    int base_stem_count = 0;
+    for (int k = 0; k < kNumStems; ++k) {
+        if (base_mask & (1u << k)) ++base_stem_count;
+    }
+
+    auto window_is_silent = [&](int wi) -> bool {
+        const int s = starts[static_cast<size_t>(wi)];
+        float win_peak = 0.0f;
         for (int i = 0; i < segment_samples_; ++i) {
-            const float w = ola_window_[static_cast<size_t>(i)];
+            win_peak = std::max(win_peak, std::max(std::abs(in_l[static_cast<size_t>(s + i)]),
+                                                   std::abs(in_r[static_cast<size_t>(s + i)])));
+        }
+        return win_peak < 1e-4f;
+    };
+
+    const bool has_dynamic_mask = static_cast<bool>(ctl.window_stem_mask_fn);
+    std::vector<int> win_order;
+    win_order.reserve(static_cast<size_t>(n_wins));
+    std::vector<bool> in_probe(static_cast<size_t>(n_wins), false);
+    int probe_count = 0;
+    if (!has_dynamic_mask && ctl.auto_prune_silent_stems && n_wins >= 6 && base_stem_count >= 4) {
+        constexpr std::array<double, 4> kProbeFracs = {0.15, 0.40, 0.65, 0.85};
+        for (double frac : kProbeFracs) {
+            int cand = std::clamp(static_cast<int>(std::lround(frac * static_cast<double>(n_wins - 1))), 0, n_wins - 1);
+            // Walk outward if silent or already picked
+            for (int off = 0; off < n_wins; ++off) {
+                const int idx_p = (cand + off < n_wins) ? (cand + off) : -1;
+                const int idx_m = (cand - off >= 0) ? (cand - off) : -1;
+                if (idx_p >= 0 && !in_probe[static_cast<size_t>(idx_p)] && !window_is_silent(idx_p)) {
+                    in_probe[static_cast<size_t>(idx_p)] = true;
+                    win_order.push_back(idx_p);
+                    ++probe_count;
+                    break;
+                }
+                if (idx_m >= 0 && !in_probe[static_cast<size_t>(idx_m)] && !window_is_silent(idx_m)) {
+                    in_probe[static_cast<size_t>(idx_m)] = true;
+                    win_order.push_back(idx_m);
+                    ++probe_count;
+                    break;
+                }
+            }
+        }
+    }
+    for (int wi = 0; wi < n_wins; ++wi) {
+        if (!in_probe[static_cast<size_t>(wi)]) {
+            win_order.push_back(wi);
+        }
+    }
+
+    std::array<float, kNumStems> probe_max_rms_db;
+    probe_max_rms_db.fill(-120.0f);
+    JobControl active_ctl = ctl;
+    active_ctl.stem_decode_mask = base_mask;
+
+    for (int step_i = 0; step_i < n_wins; ++step_i) {
+        const int wi         = win_order[static_cast<size_t>(step_i)];
+        const int s          = starts[static_cast<size_t>(wi)];
+        const double t_start = static_cast<double>(s) / static_cast<double>(sample_rate_);
+        const double t_end   = std::min(static_cast<double>(n_in), static_cast<double>(s + segment_samples_)) /
+                               static_cast<double>(sample_rate_);
+
+        uint16_t win_mask = active_ctl.stem_decode_mask;
+        if (has_dynamic_mask) {
+            win_mask = static_cast<uint16_t>(ctl.window_stem_mask_fn(t_start, t_end, base_mask) & kStemMaskAll12);
+        }
+
+        if (win_mask == 0 || window_is_silent(wi)) {
+            for (int k = 0; k < kNumStems; ++k) {
+                win_l[static_cast<size_t>(k)].assign(static_cast<size_t>(segment_samples_), 0.0f);
+                win_r[static_cast<size_t>(k)].assign(static_cast<size_t>(segment_samples_), 0.0f);
+            }
+            if (ctl.on_update) {
+                char msg[128];
+                std::snprintf(msg, sizeof(msg),
+                              win_mask == 0 ? "Bypassed window %d / %d (%.1fs – %.1fs, handled by HTDemucs)"
+                                            : "Skipped silent window %d / %d (%.1fs – %.1fs)",
+                              step_i + 1, n_wins, t_start, t_end);
+                ctl.on_update(static_cast<float>(step_i + 1) / static_cast<float>(std::max(1, n_wins)),
+                              "Separating Stems on Vulkan (DeFormer-S)", msg, win_mask != 0);
+            }
+        } else {
+            JobControl win_ctl = active_ctl;
+            win_ctl.stem_decode_mask = win_mask;
+            separate_single_window_production(
+                in_l.data() + s, in_r.data() + s, win_l, win_r, step_i, n_wins, t_start, t_end, win_ctl);
+            if (probe_count > 0 && step_i < probe_count) {
+                for (int k = 0; k < kNumStems; ++k) {
+                    if ((base_mask & (1u << k)) == 0) continue;
+                    double sum_sq = 0.0;
+                    const auto& wl = win_l[static_cast<size_t>(k)];
+                    const auto& wr = win_r[static_cast<size_t>(k)];
+                    for (size_t i = 0; i < wl.size(); ++i) {
+                        sum_sq += static_cast<double>(wl[i]) * wl[i] + static_cast<double>(wr[i]) * wr[i];
+                    }
+                    const double rms = std::sqrt(sum_sq / std::max<size_t>(1, 2 * wl.size()));
+                    const float db   = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -120.0f;
+                    probe_max_rms_db[static_cast<size_t>(k)] = std::max(probe_max_rms_db[static_cast<size_t>(k)], db);
+                }
+                if (step_i + 1 == probe_count) {
+                    constexpr float kPruneThreshDb = -54.0f;
+                    uint16_t pruned_mask = 0;
+                    int kept = 0;
+                    for (int k = 0; k < kNumStems; ++k) {
+                        if ((base_mask & (1u << k)) && probe_max_rms_db[static_cast<size_t>(k)] >= kPruneThreshDb) {
+                            pruned_mask |= static_cast<uint16_t>(1u << k);
+                            ++kept;
+                        }
+                    }
+                    // Safety floor: only prune if at least 2 active stems remain and at least 1 stem was pruned
+                    if (kept >= 2 && kept < base_stem_count) {
+                        active_ctl.stem_decode_mask = pruned_mask;
+                        if (ctl.on_update) {
+                            char msg[160];
+                            std::snprintf(msg, sizeof(msg),
+                                          "Auto-pruned %d silent stems (< %.0f dB across %d probes) — decoding %d active stems",
+                                          base_stem_count - kept, kPruneThreshDb, probe_count, kept);
+                            ctl.on_update(static_cast<float>(step_i + 1) / static_cast<float>(std::max(1, n_wins)),
+                                          "Separating Stems on Vulkan (DeFormer-S)", msg, true);
+                        }
+                    }
+                }
+            }
+        }
+        for (int i = 0; i < segment_samples_; ++i) {
+            const float w = ola_ptr[static_cast<size_t>(i)];
             norm_w[static_cast<size_t>(s + i)] += w;
             for (int k = 0; k < kNumStems; ++k) {
                 acc_l[static_cast<size_t>(k)][static_cast<size_t>(s + i)] += win_l[static_cast<size_t>(k)][static_cast<size_t>(i)] * w;

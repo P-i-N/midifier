@@ -169,19 +169,38 @@ bool GgufWeightStore::has_key(const std::string& key) const {
 uint32_t GgufWeightStore::get_u32(const std::string& key, uint32_t fallback) const {
     if (!gguf_) return fallback;
     const int64_t id = gguf_find_key(gguf_, key.c_str());
-    return id >= 0 ? gguf_get_val_u32(gguf_, id) : fallback;
+    if (id < 0) return fallback;
+    switch (gguf_get_kv_type(gguf_, id)) {
+        case GGUF_TYPE_UINT32: return gguf_get_val_u32(gguf_, id);
+        case GGUF_TYPE_INT32:  return static_cast<uint32_t>(gguf_get_val_i32(gguf_, id));
+        case GGUF_TYPE_UINT64: return static_cast<uint32_t>(gguf_get_val_u64(gguf_, id));
+        case GGUF_TYPE_INT64:  return static_cast<uint32_t>(gguf_get_val_i64(gguf_, id));
+        default:               return fallback;
+    }
 }
 
 int32_t GgufWeightStore::get_i32(const std::string& key, int32_t fallback) const {
     if (!gguf_) return fallback;
     const int64_t id = gguf_find_key(gguf_, key.c_str());
-    return id >= 0 ? gguf_get_val_i32(gguf_, id) : fallback;
+    if (id < 0) return fallback;
+    switch (gguf_get_kv_type(gguf_, id)) {
+        case GGUF_TYPE_INT32:  return gguf_get_val_i32(gguf_, id);
+        case GGUF_TYPE_UINT32: return static_cast<int32_t>(gguf_get_val_u32(gguf_, id));
+        case GGUF_TYPE_INT64:  return static_cast<int32_t>(gguf_get_val_i64(gguf_, id));
+        case GGUF_TYPE_UINT64: return static_cast<int32_t>(gguf_get_val_u64(gguf_, id));
+        default:               return fallback;
+    }
 }
 
 float GgufWeightStore::get_f32(const std::string& key, float fallback) const {
     if (!gguf_) return fallback;
     const int64_t id = gguf_find_key(gguf_, key.c_str());
-    return id >= 0 ? gguf_get_val_f32(gguf_, id) : fallback;
+    if (id < 0) return fallback;
+    switch (gguf_get_kv_type(gguf_, id)) {
+        case GGUF_TYPE_FLOAT32: return gguf_get_val_f32(gguf_, id);
+        case GGUF_TYPE_FLOAT64: return static_cast<float>(gguf_get_val_f64(gguf_, id));
+        default:                return fallback;
+    }
 }
 
 std::string GgufWeightStore::get_str(const std::string& key, const std::string& fallback) const {

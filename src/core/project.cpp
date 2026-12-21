@@ -110,40 +110,79 @@ void save_project(
     }
 
     nlohmann::json root;
-    root["format_version"] = 1;
+    root["format_version"] = 2;
+    root["workflow_stage"] = static_cast<int>(sess.workflow_stage);
     root["source_path"]    = sess.source_path.string();
     root["gpu_device"]     = sess.gpu_device_name;
     root["used_vulkan"]    = sess.used_vulkan;
     root["dynamic_tempo"]  = sess.dynamic_tempo;
     root["sample_rate"]    = sess.sample_rate;
     root["duration_sec"]   = sess.duration_sec;
+    root["song_start_sec"] = sess.song_start_sec;
+    root["song_end_sec"]   = sess.song_end_sec;
 
-    nlohmann::json j_grid;
-    j_grid["beats_sec"]     = sess.beat_grid.beats_sec;
-    j_grid["downbeats_sec"] = sess.beat_grid.downbeats_sec;
-    j_grid["beats_per_bar"] = sess.beat_grid.beats_per_bar;
-    j_grid["beat_unit"]     = sess.beat_grid.beat_unit;
-    j_grid["median_bpm"]    = sess.beat_grid.median_bpm;
-    nlohmann::json j_segs   = nlohmann::json::array();
-    for (const auto& seg : sess.beat_grid.tempo_segments) {
-        j_segs.push_back({{"time_sec", seg.time_sec}, {"bpm", seg.bpm}});
+    auto serialize_grid = [](const BeatGrid& g) {
+        nlohmann::json jg;
+        jg["beats_sec"]     = g.beats_sec;
+        jg["downbeats_sec"] = g.downbeats_sec;
+        nlohmann::json jpiv = nlohmann::json::array();
+        for (const auto& pv : g.bar_pivots) {
+            jpiv.push_back({
+                {"time_sec", pv.time_sec},
+                {"bpm", pv.bpm},
+                {"beats_per_bar", pv.beats_per_bar},
+                {"beat_unit", pv.beat_unit},
+            });
+        }
+        jg["bar_pivots"]    = std::move(jpiv);
+        jg["beats_per_bar"] = g.beats_per_bar;
+        jg["beat_unit"]      = g.beat_unit;
+        jg["median_bpm"]     = g.median_bpm;
+        nlohmann::json segs = nlohmann::json::array();
+        for (const auto& seg : g.tempo_segments) {
+            segs.push_back({{"time_sec", seg.time_sec}, {"bpm", seg.bpm}});
+        }
+        jg["tempo_segments"] = segs;
+        return jg;
+    };
+    root["beat_grid"]        = serialize_grid(sess.beat_grid);
+    root["source_beat_grid"] = serialize_grid(sess.source_beat_grid);
+
+    if (!sess.source_audio.empty() && sess.workflow_stage == WorkflowStage::BeatSetup) {
+        root["source_sample_rate"] = sess.source_audio.sample_rate;
+        if (as_json_sidecar) {
+            const auto rel_wav = sidecar_dir.filename() / "source_mix.wav";
+            save_wav_file(path.parent_path() / rel_wav, sess.source_audio);
+            root["source_wav_rel"] = rel_wav.generic_string();
+        } else {
+            const auto sl = append_floats(sess.source_audio.left);
+            const auto sr = append_floats(sess.source_audio.right);
+            root["source_left_blob"]  = {sl.offset_floats, sl.count_floats};
+            root["source_right_blob"] = {sr.offset_floats, sr.count_floats};
+        }
     }
-    j_grid["tempo_segments"] = j_segs;
-    root["beat_grid"]        = j_grid;
 
     root["ui"] = {
         {"selected_stem", static_cast<int>(ui.selected_stem)},
         {"ab_crossfade", ui.ab_crossfade},
+        {"audio_volume", ui.audio_volume},
+        {"midi_volume", ui.midi_volume},
+        {"metronome_volume", ui.metronome_volume},
+        {"audio_muted", ui.audio_muted},
+        {"midi_muted", ui.midi_muted},
         {"loop_enabled", ui.loop_enabled},
         {"loop_start_sec", ui.loop_start_sec},
         {"loop_end_sec", ui.loop_end_sec},
         {"timeline_px_per_sec", ui.timeline_px_per_sec},
         {"piano_roll_px_per_sec", ui.piano_roll_px_per_sec},
         {"piano_roll_row_height", ui.piano_roll_row_height},
+        {"piano_roll_height", ui.piano_roll_height},
         {"show_ghost_notes", ui.show_ghost_notes},
         {"show_spectrogram", ui.show_spectrogram},
         {"show_gated_stems_drawer", ui.show_gated_stems_drawer},
         {"snap_to_grid", ui.snap_to_grid},
+        {"show_piano_roll", ui.show_piano_roll},
+        {"show_inspector", ui.show_inspector},
     };
 
     nlohmann::json j_stems = nlohmann::json::array();
@@ -154,8 +193,15 @@ void save_project(
         js["slug"]         = kStemRouting[idx].slug;
         js["rms_db"]       = sess.stem_rms_db[idx];
         js["gm_program"]   = sess.track_gm_programs[idx];
+        js["amt_model"]    = amt_model_slug(sess.track_amt_model[idx]);
         js["force_active"] = sess.track_force_active[idx];
         js["cleanup"]      = serialize_cleanup(sess.track_cleanup[idx]);
+
+        nlohmann::json jsil = nlohmann::json::array();
+        for (const auto& r : sess.stem_silence_regions[idx]) {
+            jsil.push_back({{"start_sec", r.start_sec}, {"end_sec", r.end_sec}});
+        }
+        js["silence_regions"] = std::move(jsil);
 
         const auto& mix = sess.track_mixer[idx];
         js["mixer"] = {
@@ -333,26 +379,66 @@ MidifierProject load_project(const std::filesystem::path& path) {
     auto& sess = proj.session;
     auto& ui   = proj.ui;
 
+    sess.workflow_stage  = static_cast<WorkflowStage>(std::clamp(root.value("workflow_stage", 0), 0, 3));
     sess.source_path     = root.value("source_path", std::string{});
     sess.gpu_device_name = root.value("gpu_device", std::string{});
     sess.used_vulkan     = root.value("used_vulkan", true);
     sess.dynamic_tempo   = root.value("dynamic_tempo", true);
     sess.sample_rate     = root.value("sample_rate", 44100);
     sess.duration_sec    = root.value("duration_sec", 0.0);
+    sess.song_start_sec  = root.value("song_start_sec", 0.0);
+    sess.song_end_sec    = root.value("song_end_sec", sess.duration_sec);
 
-    if (root.contains("beat_grid")) {
-        const auto& jg              = root["beat_grid"];
-        sess.beat_grid.beats_sec     = jg.value("beats_sec", std::vector<double>{});
-        sess.beat_grid.downbeats_sec = jg.value("downbeats_sec", std::vector<double>{});
-        sess.beat_grid.beats_per_bar = jg.value("beats_per_bar", 4);
-        sess.beat_grid.beat_unit     = jg.value("beat_unit", 4);
-        sess.beat_grid.median_bpm    = jg.value("median_bpm", 120.0);
-        sess.beat_grid.tempo_segments.clear();
-        if (jg.contains("tempo_segments")) {
-            for (const auto& seg : jg["tempo_segments"]) {
-                sess.beat_grid.tempo_segments.push_back({seg.value("time_sec", 0.0), seg.value("bpm", 120.0)});
+    auto deserialize_grid = [](const nlohmann::json& jg) {
+        BeatGrid g;
+        g.beats_sec     = jg.value("beats_sec", std::vector<double>{});
+        g.downbeats_sec = jg.value("downbeats_sec", std::vector<double>{});
+        g.beats_per_bar = jg.value("beats_per_bar", 4);
+        g.beat_unit     = jg.value("beat_unit", 4);
+        g.median_bpm    = jg.value("median_bpm", 120.0);
+        if (jg.contains("bar_pivots") && jg["bar_pivots"].is_array()) {
+            for (const auto& jpv : jg["bar_pivots"]) {
+                BarPivot pv;
+                pv.time_sec      = jpv.value("time_sec", 0.0);
+                pv.bpm           = jpv.value("bpm", g.median_bpm);
+                pv.beats_per_bar = jpv.value("beats_per_bar", g.beats_per_bar);
+                pv.beat_unit     = jpv.value("beat_unit", g.beat_unit);
+                g.bar_pivots.push_back(pv);
+            }
+        } else if (jg.contains("bar_pivots_sec") && jg["bar_pivots_sec"].is_array()) {
+            for (double t : jg["bar_pivots_sec"].get<std::vector<double>>()) {
+                g.bar_pivots.push_back({t, g.median_bpm, g.beats_per_bar, g.beat_unit});
             }
         }
+        if (jg.contains("tempo_segments")) {
+            for (const auto& seg : jg["tempo_segments"]) {
+                g.tempo_segments.push_back({seg.value("time_sec", 0.0), seg.value("bpm", 120.0)});
+            }
+        }
+        return g;
+    };
+
+    if (root.contains("beat_grid")) {
+        sess.beat_grid = deserialize_grid(root["beat_grid"]);
+    }
+    if (root.contains("source_beat_grid")) {
+        sess.source_beat_grid = deserialize_grid(root["source_beat_grid"]);
+    } else {
+        sess.source_beat_grid = sess.beat_grid;
+    }
+    sess.initial_beat_grid = sess.source_beat_grid;
+
+    if (root.contains("source_wav_rel") && root["source_wav_rel"].is_string()) {
+        const auto wav_p = path.parent_path() / root["source_wav_rel"].get<std::string>();
+        if (std::filesystem::is_regular_file(wav_p)) {
+            sess.source_audio = load_audio_file(wav_p, root.value("source_sample_rate", sess.sample_rate));
+        }
+    } else if (root.contains("source_left_blob")) {
+        StereoBuffer sbuf;
+        sbuf.sample_rate  = root.value("source_sample_rate", sess.sample_rate);
+        sbuf.left         = read_blob(root, "source_left_blob");
+        sbuf.right        = read_blob(root, "source_right_blob");
+        sess.source_audio = std::move(sbuf);
     }
 
     if (root.contains("ui")) {
@@ -360,16 +446,24 @@ MidifierProject load_project(const std::filesystem::path& path) {
         const int   s_idx          = std::clamp(ju.value("selected_stem", 3), 0, kNumStems - 1);
         ui.selected_stem           = static_cast<StemKind>(s_idx);
         ui.ab_crossfade            = ju.value("ab_crossfade", 0.50f);
+        ui.audio_volume            = ju.value("audio_volume", 1.0f - ui.ab_crossfade);
+        ui.midi_volume             = ju.value("midi_volume", ui.ab_crossfade);
+        ui.metronome_volume        = ju.value("metronome_volume", 1.20f);
+        ui.audio_muted             = ju.value("audio_muted", false);
+        ui.midi_muted              = ju.value("midi_muted", false);
         ui.loop_enabled            = ju.value("loop_enabled", false);
         ui.loop_start_sec          = ju.value("loop_start_sec", 0.0);
         ui.loop_end_sec            = ju.value("loop_end_sec", 4.0);
         ui.timeline_px_per_sec     = ju.value("timeline_px_per_sec", 90.0f);
         ui.piano_roll_px_per_sec   = ju.value("piano_roll_px_per_sec", 160.0f);
         ui.piano_roll_row_height   = ju.value("piano_roll_row_height", 14.0f);
+        ui.piano_roll_height       = ju.value("piano_roll_height", 300.0f);
         ui.show_ghost_notes        = ju.value("show_ghost_notes", true);
         ui.show_spectrogram        = ju.value("show_spectrogram", true);
         ui.show_gated_stems_drawer = ju.value("show_gated_stems_drawer", false);
         ui.snap_to_grid            = ju.value("snap_to_grid", true);
+        ui.show_piano_roll         = ju.value("show_piano_roll", false);
+        ui.show_inspector          = ju.value("show_inspector", false);
     }
 
     if (root.contains("stems") && root["stems"].is_array()) {
@@ -380,9 +474,15 @@ MidifierProject load_project(const std::filesystem::path& path) {
 
             sess.stem_rms_db[idx]        = js.value("rms_db", -120.0f);
             sess.track_gm_programs[idx]  = js.value("gm_program", kStemRouting[idx].gm_program);
+            sess.track_amt_model[idx]    = amt_model_from_slug(js.value("amt_model", std::string("auto")));
             sess.track_force_active[idx] = js.value("force_active", false);
             if (js.contains("cleanup")) {
                 sess.track_cleanup[idx] = deserialize_cleanup(js["cleanup"]);
+            }
+            if (js.contains("silence_regions") && js["silence_regions"].is_array()) {
+                for (const auto& jr : js["silence_regions"]) {
+                    sess.stem_silence_regions[idx].push_back({jr.value("start_sec", 0.0), jr.value("end_sec", 0.0)});
+                }
             }
             if (js.contains("mixer")) {
                 const auto& jm              = js["mixer"];

@@ -2,6 +2,7 @@
 
 #include "core/pipeline.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -75,12 +76,23 @@ public:
     bool is_device_running() const { return device_running_.load(std::memory_order_acquire); }
     const std::string& device_error() const { return last_device_error_; }
 
-    // Bind full stem audio + MIDI schedule from a PipelineSession.
+    // Bind full stem audio (or source mix during Stage 1 BeatSetup) + MIDI schedule from a PipelineSession.
     void load_session(const PipelineSession& session);
+    // Load raw source audio mix for Stage 1 Beat & Trim preview.
+    void load_source_audio(const StereoBuffer& source_audio, const BeatGrid& beat_grid);
     // Fast (< 0.5 ms) MIDI-only schedule hot-swap when notes, sliders, or GM programs change.
     void update_midi_schedule(const PipelineSession& session);
+    // Fast (< 0.05 ms) live update of per-stem silenced time ranges during Stage 2/3 auditioning.
+    void update_silence_regions(const std::array<std::vector<TimeRange>, kNumStems>& regions);
+    // Fast (< 0.05 ms) update of beat/downbeat click marks for the built-in metronome.
+    void update_beat_grid(const BeatGrid& beat_grid);
     // Instant atomic per-track Mute/Solo/Gain update.
     void sync_track_mixers(const std::array<TrackMixerState, kNumStems>& mixers);
+
+    void  set_metronome(bool enabled) { metronome_enabled_.store(enabled, std::memory_order_release); }
+    bool  metronome_enabled() const { return metronome_enabled_.load(std::memory_order_acquire); }
+    void  set_metronome_volume(float vol) { metronome_volume_.store(std::clamp(vol, 0.0f, 2.5f), std::memory_order_relaxed); }
+    float metronome_volume() const { return metronome_volume_.load(std::memory_order_relaxed); }
 
     // Transport controls
     void   play();
@@ -95,9 +107,23 @@ public:
     void set_loop(bool enabled, double start_sec, double end_sec);
     bool loop_enabled() const { return loop_enabled_.load(std::memory_order_acquire); }
 
-    // 0.0f = 100% Audio Stems, 0.5f = 50/50 Blend, 1.0f = 100% SoundFont MIDI
+    // Independent bus volume controls (Original Audio Stems vs. SoundFont MIDI)
+    void  set_audio_volume(float vol);
+    float audio_volume() const { return audio_volume_.load(std::memory_order_relaxed); }
+    void  set_midi_volume(float vol);
+    float midi_volume() const { return midi_volume_.load(std::memory_order_relaxed); }
+    void  set_audio_muted(bool muted) { audio_muted_.store(muted, std::memory_order_relaxed); }
+    bool  audio_muted() const { return audio_muted_.load(std::memory_order_relaxed); }
+    void  set_midi_muted(bool muted) { midi_muted_.store(muted, std::memory_order_relaxed); }
+    bool  midi_muted() const { return midi_muted_.load(std::memory_order_relaxed); }
+
+    // Legacy compatibility helper: sets audio_volume = (1 - alpha), midi_volume = alpha
     void  set_ab_crossfade(float alpha);
     float ab_crossfade() const { return ab_crossfade_.load(std::memory_order_relaxed); }
+
+    // Optional real-time SoundFont preview timing offset in ms (negative = trigger MIDI earlier)
+    void  set_midi_sync_offset_ms(float ms) { midi_sync_offset_ms_.store(std::clamp(ms, -120.0f, 120.0f), std::memory_order_relaxed); }
+    float midi_sync_offset_ms() const { return midi_sync_offset_ms_.load(std::memory_order_relaxed); }
 
     void  set_master_gain(float gain);
     float master_gain() const { return master_gain_.load(std::memory_order_relaxed); }
@@ -120,7 +146,18 @@ private:
         std::atomic<float> midi_gain{1.0f};
     };
 
-    using StemsAudioArray = std::array<StereoBuffer, kNumStems>;
+    struct FrameRange {
+        uint64_t f0 = 0;
+        uint64_t f1 = 0;
+    };
+    struct ClickMark {
+        uint64_t frame       = 0;
+        bool     is_downbeat = false;
+    };
+
+    using StemsAudioArray    = std::array<StereoBuffer, kNumStems>;
+    using SilenceFramesArray = std::array<std::vector<FrameRange>, kNumStems>;
+    using ClickMarksVec      = std::vector<ClickMark>;
 
     void garbage_collect_retired_on_ui_thread();
     void drain_audition_queue_on_audio_thread(tsf* synth);
@@ -149,26 +186,48 @@ private:
     std::atomic<bool>     loop_enabled_{false};
     std::atomic<uint64_t> loop_start_frame_{0};
     std::atomic<uint64_t> loop_end_frame_{0};
+    std::atomic<float>    audio_volume_{1.0f};
+    std::atomic<float>    midi_volume_{1.0f};
+    std::atomic<bool>     audio_muted_{false};
+    std::atomic<bool>     midi_muted_{false};
     std::atomic<float>    ab_crossfade_{0.50f};
+    std::atomic<float>    midi_sync_offset_ms_{0.0f};
     std::atomic<float>    master_gain_{0.90f};
+    std::atomic<bool>     metronome_enabled_{false};
+    std::atomic<float>    metronome_volume_{1.20f};
+    std::atomic<bool>     source_preview_mode_{false};
 
     std::array<AtomicTrackMixer, kNumStems> mixers_;
 
-    // Lock-free try_lock handoff for stems PCM & compiled MIDI schedule (zero audio-thread deallocations)
-    std::mutex                                         handoff_mutex_;
-    std::shared_ptr<const StemsAudioArray>             staged_stems_;
-    std::shared_ptr<const PlaybackSchedule>            staged_schedule_;
-    std::atomic<uint64_t>                              staged_version_{0};
+    // Lock-free try_lock handoff for stems PCM, source mix, silence masks, click marks & MIDI schedule
+    std::mutex                                           handoff_mutex_;
+    std::shared_ptr<const StereoBuffer>                  staged_source_;
+    std::shared_ptr<const StemsAudioArray>               staged_stems_;
+    std::shared_ptr<const PlaybackSchedule>              staged_schedule_;
+    std::shared_ptr<const SilenceFramesArray>            staged_silences_;
+    std::shared_ptr<const ClickMarksVec>                 staged_clicks_;
+    std::atomic<uint64_t>                                staged_version_{0};
+    std::vector<std::shared_ptr<const StereoBuffer>>     retired_sources_;
     std::vector<std::shared_ptr<const StemsAudioArray>>  retired_stems_;
     std::vector<std::shared_ptr<const PlaybackSchedule>> retired_schedules_;
+    std::vector<std::shared_ptr<const SilenceFramesArray>> retired_silences_;
+    std::vector<std::shared_ptr<const ClickMarksVec>>    retired_clicks_;
 
     // Audio-thread local state
-    std::shared_ptr<const StemsAudioArray>  active_stems_;
-    std::shared_ptr<const PlaybackSchedule> active_schedule_;
-    uint64_t                                active_version_  = 0;
-    uint64_t                                active_seek_gen_ = 0;
-    size_t                                  event_cursor_    = 0;
-    std::array<int, kNumStems>              applied_programs_{};
+    std::shared_ptr<const StereoBuffer>       active_source_;
+    std::shared_ptr<const StemsAudioArray>    active_stems_;
+    std::shared_ptr<const PlaybackSchedule>   active_schedule_;
+    std::shared_ptr<const SilenceFramesArray> active_silences_;
+    std::shared_ptr<const ClickMarksVec>      active_clicks_;
+    uint64_t                                  active_version_  = 0;
+    uint64_t                                  active_seek_gen_ = 0;
+    size_t                                    event_cursor_    = 0;
+    size_t                                    click_cursor_    = 0;
+    int                                       click_rem_       = 0;
+    int                                       click_len_       = 1;
+    double                                    click_phase_     = 0.0;
+    double                                    click_freq_      = 880.0;
+    std::array<int, kNumStems>                applied_programs_{};
 
     // Lock-free SPSC ring buffer for Piano Roll note auditioning
     static constexpr uint32_t                     kAuditionCapacity = 256;
