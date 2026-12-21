@@ -32,7 +32,6 @@ void handle_termination_signal(int /*signum*/) {
 
 struct GuiCliOptions {
     std::filesystem::path models_dir;
-    std::filesystem::path soundfont_path;
     std::filesystem::path open_path;
     std::filesystem::path capture_screenshots_dir;
     std::string           theme_slug;
@@ -47,8 +46,6 @@ GuiCliOptions parse_cli(int argc, char** argv) {
         const std::string arg = argv[i];
         if ((arg == "--models-dir" || arg == "-m") && i + 1 < argc) {
             opt.models_dir = argv[++i];
-        } else if (arg == "--soundfont" && i + 1 < argc) {
-            opt.soundfont_path = argv[++i];
         } else if ((arg == "--open-audio" || arg == "--open") && i + 1 < argc) {
             opt.open_path = argv[++i];
         } else if (arg == "--capture-screenshots" && i + 1 < argc) {
@@ -62,11 +59,11 @@ GuiCliOptions parse_cli(int argc, char** argv) {
         } else if (arg == "--headless-smoke-test") {
             opt.headless_smoke_test = true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "midifier — Native Vulkan Audio-to-MIDI Interactive Workstation\n"
-                      << "Usage: midifier [options] [audio_or_project_file]\n"
+            std::cout << "Stem — Native Vulkan Stem Decomposer, Karaoke, Harmony & Pitch Studio\n"
+                      << "Usage: stem [options] [audio_or_project_file]\n"
                       << "  --models-dir <dir>            Path to models/ directory containing manifest.json\n"
-                      << "  --soundfont <file.sf2>        Override General MIDI SoundFont (.sf2)\n"
-                      << "  --open-audio <path>           Open and transcribe audio file on launch\n"
+                      << "  --open-audio <path>           Open and analyze audio file on launch\n"
+                      << "  --theme <slug>                Launch with specific DAW theme (e.g. impulse_tracker)\n"
                       << "  --device <idx>                Vulkan GPU index for ggml inference (default: 0)\n"
                       << "  --cpu                         Use CPU fallback for ggml inference\n"
                       << "  --headless-smoke-test         Run offscreen Pipeline + Audio + ImGui verification and exit\n"
@@ -101,7 +98,7 @@ void configure_ui_fonts(ImGuiIO& io, float scale) {
         "C:\\Windows\\Fonts\\consolab.ttf",
     };
 
-    auto& fonts   = midifier::ui_fonts();
+    auto& fonts   = stem::ui_fonts();
     fonts.regular = nullptr;
     fonts.mono    = nullptr;
     fonts.title   = nullptr;
@@ -230,16 +227,8 @@ bool write_rgba8_png(const std::filesystem::path& path, int width, int height, c
 // Headless Offscreen Smoke Test Mode (for automated CTest & CI verification)
 // ============================================================================
 int run_headless_smoke_test(const GuiCliOptions& opt) {
-    std::cout << "[midifier] Running --headless-smoke-test...\n";
-    midifier::AudioEngine audio(44100);
-    const auto sf2 = opt.soundfont_path.empty()
-        ? midifier::discover_default_soundfont(opt.models_dir)
-        : opt.soundfont_path;
-    if (!sf2.empty() && audio.load_soundfont(sf2)) {
-        std::cout << "[midifier] Loaded SoundFont: " << sf2.string() << "\n";
-    } else {
-        std::cerr << "[midifier] Warning: SoundFont not loaded in headless test.\n";
-    }
+    std::cout << "[stem] Running --headless-smoke-test...\n";
+    stem::AudioEngine audio(44100);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -252,38 +241,25 @@ int run_headless_smoke_test(const GuiCliOptions& opt) {
     io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
     io.Fonts->SetTexID((ImTextureID)(uintptr_t)1);
 
-    midifier::WorkstationUI::apply_midifier_theme();
-    midifier::WorkstationUI ui(audio, opt.models_dir, opt.vulkan_device, opt.force_cpu);
+    stem::WorkstationUI::apply_stem_theme();
+    stem::WorkstationUI ui(audio, opt.models_dir, opt.vulkan_device, opt.force_cpu);
 
     if (!opt.open_path.empty()) {
-        if (opt.open_path.extension() == ".midifier" || opt.open_path.extension() == ".json") {
+        if (opt.open_path.extension() == ".stem" || opt.open_path.extension() == ".json") {
             if (!ui.load_project_file(opt.open_path)) {
-                std::cerr << "[midifier] Headless project load failed: " << ui.status_message() << "\n";
+                std::cerr << "[stem] Headless project load failed: " << ui.status_message() << "\n";
                 ImGui::DestroyContext();
                 return 1;
             }
         } else {
-            // Exercise complete 3-stage guided workflow:
-            // Stage 1: Fast Beat & Metrum detection
             ui.start_open_audio_async(opt.open_path);
             ui.wait_for_worker();
-            // Render Stage 1 BeatSetup frame
             io.DeltaTime = 1.0f / 60.0f;
             ImGui::NewFrame();
             ui.render_frame();
             ImGui::Render();
 
-            // Stage 2: Stem Decomposition (respecting Start/End markers)
             ui.start_separate_stems_async();
-            ui.wait_for_worker();
-            // Render Stage 2 StemsReady frame
-            io.DeltaTime = 1.0f / 60.0f;
-            ImGui::NewFrame();
-            ui.render_frame();
-            ImGui::Render();
-
-            // Stage 3: MIDI Transcription with auto-quantization
-            ui.start_transcribe_midi_async();
             ui.wait_for_worker();
         }
     }
@@ -291,11 +267,11 @@ int run_headless_smoke_test(const GuiCliOptions& opt) {
     int max_vertices = 0;
     for (int frame = 0; frame < 6; ++frame) {
         io.DeltaTime = 1.0f / 60.0f;
-        if (frame == 2) ui.select_stem(midifier::StemKind::Drums);
-        if (frame == 4) {
-            ui.select_stem(midifier::StemKind::Piano);
-            ui.set_show_piano_roll(true);
-        }
+        if (frame == 1) ui.select_stem(stem::StemKind::Vocals);
+        if (frame == 2) ui.set_bottom_tab(stem::StudioBottomTab::ChordsScale);
+        if (frame == 3) ui.set_bottom_tab(stem::StudioBottomTab::Spectrogram);
+        if (frame == 4) ui.set_bottom_tab(stem::StudioBottomTab::PitchEditor);
+        if (frame == 5) ui.set_bottom_tab(stem::StudioBottomTab::Export);
         ImGui::NewFrame();
         ui.render_frame();
         ImGui::Render();
@@ -305,21 +281,19 @@ int run_headless_smoke_test(const GuiCliOptions& opt) {
         }
     }
 
-    // Exercise sample-synced stereo Audio + SoundFont MIDI render loop
-    audio.set_ab_crossfade(0.5f);
     audio.play();
     std::vector<float> mix_buf(4096 * 2, 0.0f);
     audio.render_frames(mix_buf.data(), 4096);
     float peak = 0.0f;
     for (float v : mix_buf) peak = std::max(peak, std::abs(v));
 
-    std::cout << "[midifier] Headless UI max vertices: " << max_vertices
+    std::cout << "[stem] Headless UI max vertices: " << max_vertices
               << " | Mixed stereo peak: " << peak
               << " | Status: " << ui.status_message() << "\n";
 
     ImGui::DestroyContext();
     if (max_vertices <= 100) {
-        std::cerr << "[midifier] Expected non-trivial ImGui geometry in headless smoke test!\n";
+        std::cerr << "[stem] Expected non-trivial ImGui geometry in headless smoke test!\n";
         return 1;
     }
     return 0;
@@ -350,7 +324,7 @@ std::map<ImTextureID, GpuTextureEntry> g_UploadedTextures;
 
 void check_vk_result(VkResult err) {
     if (err == VK_SUCCESS) return;
-    std::fprintf(stderr, "[midifier-vulkan] VkResult = %d\n", static_cast<int>(err));
+    std::fprintf(stderr, "[stem-vulkan] VkResult = %d\n", static_cast<int>(err));
     if (err < 0) std::abort();
 }
 
@@ -559,7 +533,7 @@ void setup_vulkan(std::vector<const char*>& instance_extensions, bool enable_swa
 
     g_PhysicalDevice = ImGui_ImplVulkanH_SelectPhysicalDevice(g_Instance, false);
     if (g_PhysicalDevice == VK_NULL_HANDLE) {
-        std::fprintf(stderr, "[midifier] No suitable Vulkan physical device found.\n");
+        std::fprintf(stderr, "[stem] No suitable Vulkan physical device found.\n");
         std::exit(1);
     }
 
@@ -603,7 +577,7 @@ void setup_vulkan_window(ImGui_ImplVulkanH_Window* wd, VkSurfaceKHR surface, int
     VkBool32 res = VK_FALSE;
     vkGetPhysicalDeviceSurfaceSupportKHR(g_PhysicalDevice, g_QueueFamily, surface, &res);
     if (res != VK_TRUE) {
-        std::fprintf(stderr, "[midifier] Selected Vulkan queue lacks WSI surface presentation support.\n");
+        std::fprintf(stderr, "[stem] Selected Vulkan queue lacks WSI surface presentation support.\n");
         std::exit(1);
     }
     const VkFormat req_formats[] = {
@@ -680,7 +654,7 @@ void frame_present(ImGui_ImplVulkanH_Window* wd) {
 }
 
 struct DialogCallbackContext {
-    midifier::WorkstationUI* ui     = nullptr;
+    stem::WorkstationUI* ui     = nullptr;
     const char*              action = "";
 };
 
@@ -819,11 +793,7 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
     check_vk_result(vkAllocateCommandBuffers(g_Device, &cmd_ai, &cmd));
 
     // 4. Initialize AudioEngine + Dear ImGui + ImGui_ImplVulkan
-    midifier::AudioEngine audio(44100);
-    const auto sf2 = opt.soundfont_path.empty()
-        ? midifier::discover_default_soundfont(opt.models_dir)
-        : opt.soundfont_path;
-    if (!sf2.empty()) audio.load_soundfont(sf2);
+    stem::AudioEngine audio(44100);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -832,9 +802,9 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     io.DisplaySize = ImVec2(static_cast<float>(kWidth), static_cast<float>(kHeight));
     const auto start_theme = opt.theme_slug.empty()
-                                 ? midifier::DawThemeId::MidnightStudio
-                                 : midifier::daw_theme_from_slug(opt.theme_slug);
-    midifier::WorkstationUI::apply_midifier_theme(start_theme, false);
+                                 ? stem::DawThemeId::MidnightStudio
+                                 : stem::daw_theme_from_slug(opt.theme_slug);
+    stem::WorkstationUI::apply_stem_theme(start_theme, false);
     configure_ui_fonts(io, 1.0f);
 
     ImGui_ImplVulkan_InitInfo init_info{};
@@ -854,7 +824,7 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
     ImGui_ImplVulkan_Init(&init_info);
 
     {
-        midifier::WorkstationUI ui(audio, opt.models_dir, opt.vulkan_device, opt.force_cpu);
+        stem::WorkstationUI ui(audio, opt.models_dir, opt.vulkan_device, opt.force_cpu);
         ui.set_spectrogram_hooks({upload_spectrogram_texture_vk, destroy_spectrogram_texture_vk});
 
         auto render_to_png = [&](const std::filesystem::path& out_png, int settle_frames = 4) {
@@ -872,7 +842,7 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
                 bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 check_vk_result(vkBeginCommandBuffer(cmd, &bi));
 
-                const auto& th = midifier::current_daw_theme();
+                const auto& th = stem::current_daw_theme();
                 VkClearValue cv{};
                 cv.color.float32[0] = th.bg_root.x;
                 cv.color.float32[1] = th.bg_root.y;
@@ -912,132 +882,75 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
             check_vk_result(vkMapMemory(g_Device, read_mem, 0, readback_bytes, 0, &mapped));
             const bool ok = write_rgba8_png(out_png, kWidth, kHeight, static_cast<const uint8_t*>(mapped));
             vkUnmapMemory(g_Device, read_mem);
-            std::cout << "[midifier] Wrote screenshot: " << out_png.string() << (ok ? " [OK]\n" : " [FAILED]\n");
+            std::cout << "[stem] Wrote screenshot: " << out_png.string() << (ok ? " [OK]\n" : " [FAILED]\n");
         };
 
-        render_to_png(opt.capture_screenshots_dir / "00_landing_welcome.png", 3);
+        render_to_png(opt.capture_screenshots_dir / "00_welcome_landing.png", 3);
 
         if (!opt.open_path.empty()) {
-            if (opt.open_path.extension() == ".midifier" || opt.open_path.extension() == ".json") {
+            if (opt.open_path.extension() == ".stem" || opt.open_path.extension() == ".json") {
                 ui.load_project_file(opt.open_path);
             } else {
-                // Stage 1: Beat & Trim
                 ui.start_open_audio_async(opt.open_path);
                 ui.wait_for_worker();
-                auto& s1 = ui.project().session;
-                if (s1.duration_sec > 3.0) {
-                    s1.song_start_sec = 0.50;
-                    s1.song_end_sec   = s1.duration_sec - 0.50;
-                }
                 audio.seek_seconds(1.25);
-                render_to_png(opt.capture_screenshots_dir / "01_stage1_beat_trim.png", 4);
+                render_to_png(opt.capture_screenshots_dir / "01_stage1_beat_warp.png", 4);
 
-                // Stage 2: Stems + Silence region preview
                 ui.start_separate_stems_async();
                 ui.wait_for_worker();
-                auto& s2 = ui.project().session;
-                s2.stem_silence_regions[static_cast<size_t>(midifier::StemKind::Keys)].push_back({1.0, 2.0});
-                audio.update_silence_regions(s2.stem_silence_regions);
-                ui.set_timeline_tool(midifier::TimelineTool::Silence);
-                audio.seek_seconds(1.50);
-                render_to_png(opt.capture_screenshots_dir / "02_stage2_stems_silence.png", 4);
-
-                // Stage 3: Quantized MIDI (Track List primary, Piano Roll hidden by default)
-                ui.start_transcribe_midi_async();
-                ui.wait_for_worker();
-                ui.set_timeline_tool(midifier::TimelineTool::Seek);
-                render_to_png(opt.capture_screenshots_dir / "03_stage3_tracks_midi.png", 4);
             }
-        }
 
-        auto& proj       = ui.project();
-        const double dur = std::max(2.0, proj.session.duration_sec);
+            auto& proj = ui.project();
+            const double dur = std::max(2.0, proj.session.active_duration_sec());
+            proj.ui.loop_enabled   = true;
+            proj.ui.loop_start_sec = std::min(dur * 0.20, 4.0);
+            proj.ui.loop_end_sec   = std::min(dur * 0.65, proj.ui.loop_start_sec + 8.0);
+            audio.set_loop(true, proj.ui.loop_start_sec, proj.ui.loop_end_sec);
+            audio.seek_seconds(std::min(dur * 0.35, proj.ui.loop_start_sec + 2.2));
 
-        // Pick expressive melodic track (prefer Wind & Brass, Piano, or first active pitched track)
-        midifier::StemKind lead_stem = midifier::StemKind::Piano;
-        for (midifier::StemKind pref : {midifier::StemKind::Wind, midifier::StemKind::Piano, midifier::StemKind::Bass}) {
-            const auto idx = static_cast<size_t>(pref);
-            if (idx < proj.session.tracks.size() && !proj.session.tracks[idx].gated &&
-                !proj.session.tracks[idx].notes.empty()) {
-                lead_stem = pref;
-                break;
+            // Analyze pitch on Bass (rich melodic bassline in instrumental tracks) and Vocals
+            if (proj.session.stem_rms_db[static_cast<size_t>(stem::StemKind::Bass)] > -45.0f &&
+                proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Bass)].blobs.empty()) {
+                proj.session.analyze_pitch_for_stem(stem::StemKind::Bass);
             }
-        }
-
-        // Screenshot 4: Optional Piano Roll toggled ON
-        ui.select_stem(lead_stem);
-        ui.set_show_piano_roll(true);
-        proj.ui.loop_enabled            = true;
-        proj.ui.loop_start_sec          = 0.50;
-        proj.ui.loop_end_sec            = std::min(dur, 3.00);
-        proj.ui.ab_crossfade            = 0.50f;
-        proj.ui.show_ghost_notes        = true;
-        proj.ui.show_spectrogram        = true;
-        proj.ui.show_gated_stems_drawer = false;
-        proj.ui.timeline_px_per_sec     = static_cast<float>(900.0 / std::max(3.5, dur));
-        proj.ui.piano_roll_px_per_sec   = static_cast<float>(1050.0 / std::max(3.5, dur));
-        proj.ui.piano_roll_row_height   = 14.0f;
-        audio.set_ab_crossfade(0.50f);
-        audio.set_loop(true, proj.ui.loop_start_sec, proj.ui.loop_end_sec);
-        audio.seek_seconds(std::min(dur * 0.42, 1.65));
-
-        const auto lead_idx = static_cast<size_t>(lead_stem);
-        if (lead_idx < proj.session.tracks.size() && !proj.session.tracks[lead_idx].notes.empty()) {
-            const auto& first_n = proj.session.tracks[lead_idx].notes.front();
-            ui.history().execute(
-                midifier::make_edit_velocity_cmd(proj.session, lead_stem, {{first_n.raw_note_id, 118}}),
-                proj.session);
-            std::set<int> sel;
-            for (size_t i = 0; i < std::min<size_t>(2, proj.session.tracks[lead_idx].notes.size()); ++i) {
-                sel.insert(proj.session.tracks[lead_idx].notes[i].raw_note_id);
+            if (proj.session.stem_rms_db[static_cast<size_t>(stem::StemKind::Vocals)] > -45.0f &&
+                proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Vocals)].blobs.empty()) {
+                proj.session.analyze_pitch_for_stem(stem::StemKind::Vocals);
             }
-            ui.set_selected_notes(std::move(sel));
-        }
-        render_to_png(opt.capture_screenshots_dir / "04_optional_piano_roll.png", 5);
+            const auto& v_blobs = proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Vocals)].blobs;
+            const auto& b_blobs = proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Bass)].blobs;
+            const stem::StemKind pitch_stem = (v_blobs.size() >= b_blobs.size() && !v_blobs.empty())
+                                                  ? stem::StemKind::Vocals
+                                                  : stem::StemKind::Bass;
+            // Enable Auto-Tune preview on pitch_stem and add a sample duck region on Vocals
+            proj.session.pitch_tracks[static_cast<size_t>(pitch_stem)].autotune.enabled = true;
+            proj.session.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].push_back(
+                stem::DuckRegion{proj.ui.loop_start_sec + 0.5, std::min(dur - 0.2, proj.ui.loop_start_sec + 2.5), -18.0f, 35.0f});
 
-        // Screenshot 2: Channel 10 GM Drum Map Editor & Inactive/Gated Stems Drawer
-        ui.select_stem(midifier::StemKind::Drums);
-        proj.ui.show_gated_stems_drawer = true;
-        proj.ui.piano_roll_row_height   = 15.0f;
-        audio.seek_seconds(std::min(dur * 0.30, 1.15));
-        const auto drum_idx = static_cast<size_t>(midifier::StemKind::Drums);
-        if (!proj.session.tracks[drum_idx].notes.empty()) {
-            std::set<int> dsel;
-            for (size_t i = 0; i < std::min<size_t>(3, proj.session.tracks[drum_idx].notes.size()); ++i) {
-                dsel.insert(proj.session.tracks[drum_idx].notes[i].raw_note_id);
-            }
-            ui.set_selected_notes(std::move(dsel));
-        }
-        render_to_png(opt.capture_screenshots_dir / "02_drum_map_editor.png", 4);
+            ui.select_stem(stem::StemKind::Vocals);
+            ui.set_bottom_tab(stem::StudioBottomTab::ChordsScale);
+            render_to_png(opt.capture_screenshots_dir / "02_studio_chords_scale.png", 4);
 
-        // Screenshot 3: Close-Up Interactive Piano Roll Editing (Layer-1 Lock + Pencil Draw + Spectrogram + Bends)
-        const midifier::StemKind edit_stem =
-            (!proj.session.tracks[static_cast<size_t>(midifier::StemKind::Piano)].gated &&
-             !proj.session.tracks[static_cast<size_t>(midifier::StemKind::Piano)].notes.empty())
-            ? midifier::StemKind::Piano
-            : lead_stem;
-        ui.select_stem(edit_stem);
-        ui.set_tool(midifier::PianoRollTool::Draw);
-        proj.ui.show_gated_stems_drawer = false;
-        proj.ui.ab_crossfade            = 1.00f;
-        audio.set_ab_crossfade(1.00f);
-        proj.ui.piano_roll_px_per_sec   = 310.0f;
-        proj.ui.piano_roll_row_height   = 18.0f;
-        ui.set_pianoroll_scroll(0.0f);
-        audio.seek_seconds(1.25);
+            ui.select_stem(pitch_stem);
+            ui.set_bottom_tab(stem::StudioBottomTab::PitchEditor);
+            render_to_png(opt.capture_screenshots_dir / "03_studio_pitch_editor.png", 4);
 
-        int drawn_id = -1;
-        ui.history().execute(
-            midifier::make_draw_note_cmd(proj.session, edit_stem, 72, 1.00, 1.45, 114, &drawn_id),
-            proj.session);
-        std::set<int> esel;
-        if (drawn_id != -1) esel.insert(drawn_id);
-        const auto edit_idx = static_cast<size_t>(edit_stem);
-        for (size_t i = 0; i < std::min<size_t>(2, proj.session.tracks[edit_idx].notes.size()); ++i) {
-            esel.insert(proj.session.tracks[edit_idx].notes[i].raw_note_id);
+            ui.select_stem(stem::StemKind::Vocals);
+            ui.set_bottom_tab(stem::StudioBottomTab::Spectrogram);
+            render_to_png(opt.capture_screenshots_dir / "04_studio_spectrogram.png", 4);
+
+            ui.set_bottom_tab(stem::StudioBottomTab::Export);
+            render_to_png(opt.capture_screenshots_dir / "05_studio_export.png", 4);
+
+            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::ImpulseTracker, false);
+            ui.set_bottom_tab(stem::StudioBottomTab::ChordsScale);
+            render_to_png(opt.capture_screenshots_dir / "06_theme_impulse_tracker.png", 4);
+
+            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::NordicFrost, false);
+            ui.select_stem(pitch_stem);
+            ui.set_bottom_tab(stem::StudioBottomTab::PitchEditor);
+            render_to_png(opt.capture_screenshots_dir / "07_theme_nordic_frost.png", 4);
         }
-        ui.set_selected_notes(std::move(esel));
-        render_to_png(opt.capture_screenshots_dir / "03_piano_roll_editing.png", 4);
     }
 
     check_vk_result(vkDeviceWaitIdle(g_Device));
@@ -1081,7 +994,7 @@ int main(int argc, char** argv) {
     }
 
     if (!SDL_Init(SDL_INIT_VIDEO)) {
-        std::fprintf(stderr, "[midifier] SDL_Init failed: %s\n", SDL_GetError());
+        std::fprintf(stderr, "[stem] SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
 
@@ -1089,12 +1002,12 @@ int main(int argc, char** argv) {
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     SDL_Window* window = SDL_CreateWindow(
-        "Midifier — Turn Full Songs Into MIDI (Vulkan Workstation)",
+        "Stem — Vulkan Audio Stem, Karaoke, Harmony & Pitch Studio",
         static_cast<int>(1540 * main_scale),
         static_cast<int>(920 * main_scale),
         win_flags);
     if (!window) {
-        std::fprintf(stderr, "[midifier] SDL_CreateWindow failed: %s\n", SDL_GetError());
+        std::fprintf(stderr, "[stem] SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         return 1;
     }
@@ -1109,7 +1022,7 @@ int main(int argc, char** argv) {
 
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (!SDL_Vulkan_CreateSurface(window, g_Instance, g_Allocator, &surface)) {
-        std::fprintf(stderr, "[midifier] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
+        std::fprintf(stderr, "[stem] SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError());
         return 1;
     }
 
@@ -1120,14 +1033,8 @@ int main(int argc, char** argv) {
     SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
     SDL_ShowWindow(window);
 
-    // Initialize Real-Time Sample-Synced Audio + TinySoundFont Engine
-    midifier::AudioEngine audio_engine(44100);
-    const auto sf2_path = opt.soundfont_path.empty()
-        ? midifier::discover_default_soundfont(opt.models_dir)
-        : opt.soundfont_path;
-    if (!sf2_path.empty()) {
-        audio_engine.load_soundfont(sf2_path);
-    }
+    // Initialize Real-Time Studio Audio Engine
+    stem::AudioEngine audio_engine(44100);
     audio_engine.start_device();
 
     // Initialize Dear ImGui + Docking
@@ -1136,9 +1043,9 @@ int main(int argc, char** argv) {
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     const auto initial_theme = opt.theme_slug.empty()
-                                   ? midifier::load_ui_theme_preference()
-                                   : midifier::daw_theme_from_slug(opt.theme_slug);
-    midifier::WorkstationUI::apply_midifier_theme(initial_theme, false);
+                                   ? stem::load_ui_theme_preference()
+                                   : stem::daw_theme_from_slug(opt.theme_slug);
+    stem::WorkstationUI::apply_stem_theme(initial_theme, false);
     ImGuiStyle& style   = ImGui::GetStyle();
     style.ScaleAllSizes(main_scale);
     configure_ui_fonts(io, main_scale);
@@ -1161,21 +1068,21 @@ int main(int argc, char** argv) {
     init_info.CheckVkResultFn             = check_vk_result;
     ImGui_ImplVulkan_Init(&init_info);
 
-    // Build Workstation UI and bind Vulkan spectrogram texture + native SDL3 file dialog hooks
     static constexpr SDL_DialogFileFilter kAudioFilters[] = {
-        {"Audio & Midifier Files", "wav;mp3;flac;ogg;midifier"},
+        {"Audio & Stem Projects", "wav;mp3;flac;ogg;stem"},
         {"All Files", "*"},
     };
     static constexpr SDL_DialogFileFilter kProjectFilters[] = {
-        {"Midifier Project (.midifier)", "midifier;json"},
+        {"Stem Project (.stem)", "stem;json"},
         {"All Files", "*"},
     };
-    static constexpr SDL_DialogFileFilter kMidiFilters[] = {
-        {"Standard MIDI File (.mid)", "mid;midi"},
+    static constexpr SDL_DialogFileFilter kExportMixFilters[] = {
+        {"Audio File (.wav / .flac)", "wav;flac"},
+        {"All Files", "*"},
     };
 
     {
-        midifier::WorkstationUI workstation(audio_engine, opt.models_dir, opt.vulkan_device, opt.force_cpu);
+        stem::WorkstationUI workstation(audio_engine, opt.models_dir, opt.vulkan_device, opt.force_cpu);
         workstation.set_spectrogram_hooks({
             upload_spectrogram_texture_vk,
             destroy_spectrogram_texture_vk,
@@ -1184,14 +1091,14 @@ int main(int argc, char** argv) {
         DialogCallbackContext cb_open_audio{&workstation, "open_audio"};
         DialogCallbackContext cb_open_proj{&workstation, "open_project"};
         DialogCallbackContext cb_save_proj{&workstation, "save_project"};
-        DialogCallbackContext cb_exp_midi{&workstation, "export_midi"};
+        DialogCallbackContext cb_exp_mix{&workstation, "export_mix"};
         DialogCallbackContext cb_exp_stems{&workstation, "export_stems"};
 
         workstation.set_dialog_hooks({
             [&]() { SDL_ShowOpenFileDialog(sdl_file_dialog_cb, &cb_open_audio, window, kAudioFilters, 2, nullptr, false); },
             [&]() { SDL_ShowOpenFileDialog(sdl_file_dialog_cb, &cb_open_proj, window, kProjectFilters, 2, nullptr, false); },
-            [&]() { SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_save_proj, window, kProjectFilters, 2, "session.midifier"); },
-            [&]() { SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_exp_midi, window, kMidiFilters, 1, "song.mid"); },
+            [&]() { SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_save_proj, window, kProjectFilters, 2, "session.stem"); },
+            [&]() { SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_exp_mix, window, kExportMixFilters, 2, "mixdown.wav"); },
             [&]() { SDL_ShowOpenFolderDialog(sdl_file_dialog_cb, &cb_exp_stems, window, nullptr, false); },
         });
 
@@ -1243,7 +1150,7 @@ int main(int argc, char** argv) {
             ImGui::Render();
             ImDrawData* draw_data      = ImGui::GetDrawData();
             const bool  is_minimized   = (draw_data->DisplaySize.x <= 0.0f || draw_data->DisplaySize.y <= 0.0f);
-            const auto& th = midifier::current_daw_theme();
+            const auto& th = stem::current_daw_theme();
             wd->ClearValue.color.float32[0] = th.bg_root.x;
             wd->ClearValue.color.float32[1] = th.bg_root.y;
             wd->ClearValue.color.float32[2] = th.bg_root.z;

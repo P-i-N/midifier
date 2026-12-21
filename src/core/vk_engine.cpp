@@ -4,7 +4,7 @@
 #include <fstream>
 #include <stdexcept>
 
-namespace midifier {
+namespace stem {
 
 VulkanEngine::VulkanEngine(int vk_device_index, bool force_cpu) : device_index_(vk_device_index) {
     if (!force_cpu) {
@@ -304,4 +304,4 @@ std::vector<float> expand_rope_pairs(const std::vector<float>& half_table, int s
     return out;
 }
 
-} // namespace midifier
+} // namespace stem

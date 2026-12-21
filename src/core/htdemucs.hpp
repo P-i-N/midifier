@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace midifier {
+namespace stem {
 
 // Native C++20 ggml-vulkan implementation of Meta Research's MIT-licensed
 // Hybrid Transformer Demucs 6-stem model (`htdemucs_6s`: drums, bass, other, vocals, guitar, piano).
@@ -50,4 +50,4 @@ private:
     std::vector<float> hann_window_;
 };
 
-} // namespace midifier
+} // namespace stem

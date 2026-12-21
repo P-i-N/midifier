@@ -1,569 +1,492 @@
 #include "core/project.hpp"
 #include "core/audio_io.hpp"
+#include "core/beat_grid.hpp"
+#include "core/dsp.hpp"
 
 #include "nlohmann/json.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 
-namespace midifier {
+namespace stem {
 
 namespace {
 
-constexpr char kBundleMagic[8] = {'M', 'I', 'D', 'F', 'P', 'J', '0', '1'};
+constexpr char     kBundleMagic[8] = {'S', 'T', 'E', 'M', 'P', 'J', '0', '2'};
+constexpr uint32_t kFormatVersion  = 2;
 
-struct BlobSlice {
-    uint64_t offset_floats = 0;
-    uint64_t count_floats  = 0;
-};
+void write_u32(std::ostream& os, uint32_t v) {
+    os.write(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+void write_u64(std::ostream& os, uint64_t v) {
+    os.write(reinterpret_cast<const char*>(&v), sizeof(v));
+}
+uint32_t read_u32(std::istream& is) {
+    uint32_t v = 0;
+    if (!is.read(reinterpret_cast<char*>(&v), sizeof(v))) throw std::runtime_error("Unexpected EOF in .stem project");
+    return v;
+}
+uint64_t read_u64(std::istream& is) {
+    uint64_t v = 0;
+    if (!is.read(reinterpret_cast<char*>(&v), sizeof(v))) throw std::runtime_error("Unexpected EOF in .stem project");
+    return v;
+}
 
-nlohmann::json serialize_note(const NoteEvent& n) {
+nlohmann::json beat_grid_to_json(const BeatGrid& g) {
+    nlohmann::json pivots = nlohmann::json::array();
+    for (const auto& pv : g.bar_pivots) {
+        pivots.push_back({{"t", pv.time_sec}, {"bpm", pv.bpm}, {"bpb", pv.beats_per_bar}, {"bu", pv.beat_unit}});
+    }
+    nlohmann::json segs = nlohmann::json::array();
+    for (const auto& s : g.tempo_segments) {
+        segs.push_back({{"t", s.time_sec}, {"bpm", s.bpm}});
+    }
     return {
-        {"pitch", n.pitch},
-        {"onset_sec", n.onset_sec},
-        {"offset_sec", n.offset_sec},
-        {"velocity", n.velocity},
-        {"confidence", n.confidence},
-        {"raw_note_id", n.raw_note_id},
-        {"user_locked", n.user_locked},
+        {"beats_sec", g.beats_sec},
+        {"downbeats_sec", g.downbeats_sec},
+        {"bar_pivots", pivots},
+        {"beats_per_bar", g.beats_per_bar},
+        {"beat_unit", g.beat_unit},
+        {"median_bpm", g.median_bpm},
+        {"tempo_segments", segs},
     };
 }
 
-NoteEvent deserialize_note(const nlohmann::json& j) {
-    NoteEvent n;
-    n.pitch       = j.value("pitch", 60);
-    n.onset_sec   = j.value("onset_sec", 0.0);
-    n.offset_sec  = j.value("offset_sec", 0.1);
-    n.velocity    = j.value("velocity", 96);
-    n.confidence  = j.value("confidence", 1.0f);
-    n.raw_note_id = j.value("raw_note_id", -1);
-    n.user_locked = j.value("user_locked", false);
-    return n;
+BeatGrid beat_grid_from_json(const nlohmann::json& j) {
+    BeatGrid g;
+    if (!j.is_object()) return g;
+    g.beats_sec     = j.value("beats_sec", std::vector<double>{});
+    g.downbeats_sec = j.value("downbeats_sec", std::vector<double>{});
+    g.beats_per_bar = j.value("beats_per_bar", 4);
+    g.beat_unit     = j.value("beat_unit", 4);
+    g.median_bpm    = j.value("median_bpm", 120.0);
+    if (j.contains("bar_pivots") && j["bar_pivots"].is_array()) {
+        for (const auto& pv : j["bar_pivots"]) {
+            g.bar_pivots.push_back({pv.value("t", 0.0), pv.value("bpm", g.median_bpm),
+                                    pv.value("bpb", g.beats_per_bar), pv.value("bu", g.beat_unit)});
+        }
+    }
+    if (j.contains("tempo_segments") && j["tempo_segments"].is_array()) {
+        for (const auto& s : j["tempo_segments"]) {
+            g.tempo_segments.push_back({s.value("t", 0.0), s.value("bpm", g.median_bpm)});
+        }
+    }
+    return g;
 }
 
-nlohmann::json serialize_cleanup(const TrackCleanupParams& p) {
-    nlohmann::json j = {
-        {"energy_gate_db", p.energy_gate_db},
-        {"onset_threshold", p.onset_threshold},
-        {"frame_threshold", p.frame_threshold},
-        {"min_duration_ms", p.min_duration_ms},
-        {"min_velocity", p.min_velocity},
-        {"gap_heal_ms", p.gap_heal_ms},
-        {"debleed_enabled", p.debleed_enabled},
-        {"debleed_margin_db", p.debleed_margin_db},
-        {"quantize_subdivision", p.quantize_subdivision},
-        {"quantize_strength", p.quantize_strength},
+nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems, const std::string& stems_dir_rel) {
+    const auto& s = proj.session;
+    nlohmann::json j;
+    j["format"]         = "stem_project";
+    j["version"]        = kFormatVersion;
+    j["embed_stems"]    = embed_stems;
+    j["stems_dir"]      = stems_dir_rel;
+    j["workflow_stage"] = static_cast<int>(s.workflow_stage);
+    j["source_path"]    = s.source_path.string();
+    j["gpu_device"]     = s.gpu_device_name;
+    j["used_vulkan"]    = s.used_vulkan;
+    j["dynamic_tempo"]  = s.dynamic_tempo;
+    j["sample_rate"]    = s.sample_rate;
+    j["duration_sec"]   = s.duration_sec;
+    j["song_start_sec"] = s.song_start_sec;
+    j["song_end_sec"]   = s.song_end_sec;
+
+    j["initial_beat_grid"] = beat_grid_to_json(s.initial_beat_grid);
+    j["source_beat_grid"]  = beat_grid_to_json(s.source_beat_grid);
+    j["beat_grid"]         = beat_grid_to_json(s.beat_grid);
+
+    j["tempo_warp"] = {
+        {"enabled", s.tempo_warp.enabled},
+        {"target_bpm", s.tempo_warp.target_bpm},
     };
-    j["pitch_bend_enabled"] = p.pitch_bend_enabled.has_value() ? nlohmann::json(*p.pitch_bend_enabled) : nullptr;
-    j["mono_priority"]      = p.mono_priority.has_value() ? nlohmann::json(*p.mono_priority) : nullptr;
+
+    j["master"] = {
+        {"speed", s.master.speed},
+        {"transpose_semitones", s.master.transpose_semitones},
+        {"fine_cents", s.master.fine_cents},
+        {"preserve_formants", s.master.preserve_formants},
+        {"ab_original_mix", s.master.ab_original_mix},
+        {"count_in_bars", s.master.count_in_bars},
+        {"loop_trainer_enabled", s.master.loop_trainer_enabled},
+        {"loop_trainer_start_speed", s.master.loop_trainer_start_speed},
+        {"loop_trainer_step", s.master.loop_trainer_step},
+        {"loop_trainer_repeats", s.master.loop_trainer_repeats},
+        {"master_gain", s.master.master_gain},
+        {"limiter_enabled", s.master.limiter_enabled},
+    };
+
+    j["ui"] = {
+        {"selected_stem", static_cast<int>(proj.ui.selected_stem)},
+        {"metronome_volume", proj.ui.metronome_volume},
+        {"loop_enabled", proj.ui.loop_enabled},
+        {"loop_start_sec", proj.ui.loop_start_sec},
+        {"loop_end_sec", proj.ui.loop_end_sec},
+        {"timeline_px_per_sec", proj.ui.timeline_px_per_sec},
+        {"bottom_rack_height", proj.ui.bottom_rack_height},
+        {"show_bottom_rack", proj.ui.show_bottom_rack},
+        {"bottom_tab", static_cast<int>(proj.ui.bottom_tab)},
+        {"show_silent_stems", proj.ui.show_silent_stems},
+        {"snap_to_grid", proj.ui.snap_to_grid},
+    };
+
+    // Harmony (M2)
+    nlohmann::json chords_j = nlohmann::json::array();
+    for (const auto& c : s.harmony.chords) {
+        chords_j.push_back({{"t0", c.start_sec}, {"t1", c.end_sec}, {"root", c.root_pc},
+                            {"qual", c.quality}, {"bass", c.bass_pc}, {"conf", c.confidence}, {"ed", c.user_edited}});
+    }
+    nlohmann::json secs_j = nlohmann::json::array();
+    for (const auto& sc : s.harmony.sections) {
+        secs_j.push_back({{"t0", sc.start_sec}, {"t1", sc.end_sec}, {"lbl", sc.label},
+                          {"col", sc.color_idx}, {"ed", sc.user_edited}});
+    }
+    j["harmony"] = {
+        {"analyzed", s.harmony.analyzed},
+        {"key", {{"tonic", s.harmony.key.tonic_pc}, {"mode", static_cast<int>(s.harmony.key.mode)},
+                 {"conf", s.harmony.key.confidence}, {"tuning", s.harmony.key.tuning_cents},
+                 {"ed", s.harmony.key.user_edited}}},
+        {"chords", chords_j},
+        {"sections", secs_j},
+    };
+
+    // Per-stem metadata (mixer, EQ, duck regions, pitch blobs & autotune)
+    nlohmann::json stems_j = nlohmann::json::array();
+    for (int i = 0; i < kNumStems; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const auto& mx = s.track_mixer[idx];
+        nlohmann::json ducks = nlohmann::json::array();
+        for (const auto& d : s.stem_duck_regions[idx]) {
+            ducks.push_back({{"t0", d.start_sec}, {"t1", d.end_sec}, {"db", d.gain_db}, {"fade", d.fade_ms}});
+        }
+
+        const auto& pt = s.pitch_tracks[idx];
+        nlohmann::json blobs = nlohmann::json::array();
+        for (const auto& b : pt.blobs) {
+            blobs.push_back({
+                {"id", b.id}, {"t0", b.start_sec}, {"t1", b.end_sec},
+                {"det", b.detected_semi}, {"tgt", b.target_semi},
+                {"ctr", b.pitch_center_pct}, {"vib", b.vibrato_scale},
+                {"db", b.gain_db}, {"fmt", b.formant_semi},
+                {"dt0", b.time_offset_start}, {"dt1", b.time_offset_end}, {"ed", b.user_edited},
+            });
+        }
+        nlohmann::json harms = nlohmann::json::array();
+        for (const auto& h : pt.harmonies) {
+            harms.push_back({{"en", h.enabled}, {"int", h.interval_diatonic},
+                             {"g", h.gain}, {"pan", h.pan}, {"fmt", h.formant_shift}});
+        }
+
+        stems_j.push_back({
+            {"stem", i},
+            {"rms_db", s.stem_rms_db[idx]},
+            {"mixer", {
+                {"mute", mx.mute}, {"solo", mx.solo}, {"gain", mx.gain}, {"pan", mx.pan},
+                {"eq", {{"en", mx.eq.enabled}, {"lo", mx.eq.low_db}, {"mid", mx.eq.mid_db}, {"hi", mx.eq.high_db}}},
+            }},
+            {"ducks", ducks},
+            {"pitch", {
+                {"analyzed", pt.analyzed},
+                {"hop_sec", pt.hop_sec},
+                {"next_blob_id", pt.next_blob_id},
+                {"blobs", blobs},
+                {"autotune", {
+                    {"en", pt.autotune.enabled}, {"mode", static_cast<int>(pt.autotune.scale_lock_mode)},
+                    {"mask", pt.autotune.custom_pitch_mask}, {"spd", pt.autotune.retune_speed_ms},
+                    {"amt", pt.autotune.amount}, {"vib", pt.autotune.vibrato_preserve},
+                    {"pfmt", pt.autotune.preserve_formants}, {"fsh", pt.autotune.formant_shift_semi},
+                    {"wsh", pt.autotune.whole_stem_shift_semi}, {"wf", pt.autotune.whole_stem_fine_cents},
+                }},
+                {"harmonies", harms},
+            }},
+        });
+    }
+    j["stems"] = stems_j;
     return j;
 }
 
-TrackCleanupParams deserialize_cleanup(const nlohmann::json& j) {
-    TrackCleanupParams p;
-    p.energy_gate_db       = j.value("energy_gate_db", -45.0f);
-    p.onset_threshold      = j.value("onset_threshold", 0.50f);
-    p.frame_threshold      = j.value("frame_threshold", 0.30f);
-    p.min_duration_ms      = j.value("min_duration_ms", 40.0f);
-    p.min_velocity         = j.value("min_velocity", 18);
-    p.gap_heal_ms          = j.value("gap_heal_ms", 25.0f);
-    p.debleed_enabled      = j.value("debleed_enabled", true);
-    p.debleed_margin_db    = j.value("debleed_margin_db", 12.0f);
-    p.quantize_subdivision = j.value("quantize_subdivision", std::string("1/16"));
-    p.quantize_strength    = j.value("quantize_strength", 0.65f);
-    if (j.contains("pitch_bend_enabled") && !j["pitch_bend_enabled"].is_null()) {
-        p.pitch_bend_enabled = j["pitch_bend_enabled"].get<bool>();
+StemProject deserialize_project_json(const nlohmann::json& j) {
+    StemProject proj;
+    auto& s = proj.session;
+    s.workflow_stage = static_cast<WorkflowStage>(std::clamp(j.value("workflow_stage", 0), 0, 2));
+    s.source_path    = j.value("source_path", std::string{});
+    s.gpu_device_name = j.value("gpu_device", std::string{});
+    s.used_vulkan    = j.value("used_vulkan", true);
+    s.dynamic_tempo  = j.value("dynamic_tempo", true);
+    s.sample_rate    = j.value("sample_rate", 44100);
+    s.duration_sec   = j.value("duration_sec", 0.0);
+    s.song_start_sec = j.value("song_start_sec", 0.0);
+    s.song_end_sec   = j.value("song_end_sec", s.duration_sec);
+
+    if (j.contains("initial_beat_grid")) s.initial_beat_grid = beat_grid_from_json(j["initial_beat_grid"]);
+    if (j.contains("source_beat_grid"))  s.source_beat_grid  = beat_grid_from_json(j["source_beat_grid"]);
+    if (j.contains("beat_grid"))         s.beat_grid         = beat_grid_from_json(j["beat_grid"]);
+
+    if (j.contains("tempo_warp")) {
+        s.tempo_warp.enabled    = j["tempo_warp"].value("enabled", false);
+        s.tempo_warp.target_bpm = j["tempo_warp"].value("target_bpm", s.beat_grid.median_bpm);
     }
-    if (j.contains("mono_priority") && !j["mono_priority"].is_null()) {
-        p.mono_priority = j["mono_priority"].get<bool>();
+    if (j.contains("master")) {
+        const auto& m = j["master"];
+        s.master.speed                    = m.value("speed", 1.0f);
+        s.master.transpose_semitones      = m.value("transpose_semitones", 0.0f);
+        s.master.fine_cents               = m.value("fine_cents", 0.0f);
+        s.master.preserve_formants        = m.value("preserve_formants", true);
+        s.master.ab_original_mix          = m.value("ab_original_mix", false);
+        s.master.count_in_bars            = m.value("count_in_bars", 0);
+        s.master.loop_trainer_enabled     = m.value("loop_trainer_enabled", false);
+        s.master.loop_trainer_start_speed = m.value("loop_trainer_start_speed", 0.70f);
+        s.master.loop_trainer_step        = m.value("loop_trainer_step", 0.05f);
+        s.master.loop_trainer_repeats     = m.value("loop_trainer_repeats", 2);
+        s.master.master_gain              = m.value("master_gain", 0.90f);
+        s.master.limiter_enabled          = m.value("limiter_enabled", true);
     }
-    return p;
+    if (j.contains("ui")) {
+        const auto& u = j["ui"];
+        proj.ui.selected_stem       = static_cast<StemKind>(std::clamp(u.value("selected_stem", 2), 0, kNumStems - 1));
+        proj.ui.metronome_volume    = u.value("metronome_volume", 1.20f);
+        proj.ui.loop_enabled        = u.value("loop_enabled", false);
+        proj.ui.loop_start_sec      = u.value("loop_start_sec", 0.0);
+        proj.ui.loop_end_sec        = u.value("loop_end_sec", 4.0);
+        proj.ui.timeline_px_per_sec = u.value("timeline_px_per_sec", 90.0f);
+        proj.ui.bottom_rack_height  = u.value("bottom_rack_height", 280.0f);
+        proj.ui.show_bottom_rack    = u.value("show_bottom_rack", true);
+        proj.ui.bottom_tab          = static_cast<StudioBottomTab>(std::clamp(u.value("bottom_tab", 1), 0, 3));
+        proj.ui.show_silent_stems   = u.value("show_silent_stems", false);
+        proj.ui.snap_to_grid        = u.value("snap_to_grid", true);
+    }
+
+    if (j.contains("harmony") && j["harmony"].is_object()) {
+        const auto& h = j["harmony"];
+        s.harmony.analyzed = h.value("analyzed", false);
+        if (h.contains("key")) {
+            const auto& k = h["key"];
+            s.harmony.key.tonic_pc     = k.value("tonic", 0);
+            s.harmony.key.mode         = static_cast<ScaleMode>(std::clamp(k.value("mode", 0), 0, kNumScaleModes - 1));
+            s.harmony.key.confidence   = k.value("conf", 0.0f);
+            s.harmony.key.tuning_cents = k.value("tuning", 0.0f);
+            s.harmony.key.user_edited  = k.value("ed", false);
+        }
+        if (h.contains("chords") && h["chords"].is_array()) {
+            for (const auto& c : h["chords"]) {
+                s.harmony.chords.push_back({c.value("t0", 0.0), c.value("t1", 0.0), c.value("root", -1),
+                                            c.value("qual", std::string{}), c.value("bass", -1),
+                                            c.value("conf", 1.0f), c.value("ed", false)});
+            }
+        }
+        if (h.contains("sections") && h["sections"].is_array()) {
+            for (const auto& sc : h["sections"]) {
+                s.harmony.sections.push_back({sc.value("t0", 0.0), sc.value("t1", 0.0),
+                                              sc.value("lbl", std::string{"Section"}), sc.value("col", 0),
+                                              sc.value("ed", false)});
+            }
+        }
+    }
+
+    if (j.contains("stems") && j["stems"].is_array()) {
+        for (const auto& st : j["stems"]) {
+            const int i = st.value("stem", -1);
+            if (i < 0 || i >= kNumStems) continue;
+            const size_t idx = static_cast<size_t>(i);
+            s.stem_rms_db[idx] = st.value("rms_db", -120.0f);
+            if (st.contains("mixer")) {
+                const auto& m = st["mixer"];
+                s.track_mixer[idx].mute = m.value("mute", false);
+                s.track_mixer[idx].solo = m.value("solo", false);
+                s.track_mixer[idx].gain = m.value("gain", 1.0f);
+                s.track_mixer[idx].pan  = m.value("pan", 0.0f);
+                if (m.contains("eq")) {
+                    s.track_mixer[idx].eq.enabled = m["eq"].value("en", false);
+                    s.track_mixer[idx].eq.low_db  = m["eq"].value("lo", 0.0f);
+                    s.track_mixer[idx].eq.mid_db  = m["eq"].value("mid", 0.0f);
+                    s.track_mixer[idx].eq.high_db = m["eq"].value("hi", 0.0f);
+                }
+            }
+            if (st.contains("ducks") && st["ducks"].is_array()) {
+                for (const auto& d : st["ducks"]) {
+                    s.stem_duck_regions[idx].push_back({d.value("t0", 0.0), d.value("t1", 0.0),
+                                                        d.value("db", -96.0f), d.value("fade", 35.0f)});
+                }
+            }
+            if (st.contains("pitch") && st["pitch"].is_object()) {
+                const auto& p = st["pitch"];
+                auto& pt = s.pitch_tracks[idx];
+                pt.analyzed     = p.value("analyzed", false);
+                pt.hop_sec      = p.value("hop_sec", 0.01);
+                pt.next_blob_id = p.value("next_blob_id", 1);
+                if (p.contains("blobs") && p["blobs"].is_array()) {
+                    for (const auto& b : p["blobs"]) {
+                        pt.blobs.push_back({
+                            b.value("id", 0), b.value("t0", 0.0), b.value("t1", 0.0),
+                            b.value("det", 60.0f), b.value("tgt", 60.0f),
+                            b.value("ctr", 0.0f), b.value("vib", 1.0f),
+                            b.value("db", 0.0f), b.value("fmt", 0.0f),
+                            b.value("dt0", 0.0), b.value("dt1", 0.0), b.value("ed", false),
+                        });
+                    }
+                }
+                if (p.contains("autotune")) {
+                    const auto& a = p["autotune"];
+                    pt.autotune.enabled               = a.value("en", false);
+                    pt.autotune.scale_lock_mode       = static_cast<ScaleLockMode>(std::clamp(a.value("mode", 0), 0, 3));
+                    pt.autotune.custom_pitch_mask     = static_cast<uint16_t>(a.value("mask", 0x0FFFu));
+                    pt.autotune.retune_speed_ms       = a.value("spd", 35.0f);
+                    pt.autotune.amount                = a.value("amt", 0.85f);
+                    pt.autotune.vibrato_preserve      = a.value("vib", 0.65f);
+                    pt.autotune.preserve_formants     = a.value("pfmt", true);
+                    pt.autotune.formant_shift_semi    = a.value("fsh", 0.0f);
+                    pt.autotune.whole_stem_shift_semi = a.value("wsh", 0.0f);
+                    pt.autotune.whole_stem_fine_cents = a.value("wf", 0.0f);
+                }
+                if (p.contains("harmonies") && p["harmonies"].is_array()) {
+                    for (const auto& h : p["harmonies"]) {
+                        pt.harmonies.push_back({h.value("en", false), h.value("int", 2),
+                                                h.value("g", 0.55f), h.value("pan", 0.35f), h.value("fmt", 0.0f)});
+                    }
+                }
+            }
+        }
+    }
+    return proj;
+}
+
+void write_stereo_chunk(std::ostream& os, const StereoBuffer& sb) {
+    write_u32(os, static_cast<uint32_t>(sb.sample_rate));
+    write_u64(os, static_cast<uint64_t>(sb.num_frames()));
+    if (!sb.empty()) {
+        os.write(reinterpret_cast<const char*>(sb.left.data()), static_cast<std::streamsize>(sb.left.size() * sizeof(float)));
+        if (sb.right.size() == sb.left.size()) {
+            os.write(reinterpret_cast<const char*>(sb.right.data()), static_cast<std::streamsize>(sb.right.size() * sizeof(float)));
+        } else {
+            os.write(reinterpret_cast<const char*>(sb.left.data()), static_cast<std::streamsize>(sb.left.size() * sizeof(float)));
+        }
+    }
+}
+
+StereoBuffer read_stereo_chunk(std::istream& is) {
+    StereoBuffer sb;
+    sb.sample_rate = static_cast<int>(read_u32(is));
+    const uint64_t n = read_u64(is);
+    if (n > 0) {
+        sb.left.resize(static_cast<size_t>(n));
+        sb.right.resize(static_cast<size_t>(n));
+        if (!is.read(reinterpret_cast<char*>(sb.left.data()), static_cast<std::streamsize>(n * sizeof(float))) ||
+            !is.read(reinterpret_cast<char*>(sb.right.data()), static_cast<std::streamsize>(n * sizeof(float)))) {
+            throw std::runtime_error("Truncated audio payload in .stem project");
+        }
+    }
+    return sb;
 }
 
 } // namespace
 
-void save_project(
-    const std::filesystem::path& path,
-    const MidifierProject&       project,
-    bool                         embed_stems) {
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path());
-    }
+void save_project(const std::filesystem::path& path, const StemProject& project, bool embed_stems) {
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
 
-    const bool as_json_sidecar = !embed_stems || (path.extension() == ".json");
-    const auto& sess = project.session;
-    const auto& ui   = project.ui;
-
-    std::vector<float> float_arena;
-    auto append_floats = [&](const std::vector<float>& vec) -> BlobSlice {
-        BlobSlice s{static_cast<uint64_t>(float_arena.size()), static_cast<uint64_t>(vec.size())};
-        float_arena.insert(float_arena.end(), vec.begin(), vec.end());
-        return s;
-    };
-
-    const std::filesystem::path sidecar_dir = path.parent_path() / (path.stem().string() + ".stems");
-    if (as_json_sidecar) {
-        std::filesystem::create_directories(sidecar_dir);
-    }
-
-    nlohmann::json root;
-    root["format_version"] = 2;
-    root["workflow_stage"] = static_cast<int>(sess.workflow_stage);
-    root["source_path"]    = sess.source_path.string();
-    root["gpu_device"]     = sess.gpu_device_name;
-    root["used_vulkan"]    = sess.used_vulkan;
-    root["dynamic_tempo"]  = sess.dynamic_tempo;
-    root["sample_rate"]    = sess.sample_rate;
-    root["duration_sec"]   = sess.duration_sec;
-    root["song_start_sec"] = sess.song_start_sec;
-    root["song_end_sec"]   = sess.song_end_sec;
-
-    auto serialize_grid = [](const BeatGrid& g) {
-        nlohmann::json jg;
-        jg["beats_sec"]     = g.beats_sec;
-        jg["downbeats_sec"] = g.downbeats_sec;
-        nlohmann::json jpiv = nlohmann::json::array();
-        for (const auto& pv : g.bar_pivots) {
-            jpiv.push_back({
-                {"time_sec", pv.time_sec},
-                {"bpm", pv.bpm},
-                {"beats_per_bar", pv.beats_per_bar},
-                {"beat_unit", pv.beat_unit},
-            });
-        }
-        jg["bar_pivots"]    = std::move(jpiv);
-        jg["beats_per_bar"] = g.beats_per_bar;
-        jg["beat_unit"]      = g.beat_unit;
-        jg["median_bpm"]     = g.median_bpm;
-        nlohmann::json segs = nlohmann::json::array();
-        for (const auto& seg : g.tempo_segments) {
-            segs.push_back({{"time_sec", seg.time_sec}, {"bpm", seg.bpm}});
-        }
-        jg["tempo_segments"] = segs;
-        return jg;
-    };
-    root["beat_grid"]        = serialize_grid(sess.beat_grid);
-    root["source_beat_grid"] = serialize_grid(sess.source_beat_grid);
-
-    if (!sess.source_audio.empty() && sess.workflow_stage == WorkflowStage::BeatSetup) {
-        root["source_sample_rate"] = sess.source_audio.sample_rate;
-        if (as_json_sidecar) {
-            const auto rel_wav = sidecar_dir.filename() / "source_mix.wav";
-            save_wav_file(path.parent_path() / rel_wav, sess.source_audio);
-            root["source_wav_rel"] = rel_wav.generic_string();
-        } else {
-            const auto sl = append_floats(sess.source_audio.left);
-            const auto sr = append_floats(sess.source_audio.right);
-            root["source_left_blob"]  = {sl.offset_floats, sl.count_floats};
-            root["source_right_blob"] = {sr.offset_floats, sr.count_floats};
-        }
-    }
-
-    root["ui"] = {
-        {"selected_stem", static_cast<int>(ui.selected_stem)},
-        {"ab_crossfade", ui.ab_crossfade},
-        {"audio_volume", ui.audio_volume},
-        {"midi_volume", ui.midi_volume},
-        {"metronome_volume", ui.metronome_volume},
-        {"audio_muted", ui.audio_muted},
-        {"midi_muted", ui.midi_muted},
-        {"loop_enabled", ui.loop_enabled},
-        {"loop_start_sec", ui.loop_start_sec},
-        {"loop_end_sec", ui.loop_end_sec},
-        {"timeline_px_per_sec", ui.timeline_px_per_sec},
-        {"piano_roll_px_per_sec", ui.piano_roll_px_per_sec},
-        {"piano_roll_row_height", ui.piano_roll_row_height},
-        {"piano_roll_height", ui.piano_roll_height},
-        {"show_ghost_notes", ui.show_ghost_notes},
-        {"show_spectrogram", ui.show_spectrogram},
-        {"show_gated_stems_drawer", ui.show_gated_stems_drawer},
-        {"snap_to_grid", ui.snap_to_grid},
-        {"show_piano_roll", ui.show_piano_roll},
-        {"show_inspector", ui.show_inspector},
-    };
-
-    nlohmann::json j_stems = nlohmann::json::array();
-    for (int s = 0; s < kNumStems; ++s) {
-        const auto idx = static_cast<size_t>(s);
-        nlohmann::json js;
-        js["stem_index"]   = s;
-        js["slug"]         = kStemRouting[idx].slug;
-        js["rms_db"]       = sess.stem_rms_db[idx];
-        js["gm_program"]   = sess.track_gm_programs[idx];
-        js["amt_model"]    = amt_model_slug(sess.track_amt_model[idx]);
-        js["force_active"] = sess.track_force_active[idx];
-        js["cleanup"]      = serialize_cleanup(sess.track_cleanup[idx]);
-
-        nlohmann::json jsil = nlohmann::json::array();
-        for (const auto& r : sess.stem_silence_regions[idx]) {
-            jsil.push_back({{"start_sec", r.start_sec}, {"end_sec", r.end_sec}});
-        }
-        js["silence_regions"] = std::move(jsil);
-
-        const auto& mix = sess.track_mixer[idx];
-        js["mixer"] = {
-            {"audio_mute", mix.audio_mute},
-            {"audio_solo", mix.audio_solo},
-            {"audio_gain", mix.audio_gain},
-            {"midi_mute", mix.midi_mute},
-            {"midi_solo", mix.midi_solo},
-            {"midi_gain", mix.midi_gain},
-        };
-
-        // Stem audio storage
-        const auto& abuf = sess.stems_audio[idx];
-        js["audio_sample_rate"] = abuf.sample_rate;
-        if (!abuf.empty()) {
-            if (as_json_sidecar) {
-                std::ostringstream fn;
-                fn << std::setw(2) << std::setfill('0') << s << "_" << kStemRouting[idx].slug << ".wav";
-                const auto rel_wav = sidecar_dir.filename() / fn.str();
-                save_wav_file(path.parent_path() / rel_wav, abuf);
-                js["audio_wav_rel"] = rel_wav.generic_string();
-            } else {
-                const auto sl = append_floats(abuf.left);
-                const auto sr = append_floats(abuf.right);
-                js["audio_left_blob"]  = {sl.offset_floats, sl.count_floats};
-                js["audio_right_blob"] = {sr.offset_floats, sr.count_floats};
-            }
-        }
-
-        // Cached RawTrackTranscription + neural posteriors
-        if (sess.raw_transcriptions[idx].has_value()) {
-            const auto& rtx = *sess.raw_transcriptions[idx];
-            nlohmann::json jr;
-            jr["backend_id"]    = rtx.backend_id;
-            jr["frame_rate_hz"] = rtx.frame_rate_hz;
-            jr["n_frames"]      = rtx.n_frames;
-            jr["onset_cols"]    = rtx.onset_cols;
-            jr["frame_cols"]    = rtx.frame_cols;
-            jr["contour_cols"]  = rtx.contour_cols;
-
-            nlohmann::json jn = nlohmann::json::array();
-            for (const auto& n : rtx.notes) jn.push_back(serialize_note(n));
-            jr["notes"] = jn;
-
-            nlohmann::json jpb = nlohmann::json::array();
-            for (const auto& pb : rtx.pitch_bends) {
-                jpb.push_back({{"time_sec", pb.time_sec}, {"semitones", pb.semitones}});
-            }
-            jr["pitch_bends"] = jpb;
-
-            nlohmann::json jsus = nlohmann::json::array();
-            for (const auto& su : rtx.sustains) {
-                jsus.push_back({{"time_sec", su.time_sec}, {"value", su.value}});
-            }
-            jr["sustains"] = jsus;
-
-            const auto s_on = append_floats(rtx.onset_posterior);
-            const auto s_fr = append_floats(rtx.frame_posterior);
-            const auto s_co = append_floats(rtx.contour_posterior);
-            jr["onset_blob"]   = {s_on.offset_floats, s_on.count_floats};
-            jr["frame_blob"]   = {s_fr.offset_floats, s_fr.count_floats};
-            jr["contour_blob"] = {s_co.offset_floats, s_co.count_floats};
-            js["raw_transcription"] = jr;
-        } else {
-            js["raw_transcription"] = nullptr;
-        }
-
-        // UserEditOverlay (Layer 1 non-destructive manual edits)
-        const auto& ov = sess.overlays[idx];
-        nlohmann::json jov;
-        jov["next_user_id"]    = ov.next_user_id;
-        jov["deleted_raw_ids"] = ov.deleted_raw_ids;
-        nlohmann::json jlocked = nlohmann::json::array();
-        for (const auto& [uid, n] : ov.locked_notes) {
-            jlocked.push_back(serialize_note(n));
-        }
-        jov["locked_notes"] = jlocked;
-        if (ov.pitch_bends_override.has_value()) {
-            nlohmann::json jpb = nlohmann::json::array();
-            for (const auto& pb : *ov.pitch_bends_override) {
-                jpb.push_back({{"time_sec", pb.time_sec}, {"semitones", pb.semitones}});
-            }
-            jov["pitch_bends_override"] = jpb;
-        } else {
-            jov["pitch_bends_override"] = nullptr;
-        }
-        js["overlay"] = jov;
-        j_stems.push_back(std::move(js));
-    }
-    root["stems"] = std::move(j_stems);
-
-    if (as_json_sidecar) {
-        if (!float_arena.empty()) {
-            const auto bin_rel  = sidecar_dir.filename() / "posteriors.f32";
-            const auto bin_path = path.parent_path() / bin_rel;
-            std::ofstream bofs(bin_path, std::ios::binary);
-            if (!bofs) throw std::runtime_error("Failed to open posterior sidecar: " + bin_path.string());
-            bofs.write(reinterpret_cast<const char*>(float_arena.data()),
-                       static_cast<std::streamsize>(float_arena.size() * sizeof(float)));
-            root["posterior_blob_rel"] = bin_rel.generic_string();
-        }
-        std::ofstream ofs(path);
-        if (!ofs) throw std::runtime_error("Failed to write project JSON: " + path.string());
-        ofs << root.dump(2) << "\n";
-    } else {
-        const std::string json_bytes = root.dump();
-        const uint64_t json_len      = static_cast<uint64_t>(json_bytes.size());
-        const uint64_t float_count   = static_cast<uint64_t>(float_arena.size());
-
-        std::ofstream ofs(path, std::ios::binary);
-        if (!ofs) throw std::runtime_error("Failed to open project file for writing: " + path.string());
+    const bool write_binary = embed_stems && (path.extension() != ".json");
+    if (write_binary) {
+        const std::string json_bytes = serialize_project_json(project, true, "").dump();
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) throw std::runtime_error("Failed to open .stem project for writing: " + path.string());
         ofs.write(kBundleMagic, 8);
-        ofs.write(reinterpret_cast<const char*>(&json_len), sizeof(uint64_t));
-        ofs.write(reinterpret_cast<const char*>(&float_count), sizeof(uint64_t));
+        write_u32(ofs, kFormatVersion);
+        write_u64(ofs, static_cast<uint64_t>(json_bytes.size()));
         ofs.write(json_bytes.data(), static_cast<std::streamsize>(json_bytes.size()));
-        if (!float_arena.empty()) {
-            ofs.write(reinterpret_cast<const char*>(float_arena.data()),
-                      static_cast<std::streamsize>(float_arena.size() * sizeof(float)));
+
+        // Pack trimmed source mix + all 12 separated stems
+        write_stereo_chunk(ofs, project.session.trimmed_source_audio);
+        write_u32(ofs, static_cast<uint32_t>(kNumStems));
+        for (int i = 0; i < kNumStems; ++i) {
+            write_stereo_chunk(ofs, project.session.stems_audio[static_cast<size_t>(i)]);
+        }
+        return;
+    }
+
+    const std::string stems_rel = path.stem().string() + ".stems";
+    const auto stems_dir        = path.parent_path() / stems_rel;
+    std::filesystem::create_directories(stems_dir);
+    if (!project.session.trimmed_source_audio.empty()) {
+        save_wav_file(stems_dir / "source_mix.wav", project.session.trimmed_source_audio);
+    }
+    for (int i = 0; i < kNumStems; ++i) {
+        const auto& sb = project.session.stems_audio[static_cast<size_t>(i)];
+        if (!sb.empty()) {
+            std::ostringstream fn;
+            fn << std::setw(2) << std::setfill('0') << i << "_" << kStemRouting[static_cast<size_t>(i)].slug << ".wav";
+            save_wav_file(stems_dir / fn.str(), sb);
         }
     }
+
+    std::ofstream ofs(path);
+    if (!ofs) throw std::runtime_error("Failed to open project JSON: " + path.string());
+    ofs << serialize_project_json(project, false, stems_rel).dump(2) << "\n";
 }
 
-MidifierProject load_project(const std::filesystem::path& path) {
+StemProject load_project(const std::filesystem::path& path) {
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) {
-        throw std::runtime_error("Failed to open project file: " + path.string());
-    }
+    if (!ifs) throw std::runtime_error("Failed to open Stem project: " + path.string());
 
     char magic[8]{};
     ifs.read(magic, 8);
-    const bool is_bundle = (ifs.gcount() == 8 && std::memcmp(magic, kBundleMagic, 8) == 0);
-
-    nlohmann::json root;
-    std::vector<float> float_arena;
-
-    if (is_bundle) {
-        uint64_t json_len    = 0;
-        uint64_t float_count = 0;
-        ifs.read(reinterpret_cast<char*>(&json_len), sizeof(uint64_t));
-        ifs.read(reinterpret_cast<char*>(&float_count), sizeof(uint64_t));
-        std::string json_bytes(static_cast<size_t>(json_len), '\0');
-        ifs.read(json_bytes.data(), static_cast<std::streamsize>(json_len));
-        root = nlohmann::json::parse(json_bytes);
-        if (float_count > 0) {
-            float_arena.resize(static_cast<size_t>(float_count));
-            ifs.read(reinterpret_cast<char*>(float_arena.data()),
-                     static_cast<std::streamsize>(float_count * sizeof(float)));
+    if (ifs.gcount() == 8 && std::memcmp(magic, kBundleMagic, 8) == 0) {
+        const uint32_t ver = read_u32(ifs);
+        if (ver != kFormatVersion) {
+            throw std::runtime_error("Unsupported .stem project version: " + std::to_string(ver));
         }
-    } else {
-        ifs.seekg(0);
-        root = nlohmann::json::parse(ifs);
-        if (root.contains("posterior_blob_rel") && root["posterior_blob_rel"].is_string()) {
-            const auto bin_path = path.parent_path() / root["posterior_blob_rel"].get<std::string>();
-            std::ifstream bifs(bin_path, std::ios::binary | std::ios::ate);
-            if (bifs) {
-                const auto nbytes = static_cast<size_t>(bifs.tellg());
-                bifs.seekg(0);
-                float_arena.resize(nbytes / sizeof(float));
-                bifs.read(reinterpret_cast<char*>(float_arena.data()), static_cast<std::streamsize>(nbytes));
+        const uint64_t jlen = read_u64(ifs);
+        std::string jstr(static_cast<size_t>(jlen), '\0');
+        if (!ifs.read(jstr.data(), static_cast<std::streamsize>(jlen))) {
+            throw std::runtime_error("Truncated JSON header in .stem project");
+        }
+        StemProject proj = deserialize_project_json(nlohmann::json::parse(jstr));
+        proj.session.trimmed_source_audio = read_stereo_chunk(ifs);
+        const uint32_t n_stems = read_u32(ifs);
+        for (uint32_t i = 0; i < n_stems && i < static_cast<uint32_t>(kNumStems); ++i) {
+            proj.session.stems_audio[i] = read_stereo_chunk(ifs);
+            if (!proj.session.stems_audio[i].empty()) {
+                proj.session.stem_rms_db[i] = compute_rms_db(proj.session.stems_audio[i]);
             }
         }
-    }
-
-    auto read_blob = [&](const nlohmann::json& j, const char* key) -> std::vector<float> {
-        if (!j.contains(key) || !j[key].is_array() || j[key].size() != 2) return {};
-        const uint64_t off = j[key][0].get<uint64_t>();
-        const uint64_t cnt = j[key][1].get<uint64_t>();
-        if (cnt == 0 || off + cnt > float_arena.size()) return {};
-        return std::vector<float>(
-            float_arena.begin() + static_cast<ptrdiff_t>(off),
-            float_arena.begin() + static_cast<ptrdiff_t>(off + cnt));
-    };
-
-    MidifierProject proj;
-    auto& sess = proj.session;
-    auto& ui   = proj.ui;
-
-    sess.workflow_stage  = static_cast<WorkflowStage>(std::clamp(root.value("workflow_stage", 0), 0, 3));
-    sess.source_path     = root.value("source_path", std::string{});
-    sess.gpu_device_name = root.value("gpu_device", std::string{});
-    sess.used_vulkan     = root.value("used_vulkan", true);
-    sess.dynamic_tempo   = root.value("dynamic_tempo", true);
-    sess.sample_rate     = root.value("sample_rate", 44100);
-    sess.duration_sec    = root.value("duration_sec", 0.0);
-    sess.song_start_sec  = root.value("song_start_sec", 0.0);
-    sess.song_end_sec    = root.value("song_end_sec", sess.duration_sec);
-
-    auto deserialize_grid = [](const nlohmann::json& jg) {
-        BeatGrid g;
-        g.beats_sec     = jg.value("beats_sec", std::vector<double>{});
-        g.downbeats_sec = jg.value("downbeats_sec", std::vector<double>{});
-        g.beats_per_bar = jg.value("beats_per_bar", 4);
-        g.beat_unit     = jg.value("beat_unit", 4);
-        g.median_bpm    = jg.value("median_bpm", 120.0);
-        if (jg.contains("bar_pivots") && jg["bar_pivots"].is_array()) {
-            for (const auto& jpv : jg["bar_pivots"]) {
-                BarPivot pv;
-                pv.time_sec      = jpv.value("time_sec", 0.0);
-                pv.bpm           = jpv.value("bpm", g.median_bpm);
-                pv.beats_per_bar = jpv.value("beats_per_bar", g.beats_per_bar);
-                pv.beat_unit     = jpv.value("beat_unit", g.beat_unit);
-                g.bar_pivots.push_back(pv);
-            }
-        } else if (jg.contains("bar_pivots_sec") && jg["bar_pivots_sec"].is_array()) {
-            for (double t : jg["bar_pivots_sec"].get<std::vector<double>>()) {
-                g.bar_pivots.push_back({t, g.median_bpm, g.beats_per_bar, g.beat_unit});
-            }
+        if (proj.session.source_audio.empty() && !proj.session.trimmed_source_audio.empty()) {
+            proj.session.source_audio = proj.session.trimmed_source_audio;
         }
-        if (jg.contains("tempo_segments")) {
-            for (const auto& seg : jg["tempo_segments"]) {
-                g.tempo_segments.push_back({seg.value("time_sec", 0.0), seg.value("bpm", 120.0)});
-            }
+        if (proj.session.tempo_warp.enabled) {
+            proj.session.rebuild_tempo_warp();
         }
-        return g;
-    };
-
-    if (root.contains("beat_grid")) {
-        sess.beat_grid = deserialize_grid(root["beat_grid"]);
+        return proj;
     }
-    if (root.contains("source_beat_grid")) {
-        sess.source_beat_grid = deserialize_grid(root["source_beat_grid"]);
-    } else {
-        sess.source_beat_grid = sess.beat_grid;
-    }
-    sess.initial_beat_grid = sess.source_beat_grid;
 
-    if (root.contains("source_wav_rel") && root["source_wav_rel"].is_string()) {
-        const auto wav_p = path.parent_path() / root["source_wav_rel"].get<std::string>();
-        if (std::filesystem::is_regular_file(wav_p)) {
-            sess.source_audio = load_audio_file(wav_p, root.value("source_sample_rate", sess.sample_rate));
+    // JSON workspace session
+    ifs.clear();
+    ifs.seekg(0);
+    const auto j = nlohmann::json::parse(ifs);
+    StemProject proj = deserialize_project_json(j);
+    const std::string stems_rel = j.value("stems_dir", std::string{});
+    if (!stems_rel.empty()) {
+        const auto stems_dir = path.parent_path() / stems_rel;
+        if (std::filesystem::is_regular_file(stems_dir / "source_mix.wav")) {
+            proj.session.trimmed_source_audio = load_audio_file(stems_dir / "source_mix.wav", proj.session.sample_rate);
         }
-    } else if (root.contains("source_left_blob")) {
-        StereoBuffer sbuf;
-        sbuf.sample_rate  = root.value("source_sample_rate", sess.sample_rate);
-        sbuf.left         = read_blob(root, "source_left_blob");
-        sbuf.right        = read_blob(root, "source_right_blob");
-        sess.source_audio = std::move(sbuf);
-    }
-
-    if (root.contains("ui")) {
-        const auto& ju             = root["ui"];
-        const int   s_idx          = std::clamp(ju.value("selected_stem", 3), 0, kNumStems - 1);
-        ui.selected_stem           = static_cast<StemKind>(s_idx);
-        ui.ab_crossfade            = ju.value("ab_crossfade", 0.50f);
-        ui.audio_volume            = ju.value("audio_volume", 1.0f - ui.ab_crossfade);
-        ui.midi_volume             = ju.value("midi_volume", ui.ab_crossfade);
-        ui.metronome_volume        = ju.value("metronome_volume", 1.20f);
-        ui.audio_muted             = ju.value("audio_muted", false);
-        ui.midi_muted              = ju.value("midi_muted", false);
-        ui.loop_enabled            = ju.value("loop_enabled", false);
-        ui.loop_start_sec          = ju.value("loop_start_sec", 0.0);
-        ui.loop_end_sec            = ju.value("loop_end_sec", 4.0);
-        ui.timeline_px_per_sec     = ju.value("timeline_px_per_sec", 90.0f);
-        ui.piano_roll_px_per_sec   = ju.value("piano_roll_px_per_sec", 160.0f);
-        ui.piano_roll_row_height   = ju.value("piano_roll_row_height", 14.0f);
-        ui.piano_roll_height       = ju.value("piano_roll_height", 300.0f);
-        ui.show_ghost_notes        = ju.value("show_ghost_notes", true);
-        ui.show_spectrogram        = ju.value("show_spectrogram", true);
-        ui.show_gated_stems_drawer = ju.value("show_gated_stems_drawer", false);
-        ui.snap_to_grid            = ju.value("snap_to_grid", true);
-        ui.show_piano_roll         = ju.value("show_piano_roll", false);
-        ui.show_inspector          = ju.value("show_inspector", false);
-    }
-
-    if (root.contains("stems") && root["stems"].is_array()) {
-        for (const auto& js : root["stems"]) {
-            const int s = js.value("stem_index", -1);
-            if (s < 0 || s >= kNumStems) continue;
-            const auto idx = static_cast<size_t>(s);
-
-            sess.stem_rms_db[idx]        = js.value("rms_db", -120.0f);
-            sess.track_gm_programs[idx]  = js.value("gm_program", kStemRouting[idx].gm_program);
-            sess.track_amt_model[idx]    = amt_model_from_slug(js.value("amt_model", std::string("auto")));
-            sess.track_force_active[idx] = js.value("force_active", false);
-            if (js.contains("cleanup")) {
-                sess.track_cleanup[idx] = deserialize_cleanup(js["cleanup"]);
-            }
-            if (js.contains("silence_regions") && js["silence_regions"].is_array()) {
-                for (const auto& jr : js["silence_regions"]) {
-                    sess.stem_silence_regions[idx].push_back({jr.value("start_sec", 0.0), jr.value("end_sec", 0.0)});
-                }
-            }
-            if (js.contains("mixer")) {
-                const auto& jm              = js["mixer"];
-                sess.track_mixer[idx].audio_mute = jm.value("audio_mute", false);
-                sess.track_mixer[idx].audio_solo = jm.value("audio_solo", false);
-                sess.track_mixer[idx].audio_gain = jm.value("audio_gain", 1.0f);
-                sess.track_mixer[idx].midi_mute  = jm.value("midi_mute", false);
-                sess.track_mixer[idx].midi_solo  = jm.value("midi_solo", false);
-                sess.track_mixer[idx].midi_gain  = jm.value("midi_gain", 1.0f);
-            }
-
-            if (js.contains("audio_wav_rel") && js["audio_wav_rel"].is_string()) {
-                const auto wav_p = path.parent_path() / js["audio_wav_rel"].get<std::string>();
-                if (std::filesystem::is_regular_file(wav_p)) {
-                    sess.stems_audio[idx] = load_audio_file(wav_p, js.value("audio_sample_rate", sess.sample_rate));
-                }
-            } else if (js.contains("audio_left_blob")) {
-                StereoBuffer abuf;
-                abuf.sample_rate   = js.value("audio_sample_rate", sess.sample_rate);
-                abuf.left          = read_blob(js, "audio_left_blob");
-                abuf.right         = read_blob(js, "audio_right_blob");
-                sess.stems_audio[idx] = std::move(abuf);
-            }
-
-            if (js.contains("raw_transcription") && !js["raw_transcription"].is_null()) {
-                const auto& jr = js["raw_transcription"];
-                RawTrackTranscription rtx;
-                rtx.stem          = static_cast<StemKind>(s);
-                rtx.backend_id    = jr.value("backend_id", std::string{});
-                rtx.frame_rate_hz = jr.value("frame_rate_hz", 0.0);
-                rtx.n_frames      = jr.value("n_frames", 0);
-                rtx.onset_cols    = jr.value("onset_cols", 0);
-                rtx.frame_cols    = jr.value("frame_cols", 0);
-                rtx.contour_cols  = jr.value("contour_cols", 0);
-                if (jr.contains("notes")) {
-                    for (const auto& jn : jr["notes"]) rtx.notes.push_back(deserialize_note(jn));
-                }
-                if (jr.contains("pitch_bends")) {
-                    for (const auto& jpb : jr["pitch_bends"]) {
-                        rtx.pitch_bends.push_back({jpb.value("time_sec", 0.0), jpb.value("semitones", 0.0f)});
-                    }
-                }
-                if (jr.contains("sustains")) {
-                    for (const auto& jsu : jr["sustains"]) {
-                        rtx.sustains.push_back({jsu.value("time_sec", 0.0), jsu.value("value", 0)});
-                    }
-                }
-                rtx.onset_posterior   = read_blob(jr, "onset_blob");
-                rtx.frame_posterior   = read_blob(jr, "frame_blob");
-                rtx.contour_posterior = read_blob(jr, "contour_blob");
-                sess.raw_transcriptions[idx] = std::move(rtx);
-            }
-
-            if (js.contains("overlay") && !js["overlay"].is_null()) {
-                const auto& jov = js["overlay"];
-                UserEditOverlay ov;
-                ov.next_user_id = jov.value("next_user_id", -1000);
-                if (jov.contains("deleted_raw_ids")) {
-                    ov.deleted_raw_ids = jov["deleted_raw_ids"].get<std::set<int>>();
-                }
-                if (jov.contains("locked_notes")) {
-                    for (const auto& jn : jov["locked_notes"]) {
-                        NoteEvent n = deserialize_note(jn);
-                        n.user_locked = true;
-                        ov.locked_notes[n.raw_note_id] = n;
-                    }
-                }
-                if (jov.contains("pitch_bends_override") && !jov["pitch_bends_override"].is_null()) {
-                    std::vector<PitchBendPoint> pbs;
-                    for (const auto& jpb : jov["pitch_bends_override"]) {
-                        pbs.push_back({jpb.value("time_sec", 0.0), jpb.value("semitones", 0.0f)});
-                    }
-                    ov.pitch_bends_override = std::move(pbs);
-                }
-                sess.overlays[idx] = std::move(ov);
+        for (int i = 0; i < kNumStems; ++i) {
+            std::ostringstream fn;
+            fn << std::setw(2) << std::setfill('0') << i << "_" << kStemRouting[static_cast<size_t>(i)].slug << ".wav";
+            if (std::filesystem::is_regular_file(stems_dir / fn.str())) {
+                proj.session.stems_audio[static_cast<size_t>(i)] = load_audio_file(stems_dir / fn.str(), proj.session.sample_rate);
+                proj.session.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(proj.session.stems_audio[static_cast<size_t>(i)]);
             }
         }
     }
-
-    sess.recompute_tracks();
+    if (proj.session.source_audio.empty() && !proj.session.trimmed_source_audio.empty()) {
+        proj.session.source_audio = proj.session.trimmed_source_audio;
+    }
+    if (proj.session.tempo_warp.enabled) {
+        proj.session.rebuild_tempo_warp();
+    }
     return proj;
 }
 
-} // namespace midifier
+} // namespace stem

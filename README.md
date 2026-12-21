@@ -1,257 +1,200 @@
-# midifier
+# Stem
 
-**Turn full songs into human-feeling, multi-track General MIDI — 100% locally on pure Vulkan.**
+**Native Vulkan Audio Stem Decomposer, Karaoke Studio, Tempo Warper, Chord & Scale Analyzer, and Melodyne-Style Pitch Lab.**
 
-`midifier` is a native C++20 single-executable Audio-to-MIDI workstation and CLI for Linux (SteamOS / Desktop Linux, `<= GLIBC 2.38` portable) and Windows. Drop in any stereo mix (`.wav`, `.mp3`, `.flac`) and step through a guided 3-stage DAW workflow: **1. Beat & Trim** → **2. Stem Decomposition** → **3. Per-Track MIDI Transcription & Editing**, backed by sample-synced Audio + `TinySoundFont` MIDI playback and **7 DAW-inspired color themes**.
+`Stem` is a 100% offline, zero-Python-at-runtime **C++20 + `ggml-vulkan` + SDL3 + Dear ImGui** workstation for decomposing any audio recording into studio-grade stems, creating artifact-free karaoke & minus-one backing tracks, straightening live tempo drift to a rock-solid beat grid, decoding chords/scales/modes & song structure, and editing vocal or instrument pitch with formant-preserving TD-PSOLA synthesis and scale-locked Auto-Tune.
 
-![Midifier Workstation — Track List, Per-Track MIDI Models & Interactive Piano Roll](docs/screenshots/03_stage3_tracks_pianoroll.png)
+![Stem Studio — Chords, Scale & Guitar Fretboard](docs/screenshots/02_studio_chords_scale.png)
 
 ---
 
 ## Highlights
 
-- **Pure Vulkan GPU Compute (`ggml-vulkan`)** — Runs on AMD RDNA (including Steam Deck / Steam Machine `RADV NAVI33`), NVIDIA, and Intel GPUs with **zero CUDA, Python, or PyTorch runtime dependencies**. Includes custom fused Vulkan `coopmat1` epilogues (`MUL_MAT_BIAS`, `MUL_MAT_BIAS_GELU_F16`, `MUL_MAT_BIAS_RES`, `NORM_MUL_ADD_F16`) and vectorized copy shaders.
-- **Strictly Offline Native Binary** — Zero telemetry and zero network libraries linked into the C++ executables. All neural weights live in portable `.gguf` files alongside a bundled General MIDI SoundFont (`default_gm.sf2`).
-- **3 Stem Separation Modes (Speed vs. 12-Stem Granularity)**:
-  - **HTDemucs 6-Stem (Fast)** — ~35–50× faster (`~0.38s` per 7.8s window; `~1.6s` for 25s audio), separating *Drums, Bass, Vocals, Piano, Electric Guitar,* and *Keys & Synth (Other)*.
-  - **Hybrid (Smart 12-Stem)** — Uses HTDemucs 6s as a fast full-song pre-pass to continuously extract *Drums, Bass, Vocals,* and *Piano* with zero timbre seams while scanning per-window *Guitar* and *Other* energy—running **DeFormer-S** selectively *only* on active windows & sub-stems and bypassing silent sections completely.
-  - **DeFormer-S (Full 12-Stem)** — Full 12-stem latent De-Mix Transformer with 4-probe silent-stem auto-pruning (`< -54 dBFS`) and sibling cross-stem harmonic bleed suppression.
-- **Per-Track MIDI Transcription Models** — Choose the optimal neural transcriber independently for each track (with automatic quiet-stem gain normalization so soft strings and pads aren't dropped):
-  - **`Auto`** — Smart routing: **OpenVPI SOME** for *Vocals*, **Basic Pitch** for *Strings*, and **MuScriptor-Large** for polyphonic instruments & drums.
-  - **`MuScriptor-Large (1.4B Q8_0)`** — Multi-instrument autoregressive Transformer for dense polyphonic piano, keys, guitars, bass, and drums.
-  - **`OpenVPI SOME`** — Dedicated singing-voice & monophonic expressive melody Conformer (`~66×` real-time on Vulkan) with vibrato-tolerant pitch tracking, continuous pitch bends, and `< 1 ms` live threshold re-decoding.
-  - **`Basic Pitch`** — Fast HCQT polyphonic transcriber excelling on quiet sustained strings, pads, expressive pitch bends, and live Onset/Frame threshold tuning.
-  - **`ADTOF Drums`** — Dedicated 5-class drum RNN + STFT spectral kit splitting (Kick, Snare, Closed/Open Hi-Hat, Crash/Ride, High/Mid/Low Toms).
-- **Guided 3-Stage DAW Workflow & Interactive Controls**:
-  - **Stage 1 (Beat & Trim)**: `beat_this` tempo & meter detection with unified **Bar Pivots** (each owning its own BPM & time signature) and **Shadow Bars** (drag any shadow bar to live-tune its pivot's BPM; double-click to promote to a pivot), plus permanent `START` / `END` trim flags and full Undo/Redo.
-  - **Stage 2 (Stems & Silence Painting)**: Audition stems with 8-LED segmented RMS meters, silence unwanted sections with the **Scissors** tool (or right-drag) before transcribing, and pre-select each track's MIDI model.
-  - **Stage 3 (Quantized MIDI & Optional Piano Roll)**: Automatic quantization to your edited beat grid, resizable Piano Roll (hidden by default, toggle with `P`) with pitch-aligned Vulkan spectrogram, 3D piano keys, inline pitch labels, Layer-1 non-destructive manual note locks, classic Loop Start/End markers (`Numpad /`), and independent **Audio**, **MIDI**, and **Metronome** bus faders.
-- **7 Built-in DAW Color Themes** — Switch live from the Palette icon, status bar pill, welcome screen, or `--theme <slug>` (persisted automatically in `~/.config/midifier/ui_prefs.cfg`).
+- **4 Native Vulkan Neural Stem Separation Modes (`ggml-vulkan`):**
+  - **Mel-Band RoFormer (KimberleyJSN, MIT)** — 60-band axial RoPE transformer with batched MaskEstimator matmuls for ultra-clean vocals + exact lossless instrumental residual (`mix - vocals`).
+  - **RoFormer + HTDemucs Hybrid** — Pass 1 extracts studio-grade vocals via Mel-Band RoFormer; Pass 2 separates the clean instrumental residual into Drums, Bass, Piano, Guitar, and Keys/Synth via HTDemucs 6s.
+  - **HTDemucs 6-Stem (Meta Research, MIT)** — Fast hybrid time+frequency transformer separating Drums, Bass, Vocals, Piano, Guitar, and Keys/Other.
+  - **Hybrid & DeFormer-S (12-Stem)** — Selective HTDemucs pre-pass gating DeFormer-S into up to 12 stems (Drums, Bass, Vocals, Piano, Acoustic Guitar, Electric Guitar, Wind/Brass, Pitched Percussion, Keys/Synth, Sitar, SFX, Strings).
+- **Stage 1 — Neural Beat Grid, Bar Pivots & Tempo Straightening:**
+  - **BeatThis! (CPJKU, MIT)** neural beat & downbeat tracking on Vulkan.
+  - Interactive **Bar Pivots** (each carrying its own BPM and metrum) with proportional **Shadow Bars**, **Start / End** trim flags, and full Undo/Redo history.
+  - **Phase-Locked Beat-Grid Tempo Straightening (`Signalsmith Stretch`):** warps all separated stems together to a constant target BPM with zero phase drift between drums, bass, and vocals.
+- **Stage 2 — Studio Mixer, Karaoke & Practice Lab:**
+  - Per-stem **Mute / Solo**, **Gain**, **Stereo Pan**, **3-Band Biquad EQ** (Low Shelf, Mid Peak, High Shelf), **Duck / Silence Region Painter** with click-free raised-cosine crossfades, **A/B Original Reference** toggle, **Metronome**, **Count-In** (0 / 1 / 2 bars), **Loop Trainer**, and **Real-Time Speed (50–150%) & Pitch Transpose (±12 st)** with formant preservation.
+  - **1-Click Export Presets:** Custom Studio Mix, Karaoke (No Vocals), Acapella (Vocals Only), Guitar / Drums / Bass / Piano Minus-One, or Batch Individual Stems in **WAV 16 / 24 / 32-bit Float** and pure-C++ **RFC-9639 Lossless FLAC 16 / 24-bit** (zero external encoder dependencies).
+- **Stem-Aware Chords, Key/Mode, Sections & CQT Spectrogram:**
+  - Octave-downsampled Constant-Q Transform (`36 bins/octave`, `C1..B7`) with automatic **A4 tuning offset estimator** (detects 432 Hz / non-standard tuning).
+  - Beat-synced Viterbi chord recognition (**Maj, Min, 7, Maj7, Min7, Sus2, Sus4, Dim, Aug, Slash Bass**), **Key & 7-Mode detection** (Major, Minor, Dorian, Mixolydian, Phrygian, Lydian, Harmonic Minor), and bar-level **Song Section** segmentation (Intro / Verse / Chorus / Bridge / Outro) — double-click any section to loop it.
+  - Interactive **2-Octave Piano Keyboard**, **6-String Guitar Chord Fretboard**, Markdown/ChordPro chart exporter, and *Transcribe!*-style **CQT Spectrogram** synced to the timeline with live pitch/Hz crosshair.
+- **Melodyne-Style Pitch Blob Editor, Scale-Locked Auto-Tune & Diatonic Harmonies:**
+  - FFT-accelerated **pYIN + Viterbi** monophonic F0 tracker and note blob segmenter (leaves unvoiced consonants & sibilants untouched).
+  - Drag pitch blobs vertically (snap to semitone/scale, hold `Alt` for free micro-tuning), drag edges to adjust timing, split/glue blobs, tweak per-blob pitch centering and vibrato scaling.
+  - **Scale-Locked Auto-Tune** (Detected Key, Active Chord, Chromatic, Custom) with Retune Speed (`0–150 ms`), Amount, Vibrato Preservation, and **Formant Preservation / Shift**.
+  - **Instant Diatonic Backing Harmonies:** generate studio-panned `+3rd`, `-3rd`, and `+5th` backing voices locked to the song's scale.
+- **7 Built-In DAW Color Themes** (including **Impulse Tracker** and **Nordic Frost** light mode), persisted across sessions, plus self-contained `.stem` project bundles.
 
 ---
 
-## Visual Tour
+## Screenshots
 
-### Welcome & Quick Theme Switcher
+### Welcome & Stage 1: Beat Pivots, Trim & Tempo Straightening
 
-![Midifier Welcome Hero & Studio Theme Swatches](docs/screenshots/00_welcome_landing.png)
+| Welcome Launcher | Stage 1 — Beat Grid, Pivots & Tempo Warp |
+| :---: | :---: |
+| ![Welcome](docs/screenshots/00_welcome_landing.png) | ![Stage 1 Beat & Warp](docs/screenshots/01_stage1_beat_warp.png) |
 
-### Stage 1: Beat Pivots, Shadow Bars & Start/End Trim
+### Stage 2: Melodyne Pitch Editor, CQT Spectrogram & Export
 
-Measure BPM and meter in `< 0.3s` with `beat_this`, drag gold **Pivot** diamonds to anchor downbeats, drag cyan **Shadow** bars to fine-tune the owning pivot's BPM live, and set permanent `START` / `END` trim flags so separation ignores intros and outros:
+| Melodyne Pitch Blobs & Scale-Locked Auto-Tune | *Transcribe!*-Style CQT Spectrogram |
+| :---: | :---: |
+| ![Pitch Editor](docs/screenshots/03_studio_pitch_editor.png) | ![CQT Spectrogram](docs/screenshots/04_studio_spectrogram.png) |
 
-![Stage 1 — Beat Pivots, Shadow Bars & Trim Markers](docs/screenshots/01_stage1_beat_trim.png)
+| Studio & Karaoke Export (WAV 16/24/32F & FLAC 16/24) |
+| :---: |
+| ![Export](docs/screenshots/05_studio_export.png) |
 
-### Stage 2: Stem Inspection, Silence Painting & Per-Track Model Selection
+### Color Themes (7 Built-In Palettes)
 
-Inspect separated waveforms with 8-LED RMS meters, paint red-hatched silence regions over bleed or unwanted sections (right-click a region to remove it), and pick the best MIDI model per track (`Auto`, `SOME`, `BasicP`, `MuScr`, `ADTOF`):
+| Impulse Tracker 2.14 | Nordic Frost (Light) |
+| :---: | :---: |
+| ![Impulse Tracker Theme](docs/screenshots/06_theme_impulse_tracker.png) | ![Nordic Frost Theme](docs/screenshots/07_theme_nordic_frost.png) |
 
-![Stage 2 — Separated Stems, Silence Painting & Per-Track Model Selector](docs/screenshots/02_stage2_stems_silence.png)
-
-### Stage 3: Multi-Track MIDI, Piano Roll & Channel 10 Drum Map
-
-Toggle the vertically resizable Piano Roll (`P`) to inspect auto-centered notes with inline pitch labels, ghost notes, pitch-aligned Vulkan spectrogram, and named General MIDI Channel 10 drum rows (shown here in **Tape Warmth** with the quiet-stems drawer expanded):
-
-![Channel 10 General MIDI Drum Map & Quiet Stems Drawer — Tape Warmth Theme](docs/screenshots/04_drum_map_tape_warmth.png)
-
-### 7 Studio Color Themes
-
-Choose between **Midnight Studio**, **Bitwig Carbon**, **Ableton Graphite**, **Nordic Frost (Light)**, **Synthwave Neon**, **Tape Warmth**, and **Impulse Tracker**:
-
-| Impulse Tracker (IT 2.14) | Nordic Frost (Light) |
-|---|---|
-| ![Impulse Tracker Theme](docs/screenshots/05_theme_impulse_tracker.png) | ![Nordic Frost Light Theme](docs/screenshots/06_theme_nordic_frost.png) |
-
-| Bitwig Carbon | Tape Warmth |
-|---|---|
-| ![Bitwig Carbon Theme](docs/screenshots/07_theme_bitwig_carbon.png) | ![Tape Warmth Theme](docs/screenshots/04_drum_map_tape_warmth.png) |
+*(Additional themes: Midnight Studio, Bitwig Carbon, Ableton Dark, Synthwave Neon, Tape Warmth.)*
 
 ---
 
-## Pipeline & Per-Track Routing
+## Architecture
 
-```mermaid
-flowchart LR
-    A["Stereo Song (.wav / .mp3 / .flac)"] --> C["Stage 1: beat_this (Vulkan)\nBar Pivots, Shadow Bars & Trim"]
-    C --> B["Stage 2: Stem Separator (Vulkan)\nHTDemucs 6s | Hybrid Smart 12s | DeFormer-S 12s"]
-    B --> D["Track Review & Silence Masking\nRMS Gate (-45 dBFS) + Per-Track Model Picker"]
-    D -->|"Vocals (Auto) / Mono"| S["OpenVPI SOME (Vulkan)\nSinging Conformer + Bends"]
-    D -->|"Strings (Auto) / Quiet Pads"| F["Basic Pitch (Vulkan)\nHCQT Notes + Pitch Bend"]
-    D -->|"Polyphonic & Drums (Auto)"| M["MuScriptor-Large (1.4B Q8_0)\nAuto-Normalized Multi-Instrument"]
-    D -->|"Drums (Optional)"| E["ADTOF + Spectral Split\nGM Ch 10 Drum Kit"]
-    S --> G["Post-Processor (< 2 ms)\nDe-Bleed + Quantize + Layer-1 Overlay"]
-    F --> G
-    M --> G
-    E --> G
-    G --> H["SMF Type 1 (.mid)\n.midifier Bundle / Real-Time SoundFont Mixer"]
 ```
-
-| # | Stem Slug | Track Name | `Auto` AMT Model | Supported Models | MIDI Ch (1-idx) | Default GM Program (1-idx) | Pitch Bend |
-|---:|---|---|---|---|---:|---|:---:|
-| 0 | `drums` | Drums | `muscriptor` *(fallback: `adtof`)* | `muscriptor`, `adtof` | **10** | Standard Drum Kit | — |
-| 1 | `bass` | Bass | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **2** | `034` Electric Bass (finger) | ±2 st |
-| 2 | `vocals` | Vocals | **`some_vocal`** | `some_vocal`, `basic_pitch`, `muscriptor` | **3** | `053` Choir Aahs | ±2 st |
-| 3 | `piano` | Piano | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **1** | `001` Acoustic Grand Piano | — |
-| 4 | `ac_guitar` | Acoustic Guitar | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **4** | `026` Acoustic Guitar (steel) | ±2 st |
-| 5 | `e_guitar` | Electric Guitar | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **5** | `030` Overdriven Guitar | ±2 st |
-| 6 | `wind` | Wind & Brass | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **6** | `066` Alto Sax | ±2 st |
-| 7 | `pitched_perc` | Pitched Percussion | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **7** | `012` Vibraphone | — |
-| 8 | `keys` | Keys & Synth | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **8** | `005` Electric Piano 1 | — |
-| 9 | `sitar` | Sitar *(unchecked by default)* | `muscriptor` | `muscriptor`, `basic_pitch`, `some_vocal` | **9** | `105` Sitar | ±2 st |
-| 10 | `sfx` | SFX | *(audio only)* | — | **12** | `123` Seashore | — |
-| 11 | `strings` | Strings | **`basic_pitch`** | `basic_pitch`, `muscriptor`, `some_vocal` | **11** | `049` String Ensemble 1 | ±2 st |
+Audio File (WAV / MP3 / FLAC / OGG)
+   │
+   ▼  miniaudio Decode + 44.1 kHz Resample
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Stage 1 — Beat & Tempo Setup                                               │
+│   BeatThis! (ggml-vulkan) ──► Bar Pivots, Shadow Grid, Start/End Trim      │
+└───────────────────────────────┬────────────────────────────────────────────┘
+                                │
+                                ▼
+┌────────────────────────────────────────────────────────────────────────────┐
+│ Stage 2 — Neural Stem Separation (ggml-vulkan)                             │
+│   • Mel-Band RoFormer (60-band axial RoPE, MIT)  ──► Vocals + Instrumental │
+│   • RoFormer + HTDemucs Hybrid                   ──► Clean Vocals + 5 Band │
+│   • HTDemucs 6-Stem (MIT)                        ──► 6 Band Stems          │
+│   • Hybrid / DeFormer-S                          ──► Up to 12 Stems        │
+└───────────────────────────────┬────────────────────────────────────────────┘
+                                │
+         ┌──────────────────────┼──────────────────────┐
+         ▼                      ▼                      ▼
+┌─────────────────┐  ┌──────────────────────┐  ┌─────────────────────────────┐
+│ Tempo Straighten│  │ Harmony & Structure  │  │ Pitch Lab (Melodyne/AT)     │
+│ Signalsmith     │  │ Octave CQT (36/oct)  │  │ pYIN + Viterbi F0 Tracker   │
+│ Phase-Locked    │  │ Viterbi Chords/Modes │  │ Formant-Preserving TD-PSOLA │
+│ Beat-Grid Warp  │  │ Bar-Level SSM Blocks │  │ Scale-Locked AT & Harmonies │
+└────────┬────────┘  └──────────┬───────────┘  └──────────────┬──────────────┘
+         └──────────────────────┼─────────────────────────────┘
+                                ▼
+        Real-Time Studio Audio Engine (Mixer, 3-Band EQ, Duck Regions,
+        Speed/Transpose, A/B Mix, Soft-Limiter) & WAV/FLAC/Project Export
+```
 
 ---
 
 ## Building from Source
 
-### Prerequisites
+### 1. Prerequisites
+- **C++20 compiler** (GCC 11+, Clang 15+, or MSVC 2022) & **CMake 3.22+**
+- **Vulkan Loader & Drivers** (RADV / Mesa, NVIDIA, Intel, or MoltenVK)
+- **Python 3.10+** (only needed once offline to download and convert upstream weights to `.gguf`; the C++ binaries have zero Python dependency at runtime)
 
-- **C++20 compiler** (`GCC 12+`, `Clang 15+`, or `MSVC 2022+`) and **CMake 3.22+**
-- **Vulkan 1.2+ driver** (`libvulkan.so.1` / `vulkan-1.dll`, e.g., Mesa RADV on SteamOS/Linux or AMD/NVIDIA/Intel Windows drivers)
-- **SDL3** (uses system `SDL3` if installed, or pass `--with-sdl3` to `./scripts/setup_third_party.sh` to build statically from source)
-- **[uv](https://docs.astral.sh/uv/)** (used once at offline-prep time to fetch upstream open-weight checkpoints and export `.gguf` models)
-
-### 1. Prepare Offline `.gguf` Model Weights & General MIDI SoundFont
-
+### 2. Fetch Vendored Third-Party C++ Libraries
 ```bash
-cd python
-uv sync
-uv run python scripts/prepare_models.py --output ../models
-cd ..
-```
-
-Additional optional models can be exported directly with `python/scripts/export_gguf.py` (`--arch htdemucs`, `--arch some`, `--arch muscriptor_q8`, `--arch deformer`, `--arch beat_this`, `--arch basic_pitch`, `--arch adtof`) and registered in `models/manifest.json`.
-
-### 2. Fetch Vendored C/C++ Sources & Compile Native Binaries
-
-```bash
-# Vendor ggml (+ Vulkan fusion patch), Vulkan-Headers, Shaderc, Dear ImGui (docking), TinySoundFont, miniaudio, PocketFFT, nlohmann/json
 ./scripts/setup_third_party.sh
-
-# Configure & compile Release binaries (100% offline build)
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j
 ```
+Vendors `ggml`, `SDL3`, `Dear ImGui` (docking), `miniaudio`, `pocketfft`, `nlohmann/json`, `signalsmith-stretch`, and `signalsmith-linear` under `third_party/`.
 
-This produces two standalone executables in `build/`:
-- `build/midifier` — Interactive Vulkan Dear ImGui DAW Workstation & Piano Roll
-- `build/midifier-cli` — Headless Vulkan batch converter & JSON benchmark tool
-
----
-
-## Usage & Examples
-
-### Interactive Workstation (`midifier`)
-
+### 3. Prepare Offline GGUF Models
 ```bash
-# Launch empty and drag-and-drop any .wav, .mp3, .flac, or .midifier file
-./build/midifier
-
-# Open a song directly with a specific DAW theme
-./build/midifier --theme impulse_tracker ~/Music/full_song.mp3
-
-# Re-open a saved portable .midifier session (instant load, cached posteriors intact)
-./build/midifier ~/Projects/full_song.midifier
-
-# Audition with a custom SoundFont (.sf2)
-./build/midifier --soundfont ~/SoundFonts/FluidR3_GM.sf2 ~/Music/full_song.flac
+python3 -m venv python/.venv
+python/.venv/bin/pip install torch numpy huggingface_hub
+python/.venv/bin/python python/scripts/prepare_models.py --output models
 ```
+This downloads and converts the open-weight models into `models/` (`htdemucs-6s-f16.gguf`, `mel-band-roformer-vocal-f16.gguf`, `deformer-s-f16.gguf`, `beat-this-final0-f16.gguf`) and writes `models/manifest.json`.
 
-Available `--theme` values: `midnight_studio`, `bitwig_carbon`, `ableton_dark`, `nordic_frost`, `synthwave_neon`, `tape_warmth`, `impulse_tracker`.
-
-### Headless CLI Conversion (`midifier-cli`)
-
-**Fast 6-Stem Separation (HTDemucs, ~35–50× faster):**
-
+### 4. Configure, Build & Verify
 ```bash
-./build/midifier-cli song.mp3 -o song.mid \
-  --separator htdemucs \
-  --export-stems output/stems \
-  --summary-json output/report.json
-```
-
-**Smart Hybrid 12-Stem Separation (HTDemucs Pre-Pass → Selective DeFormer-S):**
-
-```bash
-./build/midifier-cli song.flac -o song.mid \
-  --separator hybrid --fast \
-  --track-model vocals:some_vocal \
-  --track-model strings:basic_pitch \
-  --track-model drums:adtof
-```
-
-**Full DeFormer-S 12-Stem with Custom Stems & Quantization:**
-
-```bash
-./build/midifier-cli jazz_quartet.flac -o jazz_quartet.mid \
-  --separator deformer --stems band \
-  --quantize off --onset-threshold 0.38 --energy-gate-db -50.0
-```
-
-### Running the Test & Golden Parity Suites
-
-`midifier` includes numerical golden-tensor parity checks verifying C++ `PocketFFT` and `ggml-vulkan` GPU kernels (Basic Pitch, ADTOF, beat_this, DeFormer-S, MuScriptor, HTDemucs 6s, and OpenVPI SOME) against PyTorch references (`cosine_sim >= 0.9999`), plus unit tests for `CommandHistory` undo/redo, Bar Pivots/Shadows, `.midifier` persistence, sample-synced SoundFont mixing, and offscreen Vulkan UI rendering:
-
-```bash
-# Run C++ Vulkan parity, workstation suite & GUI headless smoke test
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j8
 ctest --test-dir build --output-on-failure -V
-
-# Render offscreen 1600x960 Vulkan screenshots headlessly (no X11/Wayland needed)
-./build/midifier --capture-screenshots ./screenshots_out --theme bitwig_carbon --open-audio path/to/song.wav
 ```
 
 ---
 
-## Workstation Keyboard & Mouse Shortcuts
+## Usage
 
-| Shortcut / Gesture | Action |
-|---|---|
-| `Space` | Play / Pause sample-synced Audio Stems + SoundFont MIDI transport |
-| `C` | Toggle Metronome click (reveals independent Metronome volume fader) |
-| `Numpad /` | Toggle looping between Loop Start / Loop End (or Start / End in Stage 1) |
-| `Numpad 0` / `1` / `3` | Jump playhead to `0:00` / Song Start (or Loop Start) / Song End (or Loop End) |
-| `Mouse Wheel` (in timeline) | Zoom horizontally anchored at mouse cursor (`Shift + Wheel` scrolls pitch in Piano Roll) |
-| `Horizontal Wheel` / `Middle-Drag` | Pan timeline horizontally (2D horizontal + vertical pitch pan in Piano Roll) |
-| `Double-Click` Shadow Bar (Stage 1) | Promote Shadow bar to a Bar Pivot with independent BPM & metrum |
-| `Drag` Shadow Bar (Stage 1) | Live-tune the owning Pivot's BPM so bars lock precisely to audio |
-| `1` / `2` (Stage 2/3 Tracks) | Switch timeline tool: **Seek** / **Silence Region Scissors** (or right-drag) |
-| `P` | Show / Hide resizable bottom **Piano Roll** |
-| `1` / `2` / `3` (Piano Roll) | Switch Piano Roll tool: **Select**, **Draw**, **Erase** |
-| `Alt` (hold while dragging) | Temporarily bypass grid / bar snapping |
-| `Double-Click` / `Right-Click` / `Del` | Draw note / Delete note or silence region / Remove selected Pivot or notes |
-| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo Beat Pivot, Trim, and Piano Roll edits |
-| `Ctrl+O` / `Ctrl+S` / `Ctrl+E` | Open Audio / Save `.midifier` Project / Export SMF Type 1 `.mid` |
+### Interactive Studio GUI (`stem`)
+```bash
+./build/stem
+./build/stem path/to/song.mp3
+./build/stem --theme impulse_tracker path/to/song.flac
+./build/stem session.stem
+```
 
----
+### Headless CLI (`stem-cli`)
+```bash
+# Ultra-clean Karaoke track (24-bit lossless FLAC) using Mel-Band RoFormer
+./build/stem-cli song.mp3 --separator roformer --preset karaoke --format flac24 -o song_karaoke.flac
 
-## Repository Structure
+# RoFormer + HTDemucs Hybrid: export all individual stems straightened to 120 BPM & transposed -2 semitones
+./build/stem-cli song.wav --separator roformer-hybrid --warp-bpm 120 --transpose -2 --stems-dir ./out_stems --format wav24
 
-- [docs/DESIGN.md](docs/DESIGN.md) — System architecture, GGUF tensor conventions, Vulkan memory budget, and non-destructive editing specification
-- [scripts/setup_third_party.sh](scripts/setup_third_party.sh) — Fetches pinned C/C++ dependencies into `third_party/` and applies [scripts/patches/ggml_vulkan_fusions.patch](scripts/patches/ggml_vulkan_fusions.patch)
-- [python/](python/) — Reference Python pipeline (`midifier_ref`), `.gguf` exporters (`scripts/export_gguf.py`, `scripts/prepare_models.py`), and golden parity generator
-- [src/core/](src/core/) — C++20 audio I/O, `PocketFFT` DSP, `ggml-vulkan` models (`models.cpp`, `htdemucs.cpp`, `muscriptor.cpp`, `some_amt.cpp`), post-processing, SMF Type 1 writer, and `.midifier` project persistence
-- [src/cli/](src/cli/) — Headless `midifier-cli` executable
-- [src/app/](src/app/) — Real-time `AudioEngine` (`miniaudio` + `TinySoundFont`), `CommandHistory` undo/redo, 7-palette DAW theme engine (`theme.hpp`), custom DAW widgets (`daw_widgets.hpp`, `icons.hpp`), `WorkstationUI`, and `SDL3` + Vulkan entrypoint
-- [tests/cpp/](tests/cpp/) — CTest numerical parity (`test_parity.cpp`) and workstation test suite (`test_phase3.cpp`)
+# Drumless practice track at 85% speed + save portable .stem project bundle
+./build/stem-cli song.mp3 --preset no-drums --speed 0.85 -o song_nodrums.wav --save-project song.stem
+```
 
 ---
 
-## Upstream Models & Attribution
+## Keyboard & Mouse Shortcuts
 
-`midifier` builds upon the open-weights music information retrieval research community (`models/manifest.json` records exact checksums and licenses):
+| Input | Action |
+| :--- | :--- |
+| `Space` | Play / Pause |
+| `Numpad 0` | Jump playhead to true `0:00` beginning |
+| `Numpad 1` / `Numpad 3` | Jump to Start/End (Stage 1) or Loop Start/End (Stage 2) |
+| `Numpad /` | Toggle Loop Playback |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (or `Ctrl+Y`) | Undo / Redo (Bar Pivots, Duck Regions, Chord Overrides, Pitch Blobs) |
+| `Ctrl+O` / `Ctrl+S` | Open Audio / Save `.stem` Project |
+| `Mouse Wheel` (over timeline) | Zoom in/out anchored at mouse cursor |
+| `Horizontal Wheel` / `Middle-Drag` | Scroll timeline (and pan pitch editor vertically) |
+| `Double-click Section` | Loop that song section |
+| `Right-click Chord` | Override detected chord root/quality |
+| `Alt + Drag` Pitch Blob | Free micro-pitch adjustment (bypasses semitone snap) |
 
-| Component | Upstream Project | Role in `midifier` | Upstream License |
-|---|---|---|---|
-| **HTDemucs 6-Stem** | [facebookresearch/demucs](https://github.com/facebookresearch/demucs) | Fast 6-stem separation & Hybrid pre-pass (`htdemucs-6s-f16.gguf`) | MIT |
-| **DeFormer-S** | [facebookresearch/DeFormer](https://github.com/facebookresearch/DeFormer) | 12-stem latent De-Mix separation (`deformer-s-f16.gguf`) | MIT (code) / CC-BY-NC 4.0 (weights) |
-| **beat_this** | [CPJKU/beat_this](https://github.com/CPJKU/beat_this) | DBN-free beat, downbeat & dynamic tempo tracking (`beat-this-final0-f16.gguf`) | MIT |
-| **MuScriptor-Large** | [MuScriptor](https://huggingface.co/) | 1.4B Q8_0 multi-instrument polyphonic transcription (`muscriptor-large-q8_0.gguf`) | Open Weights |
-| **OpenVPI SOME** | [openvpi/SOME](https://github.com/openvpi/SOME) | Singing-voice & monophonic expressive MIDI Conformer (`some-vocal-f16.gguf`) | MIT (code) / CC BY-NC-SA 4.0 (weights) |
-| **Basic Pitch** | [spotify/basic-pitch](https://github.com/spotify/basic-pitch) | Polyphonic note & continuous pitch-bend transcription (`basic-pitch-f32.gguf`) | Apache-2.0 |
-| **ADTOF** | [xavriley/ADTOF-pytorch](https://github.com/xavriley/ADTOF-pytorch) | 5-class drum onset activation (`adtof-f16.gguf`) + spectral kit splitting | BSD-3-Clause / MIT |
-| **TimGM6mb** | Tim Brechbill / MuseScore (`TimGM6mb.sf2`) | Compact General MIDI preview SoundFont (`default_gm.sf2`) | GPLv2 |
+---
 
-## License
+## Verification & Parity Benchmarks
 
-`midifier` source code is dedicated to the public domain under [The Unlicense](LICENSE). External model weights and SoundFonts downloaded into `models/` remain governed by their respective upstream licenses above.
+Measured on **AMD RDNA3 (`RADV NAVI33`, `KHR_coopmat_m1`)** via `ctest --test-dir build --output-on-failure -V`:
+
+| Component / Verification Suite | Metric / Result |
+| :--- | :--- |
+| **Vulkan Mel-Band RoFormer** vs PyTorch reference | `cosine_sim = 1.000000`, `max_abs_err = 0.000397` (`0.36s` / 1s window) |
+| **Vulkan HTDemucs 6-Stem** vs PyTorch reference | `cosine_sim = 0.999997`, `max_abs_err = 0.003696` (`0.46s` / 7.8s window) |
+| **Vulkan DeFormer FIS-RoPE** vs PyTorch reference | `cosine_sim = 0.999998`, `max_abs_err = 0.005378` |
+| **Vulkan BeatThis!** vs PyTorch reference | `cosine_sim = 1.000000` (beats), `0.999999` (downbeats) |
+| **RoFormer + HTDemucs Hybrid** (16.0s real stereo song) | `3.83s` total (`4.2×` faster than real-time, both models stacked) |
+| **Phase-Locked Tempo Straightening** (`110/132 -> 120 BPM`) | `1.09 ms` max beat alignment error |
+| **Pure-C++ FLAC 16/24 & WAV 16/24/32F** round-trip | `cosine_sim = 1.000000` (`max_abs_err = 0.000000` @ 24-bit) |
+| **CQT Tuning / Chords / Modes / Sections** | `A=432 Hz` → `-31.97c` (`0.20c` err); exact `C Major`, `D Dorian`, 4-section SSM |
+| **pYIN + Auto-Tune + Melodyne TD-PSOLA** | `72.65 -> 73.00` Auto-Tune snap; `+3st` blob shift `69.00 -> 71.97` |
+
+---
+
+## Open-Source & Open-Weight Attribution
+
+- **Mel-Band RoFormer** (KimberleyJSN / lucidrains / ZFTurbo) — MIT License
+- **HTDemucs 6-Stem** (Meta Research) — MIT License
+- **BeatThis!** (CPJKU, Johannes Kepler University Linz) — MIT License
+- **DeFormer** (Meta / Sony Research) — CC-BY-NC 4.0 weights
+- **Signalsmith Stretch & Linear** (Geraint Luff) — MIT License
+- **ggml & ggml-vulkan** — MIT License
+- **SDL3, Dear ImGui, miniaudio, PocketFFT, nlohmann/json** — Permissive open-source licenses

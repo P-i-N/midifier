@@ -1,263 +1,69 @@
-#define TSF_IMPLEMENTATION
-#include "tinysoundfont/tsf.h"
+#include "app/audio_engine.hpp"
+#include "core/beat_grid.hpp"
 
 #include "miniaudio/miniaudio.h"
-
-#include "app/audio_engine.hpp"
+#include "signalsmith-stretch/signalsmith-stretch.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
 
-namespace midifier {
+namespace stem {
+
+struct AudioEngine::Impl {
+    signalsmith::stretch::SignalsmithStretch<float> stretch{42};
+};
 
 namespace {
 
-void ma_audio_callback(ma_device* pDevice, void* pOutput, const void* /*pInput*/, ma_uint32 frameCount) {
-    auto* engine = static_cast<AudioEngine*>(pDevice->pUserData);
-    if (!engine || !pOutput) return;
-    engine->render_frames(static_cast<float*>(pOutput), static_cast<uint32_t>(frameCount));
-}
-
-// Acoustic attack-lead compensation (seconds) for TimGM6mb / General MIDI SoundFont preview
-// so slow-attack synth patches (Strings, Choir, Pads) peak dead-on with the original audio stems.
-double preset_attack_lead_sec(uint8_t ch, int gm_program) {
-    if (ch == 9) return 0.0; // Percussion hits are immediate
-    if (gm_program >= 48 && gm_program <= 51) return 0.055; // Strings ensembles
-    if (gm_program >= 52 && gm_program <= 55) return 0.050; // Choir / Voice pads
-    if (gm_program >= 88 && gm_program <= 95) return 0.045; // Synth pads
-    if (gm_program >= 56 && gm_program <= 79) return 0.012; // Brass / Woodwinds
-    return 0.008;                                           // Piano / Guitar / Bass / Keys ramp
-}
-
-std::shared_ptr<PlaybackSchedule> compile_schedule(
-    const PipelineSession& session,
-    int                    target_sr,
-    double                 user_sync_offset_sec = 0.0) {
-    auto sched          = std::make_shared<PlaybackSchedule>();
-    sched->sample_rate  = target_sr;
-    uint64_t max_frames = static_cast<uint64_t>(std::llround(std::max(0.0, session.duration_sec) * target_sr));
-    for (const auto& st : session.stems_audio) {
-        max_frames = std::max<uint64_t>(max_frames, st.num_frames());
+void ma_data_callback(ma_device* device, void* p_output, const void* /*p_input*/, ma_uint32 frame_count) {
+    auto* engine = static_cast<AudioEngine*>(device->pUserData);
+    auto* out    = static_cast<float*>(p_output);
+    if (!engine) {
+        std::memset(out, 0, static_cast<size_t>(frame_count) * 2 * sizeof(float));
+        return;
     }
-
-    for (int s = 0; s < kNumStems; ++s) {
-        const auto idx            = static_cast<size_t>(s);
-        sched->gm_programs[idx]   = std::clamp(session.track_gm_programs[idx], 0, 127);
-        sched->pb_ranges[idx]     = kStemRouting[idx].pitch_bend_range_semitones;
-        sched->track_gated[idx]   = (idx < session.tracks.size()) ? session.tracks[idx].gated : true;
-    }
-
-    for (const auto& trk : session.tracks) {
-        const auto s_idx = static_cast<uint8_t>(trk.stem);
-        sched->gm_programs[s_idx] = std::clamp(trk.gm_program, 0, 127);
-        sched->pb_ranges[s_idx]   = std::max(1, trk.pitch_bend_range_semitones);
-        sched->track_gated[s_idx] = trk.gated;
-        if (trk.gated) continue;
-
-        const uint8_t ch          = static_cast<uint8_t>(std::clamp(trk.midi_channel, 0, 15));
-        const double  atk_lead    = preset_attack_lead_sec(ch, sched->gm_programs[s_idx]);
-        const double  note_shift  = user_sync_offset_sec - atk_lead;
-        for (const auto& n : trk.notes) {
-            if (n.offset_sec <= n.onset_sec) continue;
-            const double t_on  = std::max(0.0, n.onset_sec + note_shift);
-            const double t_off = std::max(t_on + 0.01, n.offset_sec + user_sync_offset_sec);
-            const uint64_t f_on = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(t_on * target_sr)));
-            const uint64_t f_off =
-                std::max<uint64_t>(f_on + 1, static_cast<uint64_t>(std::llround(t_off * target_sr)));
-            max_frames = std::max<uint64_t>(max_frames, f_off + static_cast<uint64_t>(target_sr / 4));
-
-            const uint8_t key = static_cast<uint8_t>(std::clamp(n.pitch, 0, 127));
-            const uint8_t vel = static_cast<uint8_t>(std::clamp(n.velocity, 1, 127));
-            sched->events.push_back({f_on, s_idx, ch, ScheduledMidiEvent::Kind::NoteOn, key, vel, 8192});
-            sched->events.push_back({f_off, s_idx, ch, ScheduledMidiEvent::Kind::NoteOff, key, 0, 8192});
-        }
-
-        const double range_st = static_cast<double>(std::max(1, trk.pitch_bend_range_semitones));
-        for (const auto& pb : trk.pitch_bends) {
-            const uint64_t f_pb = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(pb.time_sec * target_sr)));
-            const double norm   = std::clamp(static_cast<double>(pb.semitones) / range_st, -1.0, 1.0);
-            const int wheel     = std::clamp(static_cast<int>(std::llround(8192.0 + norm * 8191.0)), 0, 16383);
-            sched->events.push_back(
-                {f_pb, s_idx, ch, ScheduledMidiEvent::Kind::PitchWheel, 0, 0, static_cast<uint16_t>(wheel)});
-        }
-
-        for (const auto& su : trk.sustains) {
-            const uint64_t f_su = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(su.time_sec * target_sr)));
-            const uint8_t val   = static_cast<uint8_t>(std::clamp(su.value, 0, 127));
-            sched->events.push_back({f_su, s_idx, ch, ScheduledMidiEvent::Kind::Sustain, 0, val, 8192});
-        }
-    }
-
-    std::sort(sched->events.begin(), sched->events.end(), [](const ScheduledMidiEvent& a, const ScheduledMidiEvent& b) {
-        if (a.frame != b.frame) return a.frame < b.frame;
-        return static_cast<uint8_t>(a.kind) < static_cast<uint8_t>(b.kind); // NoteOff before NoteOn on identical sample
-    });
-
-    sched->total_frames = max_frames;
-    return sched;
+    engine->render_frames(out, frame_count);
 }
 
-size_t lower_bound_event_index(const std::vector<ScheduledMidiEvent>& events, uint64_t target_frame) {
-    auto it = std::lower_bound(
-        events.begin(),
-        events.end(),
-        target_frame,
-        [](const ScheduledMidiEvent& ev, uint64_t f) { return ev.frame < f; });
-    return static_cast<size_t>(std::distance(events.begin(), it));
-}
-
-template <typename ClickMarkT>
-std::shared_ptr<std::vector<ClickMarkT>> compile_click_marks(const BeatGrid& grid, int sample_rate) {
-    auto out = std::make_shared<std::vector<ClickMarkT>>();
-    if (sample_rate <= 0 || grid.beats_sec.empty()) return out;
-    out->reserve(grid.beats_sec.size());
-    for (double bt : grid.beats_sec) {
-        if (bt < -1e-4) continue;
-        bool is_db = false;
-        for (double dbt : grid.downbeats_sec) {
-            if (std::abs(dbt - bt) <= 0.045) {
-                is_db = true;
-                break;
-            }
-        }
-        const uint64_t fr = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(std::max(0.0, bt) * sample_rate)));
-        out->push_back(ClickMarkT{fr, is_db});
-    }
-    std::sort(out->begin(), out->end(), [](const ClickMarkT& a, const ClickMarkT& b) {
-        return a.frame < b.frame;
-    });
-    return out;
-}
-
-template <typename ClickMarkT>
-size_t lower_bound_click_index(const std::vector<ClickMarkT>& marks, uint64_t target_frame) {
-    auto it = std::lower_bound(
-        marks.begin(),
-        marks.end(),
-        target_frame,
-        [](const ClickMarkT& m, uint64_t f) { return m.frame < f; });
-    return static_cast<size_t>(std::distance(marks.begin(), it));
-}
-
-template <typename FrameRangeT>
-std::shared_ptr<std::array<std::vector<FrameRangeT>, kNumStems>> compile_silence_frames(
-    const std::array<std::vector<TimeRange>, kNumStems>& regions,
-    int                                                  sample_rate) {
-    auto out = std::make_shared<std::array<std::vector<FrameRangeT>, kNumStems>>();
-    if (sample_rate <= 0) return out;
-    for (int s = 0; s < kNumStems; ++s) {
-        auto& dst = (*out)[static_cast<size_t>(s)];
-        for (const auto& r : regions[static_cast<size_t>(s)]) {
-            if (r.end_sec <= r.start_sec) continue;
-            const uint64_t f0 = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(r.start_sec * sample_rate)));
-            const uint64_t f1 = static_cast<uint64_t>(std::max<int64_t>(
-                static_cast<int64_t>(f0), std::llround(r.end_sec * sample_rate)));
-            if (f1 > f0) dst.push_back(FrameRangeT{f0, f1});
-        }
-    }
-    return out;
-}
-
-template <typename FrameRangeT>
-float silence_envelope_at(uint64_t frame, const std::vector<FrameRangeT>& ranges, uint64_t fade_frames) {
-    for (const auto& r : ranges) {
-        if (frame < r.f0) return 1.0f;
-        if (frame < r.f1) {
-            const uint64_t len   = r.f1 - r.f0;
-            const uint64_t f_eff = std::min(fade_frames, len / 2);
-            if (f_eff > 0 && frame < r.f0 + f_eff) {
-                return 1.0f - static_cast<float>(frame - r.f0 + 1) / static_cast<float>(f_eff + 1);
-            }
-            if (f_eff > 0 && frame + f_eff >= r.f1) {
-                return static_cast<float>(frame - (r.f1 - f_eff) + 1) / static_cast<float>(f_eff + 1);
-            }
-            return 0.0f;
-        }
-    }
-    return 1.0f;
-}
+constexpr double kTwoPi  = 6.28318530717958647692;
+constexpr float  kHalfPi = 1.5707963267948966f;
 
 } // namespace
 
-AudioEngine::AudioEngine(int sample_rate) : sample_rate_(sample_rate) {
-    applied_programs_.fill(-1);
+AudioEngine::AudioEngine(int sample_rate)
+    : sample_rate_(sample_rate > 0 ? sample_rate : 44100),
+      impl_(std::make_unique<Impl>()) {
+    impl_->stretch.presetDefault(2, static_cast<float>(sample_rate_), false);
+    for (auto& m : stem_meter_) m.store(0.0f, std::memory_order_relaxed);
 }
 
 AudioEngine::~AudioEngine() {
     stop_device();
-    if (tsf* pending = pending_tsf_swap_.exchange(nullptr)) {
-        tsf_close(pending);
-    }
-    if (tsf_) {
-        tsf_close(tsf_);
-        tsf_ = nullptr;
-    }
-    for (tsf* old : retired_tsf_) {
-        if (old) tsf_close(old);
-    }
-    retired_tsf_.clear();
-}
-
-bool AudioEngine::load_soundfont(const std::filesystem::path& sf2_path) {
-    if (sf2_path.empty() || !std::filesystem::is_regular_file(sf2_path)) {
-        return false;
-    }
-    const std::string p_str = sf2_path.string();
-    tsf* loaded             = tsf_load_filename(p_str.c_str());
-    if (!loaded) {
-        return false;
-    }
-
-    tsf_set_output(loaded, TSF_STEREO_INTERLEAVED, sample_rate_, 0.0f);
-    tsf_set_max_voices(loaded, 256);
-    for (int ch = 0; ch < 16; ++ch) {
-        tsf_channel_set_presetnumber(loaded, ch, 0, ch == 9 ? 1 : 0);
-        tsf_channel_set_pitchrange(loaded, ch, 2.0f);
-        tsf_channel_set_volume(loaded, ch, 1.0f);
-    }
-
-    sf2_path_ = sf2_path;
-    if (device_running_.load(std::memory_order_acquire)) {
-        if (tsf* prev_unconsumed = pending_tsf_swap_.exchange(loaded, std::memory_order_acq_rel)) {
-            tsf_close(prev_unconsumed);
-        }
-    } else {
-        if (tsf_) tsf_close(tsf_);
-        tsf_ = loaded;
-        applied_programs_.fill(-1);
-    }
-    soundfont_loaded_.store(true, std::memory_order_release);
-    return true;
 }
 
 bool AudioEngine::start_device() {
-    if (device_running_.load(std::memory_order_acquire)) {
-        return true;
-    }
-
-    auto dev          = std::make_unique<ma_device>();
-    ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
-    cfg.playback.format   = ma_format_f32;
-    cfg.playback.channels = 2;
-    cfg.sampleRate        = static_cast<ma_uint32>(sample_rate_);
-    cfg.periodSizeInFrames = 512;
-    cfg.dataCallback      = ma_audio_callback;
-    cfg.pUserData         = this;
+    if (device_running_.load(std::memory_order_acquire)) return true;
+    auto dev = std::make_unique<ma_device>();
+    ma_device_config cfg   = ma_device_config_init(ma_device_type_playback);
+    cfg.playback.format    = ma_format_f32;
+    cfg.playback.channels  = 2;
+    cfg.sampleRate         = static_cast<ma_uint32>(sample_rate_);
+    cfg.dataCallback       = ma_data_callback;
+    cfg.pUserData          = this;
 
     if (ma_device_init(nullptr, &cfg, dev.get()) != MA_SUCCESS) {
-        last_device_error_ = "Failed to initialize miniaudio playback device";
+        last_device_error_ = "No audio playback device available (running silent/headless).";
         return false;
     }
     if (ma_device_start(dev.get()) != MA_SUCCESS) {
         ma_device_uninit(dev.get());
-        last_device_error_ = "Failed to start miniaudio playback device";
+        last_device_error_ = "Failed to start miniaudio playback device.";
         return false;
     }
-
     device_ = std::move(dev);
-    last_device_error_.clear();
     device_running_.store(true, std::memory_order_release);
+    last_device_error_.clear();
     return true;
 }
 
@@ -270,152 +76,229 @@ void AudioEngine::stop_device() {
 }
 
 void AudioEngine::garbage_collect_retired_on_ui_thread() {
-    std::erase_if(retired_sources_, [](const auto& sp) { return sp.use_count() <= 1; });
-    std::erase_if(retired_stems_, [](const auto& sp) { return sp.use_count() <= 1; });
-    std::erase_if(retired_schedules_, [](const auto& sp) { return sp.use_count() <= 1; });
-    std::erase_if(retired_silences_, [](const auto& sp) { return sp.use_count() <= 1; });
-    std::erase_if(retired_clicks_, [](const auto& sp) { return sp.use_count() <= 1; });
+    auto gc = [](auto& vec) {
+        vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                 [](const auto& sp) { return !sp || sp.use_count() <= 1; }),
+                  vec.end());
+    };
+    gc(retired_sources_);
+    gc(retired_stems_);
+    gc(retired_ducks_);
+    gc(retired_clicks_);
 }
 
-void AudioEngine::load_source_audio(const StereoBuffer& source_audio, const BeatGrid& beat_grid) {
-    auto src_copy = std::make_shared<StereoBuffer>(source_audio);
-    auto clicks   = compile_click_marks<ClickMark>(beat_grid, sample_rate_);
-    const uint64_t frames = static_cast<uint64_t>(source_audio.num_frames());
-
-    source_preview_mode_.store(true, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lk(handoff_mutex_);
-        if (staged_source_) retired_sources_.push_back(std::move(staged_source_));
-        if (staged_clicks_) retired_clicks_.push_back(std::move(staged_clicks_));
-        staged_source_ = std::move(src_copy);
-        staged_clicks_ = std::move(clicks);
-        total_frames_.store(frames, std::memory_order_release);
-        staged_version_.fetch_add(1, std::memory_order_acq_rel);
-    }
+void AudioEngine::load_session(const StemSession& session) {
     garbage_collect_retired_on_ui_thread();
-    seek_seconds(0.0);
-}
 
-void AudioEngine::load_session(const PipelineSession& session) {
-    bool any_stem_audio = false;
-    for (const auto& st : session.stems_audio) {
-        if (!st.empty()) {
-            any_stem_audio = true;
-            break;
+    const auto& src_buf = session.active_trimmed_source();
+    auto src_sp         = std::make_shared<StereoBuffer>(src_buf);
+    auto stems_sp       = std::make_shared<StemsAudioArray>(session.active_stems());
+    auto pitch_sp       = std::make_shared<StemsAudioArray>(session.pitch_edited_stems);
+
+    auto ducks_sp = std::make_shared<DuckRegionsArray>(session.stem_duck_regions);
+    if (session.tempo_warp.enabled && !session.warp_map.empty()) {
+        for (int s = 0; s < kNumStems; ++s) {
+            (*ducks_sp)[static_cast<size_t>(s)] = warp_duck_regions(
+                session.stem_duck_regions[static_cast<size_t>(s)], session.warp_map, true);
         }
     }
 
-    if (session.workflow_stage == WorkflowStage::BeatSetup || (!any_stem_audio && !session.source_audio.empty())) {
-        const BeatGrid& g = session.source_beat_grid.beats_sec.empty() ? session.beat_grid : session.source_beat_grid;
-        load_source_audio(session.source_audio, g);
-        return;
+    uint64_t total_f = static_cast<uint64_t>(src_buf.num_frames());
+    for (const auto& sb : *stems_sp) {
+        total_f = std::max<uint64_t>(total_f, static_cast<uint64_t>(sb.num_frames()));
     }
 
-    auto stems_copy = std::make_shared<StemsAudioArray>(session.stems_audio);
-    auto sched      = compile_schedule(session, sample_rate_, static_cast<double>(midi_sync_offset_ms_.load(std::memory_order_relaxed)) / 1000.0);
-    auto silences   = compile_silence_frames<FrameRange>(session.stem_silence_regions, sample_rate_);
-    auto clicks     = compile_click_marks<ClickMark>(session.beat_grid, sample_rate_);
-    sync_track_mixers(session.track_mixer);
+    const auto& bg = session.active_beat_grid();
+    auto clicks_sp = std::make_shared<ClickMarksVec>();
+    clicks_sp->reserve(bg.beats_sec.size());
+    for (double bt : bg.beats_sec) {
+        bool is_db = false;
+        for (double dbt : bg.downbeats_sec) {
+            if (std::abs(dbt - bt) <= 0.045) {
+                is_db = true;
+                break;
+            }
+        }
+        clicks_sp->push_back({static_cast<uint64_t>(std::max<long long>(0LL, std::llround(bt * sample_rate_))), is_db});
+    }
 
+    beats_per_bar_.store(std::clamp(bg.beats_per_bar, 1, 16), std::memory_order_relaxed);
+    local_bpm_.store(static_cast<float>(std::clamp(bg.median_bpm, 30.0, 300.0)), std::memory_order_relaxed);
     source_preview_mode_.store(false, std::memory_order_release);
+
     {
         std::lock_guard<std::mutex> lk(handoff_mutex_);
-        if (staged_stems_) retired_stems_.push_back(std::move(staged_stems_));
-        if (staged_schedule_) retired_schedules_.push_back(std::move(staged_schedule_));
-        if (staged_silences_) retired_silences_.push_back(std::move(staged_silences_));
-        if (staged_clicks_) retired_clicks_.push_back(std::move(staged_clicks_));
-        staged_stems_    = std::move(stems_copy);
-        staged_silences_ = std::move(silences);
-        staged_clicks_   = std::move(clicks);
-        total_frames_.store(sched->total_frames, std::memory_order_release);
-        staged_schedule_ = std::move(sched);
-        staged_version_.fetch_add(1, std::memory_order_acq_rel);
+        if (staged_source_)      retired_sources_.push_back(staged_source_);
+        if (staged_stems_)       retired_stems_.push_back(staged_stems_);
+        if (staged_pitch_stems_) retired_stems_.push_back(staged_pitch_stems_);
+        if (staged_ducks_)       retired_ducks_.push_back(staged_ducks_);
+        if (staged_clicks_)      retired_clicks_.push_back(staged_clicks_);
+        staged_source_      = std::move(src_sp);
+        staged_stems_       = std::move(stems_sp);
+        staged_pitch_stems_ = std::move(pitch_sp);
+        staged_ducks_       = std::move(ducks_sp);
+        staged_clicks_      = std::move(clicks_sp);
+        staged_version_.fetch_add(1, std::memory_order_release);
     }
-    garbage_collect_retired_on_ui_thread();
-    seek_seconds(0.0);
+
+    total_frames_.store(total_f, std::memory_order_release);
+    if (transport_frame_.load(std::memory_order_acquire) >= total_f) {
+        transport_frame_.store(0, std::memory_order_release);
+        seek_generation_.fetch_add(1, std::memory_order_release);
+    }
+    sync_track_mixers(session.track_mixer);
+    sync_master(session.master);
 }
 
-void AudioEngine::update_silence_regions(const std::array<std::vector<TimeRange>, kNumStems>& regions) {
-    auto silences = compile_silence_frames<FrameRange>(regions, sample_rate_);
+void AudioEngine::load_source_audio(const StereoBuffer& source_audio, const BeatGrid& beat_grid) {
+    garbage_collect_retired_on_ui_thread();
+    auto src_sp    = std::make_shared<StereoBuffer>(source_audio);
+    auto clicks_sp = std::make_shared<ClickMarksVec>();
+    clicks_sp->reserve(beat_grid.beats_sec.size());
+    for (double bt : beat_grid.beats_sec) {
+        bool is_db = false;
+        for (double dbt : beat_grid.downbeats_sec) {
+            if (std::abs(dbt - bt) <= 0.045) {
+                is_db = true;
+                break;
+            }
+        }
+        clicks_sp->push_back({static_cast<uint64_t>(std::max<long long>(0LL, std::llround(bt * sample_rate_))), is_db});
+    }
+
+    beats_per_bar_.store(std::clamp(beat_grid.beats_per_bar, 1, 16), std::memory_order_relaxed);
+    local_bpm_.store(static_cast<float>(std::clamp(beat_grid.median_bpm, 30.0, 300.0)), std::memory_order_relaxed);
+    source_preview_mode_.store(true, std::memory_order_release);
+
     {
         std::lock_guard<std::mutex> lk(handoff_mutex_);
-        if (staged_silences_) retired_silences_.push_back(std::move(staged_silences_));
-        staged_silences_ = std::move(silences);
-        staged_version_.fetch_add(1, std::memory_order_acq_rel);
+        if (staged_source_) retired_sources_.push_back(staged_source_);
+        if (staged_clicks_) retired_clicks_.push_back(staged_clicks_);
+        staged_source_ = std::move(src_sp);
+        staged_clicks_ = std::move(clicks_sp);
+        staged_version_.fetch_add(1, std::memory_order_release);
     }
+
+    const uint64_t total_f = static_cast<uint64_t>(source_audio.num_frames());
+    total_frames_.store(total_f, std::memory_order_release);
+    if (transport_frame_.load(std::memory_order_acquire) >= total_f) {
+        transport_frame_.store(0, std::memory_order_release);
+        seek_generation_.fetch_add(1, std::memory_order_release);
+    }
+}
+
+void AudioEngine::update_pitch_edited_stems(const std::array<StereoBuffer, kNumStems>& edited) {
     garbage_collect_retired_on_ui_thread();
+    auto pitch_sp = std::make_shared<StemsAudioArray>(edited);
+    std::lock_guard<std::mutex> lk(handoff_mutex_);
+    if (staged_pitch_stems_) retired_stems_.push_back(staged_pitch_stems_);
+    staged_pitch_stems_ = std::move(pitch_sp);
+    staged_version_.fetch_add(1, std::memory_order_release);
+}
+
+void AudioEngine::update_duck_regions(const std::array<std::vector<DuckRegion>, kNumStems>& regions) {
+    garbage_collect_retired_on_ui_thread();
+    auto ducks_sp = std::make_shared<DuckRegionsArray>(regions);
+    std::lock_guard<std::mutex> lk(handoff_mutex_);
+    if (staged_ducks_) retired_ducks_.push_back(staged_ducks_);
+    staged_ducks_ = std::move(ducks_sp);
+    staged_version_.fetch_add(1, std::memory_order_release);
 }
 
 void AudioEngine::update_beat_grid(const BeatGrid& beat_grid) {
-    auto clicks = compile_click_marks<ClickMark>(beat_grid, sample_rate_);
-    {
-        std::lock_guard<std::mutex> lk(handoff_mutex_);
-        if (staged_clicks_) retired_clicks_.push_back(std::move(staged_clicks_));
-        staged_clicks_ = std::move(clicks);
-        staged_version_.fetch_add(1, std::memory_order_acq_rel);
-    }
     garbage_collect_retired_on_ui_thread();
+    auto clicks_sp = std::make_shared<ClickMarksVec>();
+    clicks_sp->reserve(beat_grid.beats_sec.size());
+    for (double bt : beat_grid.beats_sec) {
+        bool is_db = false;
+        for (double dbt : beat_grid.downbeats_sec) {
+            if (std::abs(dbt - bt) <= 0.045) {
+                is_db = true;
+                break;
+            }
+        }
+        clicks_sp->push_back({static_cast<uint64_t>(std::max<long long>(0LL, std::llround(bt * sample_rate_))), is_db});
+    }
+    beats_per_bar_.store(std::clamp(beat_grid.beats_per_bar, 1, 16), std::memory_order_relaxed);
+    local_bpm_.store(static_cast<float>(std::clamp(beat_grid.median_bpm, 30.0, 300.0)), std::memory_order_relaxed);
+
+    std::lock_guard<std::mutex> lk(handoff_mutex_);
+    if (staged_clicks_) retired_clicks_.push_back(staged_clicks_);
+    staged_clicks_ = std::move(clicks_sp);
+    staged_version_.fetch_add(1, std::memory_order_release);
 }
 
-void AudioEngine::update_midi_schedule(const PipelineSession& session) {
-    auto sched = compile_schedule(session, sample_rate_, static_cast<double>(midi_sync_offset_ms_.load(std::memory_order_relaxed)) / 1000.0);
-    sync_track_mixers(session.track_mixer);
-
-    {
-        std::lock_guard<std::mutex> lk(handoff_mutex_);
-        if (staged_schedule_) retired_schedules_.push_back(std::move(staged_schedule_));
-        total_frames_.store(sched->total_frames, std::memory_order_release);
-        staged_schedule_ = std::move(sched);
-        staged_version_.fetch_add(1, std::memory_order_acq_rel);
+void AudioEngine::sync_track_mixers(const std::array<StemMixerState, kNumStems>& mixers) {
+    for (int i = 0; i < kNumStems; ++i) {
+        const auto& src = mixers[static_cast<size_t>(i)];
+        auto& dst       = mixers_[static_cast<size_t>(i)];
+        dst.mute.store(src.mute, std::memory_order_relaxed);
+        dst.solo.store(src.solo, std::memory_order_relaxed);
+        dst.gain.store(std::clamp(src.gain, 0.0f, 2.5f), std::memory_order_relaxed);
+        dst.pan.store(std::clamp(src.pan, -1.0f, 1.0f), std::memory_order_relaxed);
+        dst.eq_enabled.store(src.eq.enabled, std::memory_order_relaxed);
+        dst.eq_low_db.store(std::clamp(src.eq.low_db, -12.0f, 12.0f), std::memory_order_relaxed);
+        dst.eq_mid_db.store(std::clamp(src.eq.mid_db, -12.0f, 12.0f), std::memory_order_relaxed);
+        dst.eq_high_db.store(std::clamp(src.eq.high_db, -12.0f, 12.0f), std::memory_order_relaxed);
     }
-    garbage_collect_retired_on_ui_thread();
 }
 
-void AudioEngine::sync_track_mixers(const std::array<TrackMixerState, kNumStems>& mixers) {
-    for (int s = 0; s < kNumStems; ++s) {
-        const auto idx = static_cast<size_t>(s);
-        mixers_[idx].audio_mute.store(mixers[idx].audio_mute, std::memory_order_relaxed);
-        mixers_[idx].audio_solo.store(mixers[idx].audio_solo, std::memory_order_relaxed);
-        mixers_[idx].audio_gain.store(mixers[idx].audio_gain, std::memory_order_relaxed);
-        mixers_[idx].midi_mute.store(mixers[idx].midi_mute, std::memory_order_relaxed);
-        mixers_[idx].midi_solo.store(mixers[idx].midi_solo, std::memory_order_relaxed);
-        mixers_[idx].midi_gain.store(mixers[idx].midi_gain, std::memory_order_relaxed);
-    }
+void AudioEngine::sync_master(const MasterPlaybackState& master) {
+    speed_.store(std::clamp(master.speed, 0.50f, 1.50f), std::memory_order_relaxed);
+    transpose_semi_.store(std::clamp(master.transpose_semitones, -12.0f, 12.0f), std::memory_order_relaxed);
+    fine_cents_.store(std::clamp(master.fine_cents, -50.0f, 50.0f), std::memory_order_relaxed);
+    preserve_formants_.store(master.preserve_formants, std::memory_order_relaxed);
+    ab_original_.store(master.ab_original_mix, std::memory_order_relaxed);
+    count_in_bars_.store(std::clamp(master.count_in_bars, 0, 2), std::memory_order_relaxed);
+    loop_trainer_enabled_.store(master.loop_trainer_enabled, std::memory_order_relaxed);
+    loop_trainer_step_.store(std::clamp(master.loop_trainer_step, 0.01f, 0.25f), std::memory_order_relaxed);
+    loop_trainer_repeats_.store(std::clamp(master.loop_trainer_repeats, 1, 16), std::memory_order_relaxed);
+    master_gain_.store(std::clamp(master.master_gain, 0.0f, 2.0f), std::memory_order_relaxed);
+    limiter_enabled_.store(master.limiter_enabled, std::memory_order_relaxed);
 }
 
 void AudioEngine::play() {
-    if (total_frames_.load(std::memory_order_acquire) > 0 &&
-        transport_frame_.load(std::memory_order_acquire) >= total_frames_.load(std::memory_order_acquire)) {
-        seek_seconds(0.0);
+    const int ci_bars = count_in_bars_.load(std::memory_order_relaxed);
+    if (ci_bars > 0 && !playing_.load(std::memory_order_acquire)) {
+        const int bpb    = std::clamp(beats_per_bar_.load(std::memory_order_relaxed), 1, 16);
+        const float bpm  = std::clamp(local_bpm_.load(std::memory_order_relaxed), 30.0f, 300.0f);
+        const float spd  = std::clamp(speed_.load(std::memory_order_relaxed), 0.50f, 1.50f);
+        count_in_beat_len_    = std::max(2048, static_cast<int>(std::llround((60.0 / (bpm * spd)) * sample_rate_)));
+        count_in_beats_rem_   = ci_bars * bpb;
+        count_in_samples_rem_ = 0;
+        count_in_beat_idx_    = 0;
+        count_in_display_beat_.store(1, std::memory_order_relaxed);
+        count_in_active_.store(true, std::memory_order_release);
+    } else {
+        count_in_active_.store(false, std::memory_order_release);
     }
     playing_.store(true, std::memory_order_release);
 }
 
 void AudioEngine::pause() {
     playing_.store(false, std::memory_order_release);
-    seek_generation_.fetch_add(1, std::memory_order_acq_rel);
+    count_in_active_.store(false, std::memory_order_release);
 }
 
 void AudioEngine::stop() {
     playing_.store(false, std::memory_order_release);
+    count_in_active_.store(false, std::memory_order_release);
     transport_frame_.store(0, std::memory_order_release);
-    seek_generation_.fetch_add(1, std::memory_order_acq_rel);
+    seek_generation_.fetch_add(1, std::memory_order_release);
 }
 
 void AudioEngine::toggle_play_pause() {
-    if (is_playing()) {
-        pause();
-    } else {
-        play();
-    }
+    if (playing_.load(std::memory_order_acquire)) pause();
+    else play();
 }
 
 void AudioEngine::seek_seconds(double time_sec) {
-    const uint64_t tot = total_frames_.load(std::memory_order_acquire);
-    uint64_t target    = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(time_sec * sample_rate_)));
-    if (tot > 0 && target > tot) target = tot;
+    const uint64_t total = total_frames_.load(std::memory_order_acquire);
+    const double clamped = std::max(0.0, time_sec);
+    uint64_t target = static_cast<uint64_t>(std::llround(clamped * sample_rate_));
+    if (total > 0 && target >= total) target = total - 1;
     transport_frame_.store(target, std::memory_order_release);
-    seek_generation_.fetch_add(1, std::memory_order_acq_rel);
+    seek_generation_.fetch_add(1, std::memory_order_release);
 }
 
 double AudioEngine::position_seconds() const {
@@ -427,462 +310,326 @@ double AudioEngine::duration_seconds() const {
 }
 
 void AudioEngine::set_loop(bool enabled, double start_sec, double end_sec) {
-    const uint64_t s = static_cast<uint64_t>(std::max<int64_t>(0, std::llround(start_sec * sample_rate_)));
-    const uint64_t e = static_cast<uint64_t>(std::max<int64_t>(static_cast<int64_t>(s + sample_rate_ / 4),
-                                                               std::llround(end_sec * sample_rate_)));
-    loop_start_frame_.store(s, std::memory_order_relaxed);
-    loop_end_frame_.store(e, std::memory_order_relaxed);
-    loop_enabled_.store(enabled, std::memory_order_release);
+    const uint64_t f0 = static_cast<uint64_t>(std::max<long long>(0LL, std::llround(start_sec * sample_rate_)));
+    const uint64_t f1 = static_cast<uint64_t>(std::max<long long>(0LL, std::llround(end_sec * sample_rate_)));
+    loop_start_frame_.store(f0, std::memory_order_relaxed);
+    loop_end_frame_.store(std::max(f0 + 1, f1), std::memory_order_relaxed);
+    loop_enabled_.store(enabled && f1 > f0 + 1024, std::memory_order_release);
 }
 
-void AudioEngine::set_audio_volume(float vol) {
-    audio_volume_.store(std::clamp(vol, 0.0f, 1.5f), std::memory_order_relaxed);
-}
+void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, uint32_t count) {
+    std::memset(out_l, 0, count * sizeof(float));
+    std::memset(out_r, 0, count * sizeof(float));
 
-void AudioEngine::set_midi_volume(float vol) {
-    midi_volume_.store(std::clamp(vol, 0.0f, 1.5f), std::memory_order_relaxed);
-}
+    const uint64_t total_f = total_frames_.load(std::memory_order_acquire);
+    if (total_f == 0 || count == 0) return;
 
-void AudioEngine::set_ab_crossfade(float alpha) {
-    const float a = std::clamp(alpha, 0.0f, 1.0f);
-    ab_crossfade_.store(a, std::memory_order_relaxed);
-    audio_volume_.store(1.0f - a, std::memory_order_relaxed);
-    midi_volume_.store(a, std::memory_order_relaxed);
-}
+    const bool src_mode  = source_preview_mode_.load(std::memory_order_acquire);
+    const bool ab_orig   = ab_original_.load(std::memory_order_relaxed);
+    const bool loop_on   = loop_enabled_.load(std::memory_order_acquire);
+    const uint64_t l0    = loop_start_frame_.load(std::memory_order_relaxed);
+    const uint64_t l1    = loop_end_frame_.load(std::memory_order_relaxed);
+    const bool metro_on  = metronome_enabled_.load(std::memory_order_acquire);
+    const float metro_v  = metronome_volume_.load(std::memory_order_relaxed);
 
-void AudioEngine::set_master_gain(float gain) {
-    master_gain_.store(std::clamp(gain, 0.0f, 2.0f), std::memory_order_relaxed);
-}
+    // Sync per-stem EQ filters if UI updated them
+    bool any_solo = false;
+    std::array<bool, kNumStems>  s_mute{};
+    std::array<bool, kNumStems>  s_solo{};
+    std::array<float, kNumStems> s_gain{};
+    std::array<float, kNumStems> s_pan_l{};
+    std::array<float, kNumStems> s_pan_r{};
+    std::array<float, kNumStems> s_peak{};
 
-void AudioEngine::trigger_audition_note_on(StemKind stem, int gm_program, int pitch, int velocity) {
-    const uint32_t w    = audition_write_.load(std::memory_order_relaxed);
-    const uint32_t next = (w + 1) % kAuditionCapacity;
-    if (next == audition_read_.load(std::memory_order_acquire)) return; // full
+    if (!src_mode && !ab_orig) {
+        for (int s = 0; s < kNumStems; ++s) {
+            const auto& m = mixers_[static_cast<size_t>(s)];
+            s_mute[static_cast<size_t>(s)] = m.mute.load(std::memory_order_relaxed);
+            s_solo[static_cast<size_t>(s)] = m.solo.load(std::memory_order_relaxed);
+            s_gain[static_cast<size_t>(s)] = m.gain.load(std::memory_order_relaxed);
+            const float p = m.pan.load(std::memory_order_relaxed);
+            s_pan_l[static_cast<size_t>(s)] = (p <= 0.0f) ? 1.0f : std::cos(p * kHalfPi);
+            s_pan_r[static_cast<size_t>(s)] = (p >= 0.0f) ? 1.0f : std::cos((-p) * kHalfPi);
+            if (s_solo[static_cast<size_t>(s)]) any_solo = true;
 
-    const uint8_t ch = static_cast<uint8_t>(std::clamp(stem_spec(stem).midi_channel, 0, 15));
-    audition_ring_[w] = AuditionEvent{
-        AuditionEvent::Kind::NoteOn,
-        ch,
-        static_cast<uint8_t>(std::clamp(gm_program, 0, 127)),
-        static_cast<uint8_t>(std::clamp(pitch, 0, 127)),
-        static_cast<uint8_t>(std::clamp(velocity, 1, 127)),
-    };
-    audition_write_.store(next, std::memory_order_release);
-}
-
-void AudioEngine::trigger_audition_note_off(StemKind stem, int pitch) {
-    const uint32_t w    = audition_write_.load(std::memory_order_relaxed);
-    const uint32_t next = (w + 1) % kAuditionCapacity;
-    if (next == audition_read_.load(std::memory_order_acquire)) return;
-
-    const uint8_t ch = static_cast<uint8_t>(std::clamp(stem_spec(stem).midi_channel, 0, 15));
-    audition_ring_[w] = AuditionEvent{
-        AuditionEvent::Kind::NoteOff,
-        ch,
-        0,
-        static_cast<uint8_t>(std::clamp(pitch, 0, 127)),
-        0,
-    };
-    audition_write_.store(next, std::memory_order_release);
-}
-
-void AudioEngine::stop_all_audition_notes() {
-    const uint32_t w    = audition_write_.load(std::memory_order_relaxed);
-    const uint32_t next = (w + 1) % kAuditionCapacity;
-    if (next == audition_read_.load(std::memory_order_acquire)) return;
-
-    audition_ring_[w] = AuditionEvent{AuditionEvent::Kind::AllNotesOff, 0, 0, 0, 0};
-    audition_write_.store(next, std::memory_order_release);
-}
-
-void AudioEngine::drain_audition_queue_on_audio_thread(tsf* synth) {
-    uint32_t r          = audition_read_.load(std::memory_order_relaxed);
-    const uint32_t w    = audition_write_.load(std::memory_order_acquire);
-    while (r != w) {
-        const AuditionEvent ev = audition_ring_[r];
-        r                      = (r + 1) % kAuditionCapacity;
-        if (!synth) continue;
-        if (ev.kind == AuditionEvent::Kind::NoteOn) {
-            tsf_channel_set_presetnumber(synth, ev.channel, ev.gm_program, ev.channel == 9 ? 1 : 0);
-            tsf_channel_set_volume(synth, ev.channel, 1.0f);
-            tsf_channel_note_on(synth, ev.channel, ev.pitch, static_cast<float>(ev.velocity) / 127.0f);
-        } else if (ev.kind == AuditionEvent::Kind::NoteOff) {
-            tsf_channel_note_off(synth, ev.channel, ev.pitch);
-        } else if (ev.kind == AuditionEvent::Kind::AllNotesOff) {
-            tsf_note_off_all(synth);
+            StemEqState eq_st;
+            eq_st.enabled = m.eq_enabled.load(std::memory_order_relaxed);
+            eq_st.low_db  = m.eq_low_db.load(std::memory_order_relaxed);
+            eq_st.mid_db  = m.eq_mid_db.load(std::memory_order_relaxed);
+            eq_st.high_db = m.eq_high_db.load(std::memory_order_relaxed);
+            auto& prev    = cached_eq_state_[static_cast<size_t>(s)];
+            if (eq_st.enabled != prev.enabled || std::abs(eq_st.low_db - prev.low_db) > 0.02f ||
+                std::abs(eq_st.mid_db - prev.mid_db) > 0.02f || std::abs(eq_st.high_db - prev.high_db) > 0.02f) {
+                eq_filters_[static_cast<size_t>(s)].configure(static_cast<float>(sample_rate_), eq_st);
+                prev = eq_st;
+            }
         }
     }
-    audition_read_.store(r, std::memory_order_release);
-}
 
-void AudioEngine::apply_channel_programs_on_audio_thread(tsf* synth, const PlaybackSchedule& sched) {
-    if (!synth) return;
-    for (int s = 0; s < kNumStems; ++s) {
-        const auto idx   = static_cast<size_t>(s);
-        const int prog   = sched.gm_programs[idx];
-        const int ch     = kStemRouting[idx].midi_channel;
-        if (applied_programs_[idx] != prog) {
-            tsf_channel_set_presetnumber(synth, ch, prog, ch == 9 ? 1 : 0);
-            tsf_channel_set_pitchrange(synth, ch, static_cast<float>(std::max(1, sched.pb_ranges[idx])));
-            applied_programs_[idx] = prog;
+    const double inv_sr = 1.0 / static_cast<double>(sample_rate_);
+    uint64_t pos = transport_frame_.load(std::memory_order_acquire);
+
+    for (uint32_t i = 0; i < count; ++i) {
+        if (loop_on && l1 > l0 && pos >= l1) {
+            pos = l0;
+            // Re-sync metronome click cursor on loop wrap
+            if (active_clicks_) {
+                click_cursor_ = 0;
+                while (click_cursor_ < active_clicks_->size() && (*active_clicks_)[click_cursor_].frame < pos) {
+                    ++click_cursor_;
+                }
+            }
+            // Loop Speed Trainer auto-increment
+            if (loop_trainer_enabled_.load(std::memory_order_relaxed)) {
+                ++loop_wrap_counter_;
+                const int reps = std::max(1, loop_trainer_repeats_.load(std::memory_order_relaxed));
+                if (loop_wrap_counter_ >= reps) {
+                    loop_wrap_counter_ = 0;
+                    const float cur  = speed_.load(std::memory_order_relaxed);
+                    const float step = loop_trainer_step_.load(std::memory_order_relaxed);
+                    if (cur < 0.999f) {
+                        speed_.store(std::min(1.0f, cur + step), std::memory_order_relaxed);
+                    }
+                }
+            }
         }
-    }
-}
+        if (pos >= total_f) {
+            playing_.store(false, std::memory_order_release);
+            break;
+        }
 
-void AudioEngine::sync_channel_volumes_on_audio_thread(tsf* synth, const PlaybackSchedule& sched, bool any_midi_solo) {
-    if (!synth) return;
+        float acc_l = 0.0f;
+        float acc_r = 0.0f;
+
+        if ((src_mode || ab_orig) && active_source_ && pos < active_source_->num_frames()) {
+            acc_l = active_source_->left[static_cast<size_t>(pos)];
+            acc_r = (pos < active_source_->right.size()) ? active_source_->right[static_cast<size_t>(pos)] : acc_l;
+        } else if (active_stems_) {
+            const double t_sec = static_cast<double>(pos) * inv_sr;
+            for (int s = 0; s < kNumStems; ++s) {
+                const size_t si = static_cast<size_t>(s);
+                if (s_mute[si] || (any_solo && !s_solo[si])) continue;
+
+                const StereoBuffer* sb = &(*active_stems_)[si];
+                if (active_pitch_stems_ && !(*active_pitch_stems_)[si].empty()) {
+                    sb = &(*active_pitch_stems_)[si];
+                }
+                if (pos >= sb->num_frames()) continue;
+
+                float sl = sb->left[static_cast<size_t>(pos)];
+                float sr = (pos < sb->right.size()) ? sb->right[static_cast<size_t>(pos)] : sl;
+
+                if (active_ducks_ && !(*active_ducks_)[si].empty()) {
+                    const float dg = evaluate_duck_gain_at((*active_ducks_)[si], t_sec);
+                    sl *= dg;
+                    sr *= dg;
+                }
+                if (eq_filters_[si].active) {
+                    eq_filters_[si].process_sample(sl, sr);
+                }
+                sl *= s_gain[si] * s_pan_l[si];
+                sr *= s_gain[si] * s_pan_r[si];
+                acc_l += sl;
+                acc_r += sr;
+
+                const float pk = std::max(std::abs(sl), std::abs(sr));
+                if (pk > s_peak[si]) s_peak[si] = pk;
+            }
+        }
+
+        // Metronome click synthesizer
+        if (metro_on && active_clicks_) {
+            while (click_cursor_ < active_clicks_->size() && (*active_clicks_)[click_cursor_].frame < pos) {
+                ++click_cursor_;
+            }
+            if (click_cursor_ < active_clicks_->size() && (*active_clicks_)[click_cursor_].frame == pos) {
+                const bool db = (*active_clicks_)[click_cursor_].is_downbeat;
+                click_freq_   = db ? 1320.0 : 880.0;
+                click_len_    = std::max(1, static_cast<int>(sample_rate_ * (db ? 0.032 : 0.022)));
+                click_rem_    = click_len_;
+                click_phase_  = 0.0;
+                ++click_cursor_;
+            }
+            if (click_rem_ > 0) {
+                const double env = static_cast<double>(click_rem_) / static_cast<double>(click_len_);
+                const float click_s = static_cast<float>(std::sin(click_phase_) * env * env * 0.42 * metro_v);
+                click_phase_ += kTwoPi * click_freq_ * inv_sr;
+                --click_rem_;
+                acc_l += click_s;
+                acc_r += click_s;
+            }
+        }
+
+        out_l[i] = acc_l;
+        out_r[i] = acc_r;
+        ++pos;
+    }
+
+    transport_frame_.store(pos, std::memory_order_release);
+
+    // Smoothly decay/update per-stem live meters
     for (int s = 0; s < kNumStems; ++s) {
-        const auto idx     = static_cast<size_t>(s);
-        const int ch       = kStemRouting[idx].midi_channel;
-        const bool m_mute  = mixers_[idx].midi_mute.load(std::memory_order_relaxed);
-        const bool m_solo  = mixers_[idx].midi_solo.load(std::memory_order_relaxed);
-        const float m_gain = mixers_[idx].midi_gain.load(std::memory_order_relaxed);
-        const bool active  = !sched.track_gated[idx] && !m_mute && (!any_midi_solo || m_solo);
-        tsf_channel_set_volume(synth, ch, active ? std::clamp(m_gain, 0.0f, 2.0f) : 0.0f);
+        const size_t si = static_cast<size_t>(s);
+        const float prev = stem_meter_[si].load(std::memory_order_relaxed);
+        const float next = std::max(s_peak[si], prev * 0.82f);
+        stem_meter_[si].store(next, std::memory_order_relaxed);
     }
 }
 
 void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count) {
-    if (!out_interleaved_lr || frame_count == 0) return;
     std::memset(out_interleaved_lr, 0, static_cast<size_t>(frame_count) * 2 * sizeof(float));
+    if (frame_count == 0) return;
 
-    // Adopt hot-swapped SoundFont if queued
-    if (tsf* swapped = pending_tsf_swap_.exchange(nullptr, std::memory_order_acq_rel)) {
-        if (tsf_) retired_tsf_.push_back(tsf_);
-        tsf_ = swapped;
-        applied_programs_.fill(-1);
-    }
-
-    // Adopt updated stems / source mix / silence masks / click marks / MIDI schedule without blocking
-    const uint64_t latest_ver = staged_version_.load(std::memory_order_acquire);
-    if (latest_ver != active_version_ && handoff_mutex_.try_lock()) {
-        const bool schedule_changed = (active_schedule_ != staged_schedule_);
-        const bool clicks_changed   = (active_clicks_ != staged_clicks_);
-        active_source_   = staged_source_;
-        active_stems_    = staged_stems_;
-        active_schedule_ = staged_schedule_;
-        active_silences_ = staged_silences_;
-        active_clicks_   = staged_clicks_;
-        active_version_  = latest_ver;
-        handoff_mutex_.unlock();
-
-        const uint64_t cur_pos = transport_frame_.load(std::memory_order_acquire);
-        if (schedule_changed && active_schedule_) {
-            applied_programs_.fill(-1);
-            if (tsf_) tsf_note_off_all(tsf_);
-            event_cursor_ = lower_bound_event_index(active_schedule_->events, cur_pos);
-        }
-        if (clicks_changed && active_clicks_) {
-            click_cursor_ = lower_bound_click_index(*active_clicks_, cur_pos);
-            click_rem_    = 0;
+    // Non-blocking snapshot adoption from UI thread
+    const uint64_t sv = staged_version_.load(std::memory_order_acquire);
+    if (sv != active_version_) {
+        if (handoff_mutex_.try_lock()) {
+            active_source_      = staged_source_;
+            active_stems_       = staged_stems_;
+            active_pitch_stems_ = staged_pitch_stems_;
+            active_ducks_       = staged_ducks_;
+            active_clicks_      = staged_clicks_;
+            active_version_     = sv;
+            handoff_mutex_.unlock();
+            // Reset EQ states on buffer swap
+            for (auto& eq : eq_filters_) eq.reset();
         }
     }
 
-    // Handle seek / pause / stop all-notes-off transitions (zero-alloc on real-time audio thread)
-    const uint64_t cur_seek_gen = seek_generation_.load(std::memory_order_acquire);
-    if (cur_seek_gen != active_seek_gen_) {
-        active_seek_gen_ = cur_seek_gen;
-        if (tsf_) {
-            tsf_note_off_all(tsf_);
-            for (int ch = 0; ch < 16; ++ch) {
-                tsf_channel_set_pitchwheel(tsf_, ch, 8192);
-                tsf_channel_set_sustain(tsf_, ch, 0);
-            }
-        }
-        const uint64_t cur_pos = transport_frame_.load(std::memory_order_acquire);
-        if (active_schedule_) {
-            event_cursor_ = lower_bound_event_index(active_schedule_->events, cur_pos);
-        }
+    // Handle seek reset
+    const uint64_t sg = seek_generation_.load(std::memory_order_acquire);
+    if (sg != active_seek_gen_) {
+        active_seek_gen_  = sg;
+        const uint64_t pf = transport_frame_.load(std::memory_order_acquire);
+        click_cursor_ = 0;
         if (active_clicks_) {
-            click_cursor_ = lower_bound_click_index(*active_clicks_, cur_pos);
+            while (click_cursor_ < active_clicks_->size() && (*active_clicks_)[click_cursor_].frame < pf) {
+                ++click_cursor_;
+            }
         }
-        click_rem_ = 0;
+        click_rem_        = 0;
+        stretch_in_accum_ = 0.0;
+        impl_->stretch.reset();
+        for (auto& eq : eq_filters_) eq.reset();
     }
 
-    // Always process interactive Piano Roll audition notes (even when paused!)
-    drain_audition_queue_on_audio_thread(tsf_);
+    if (!playing_.load(std::memory_order_acquire)) {
+        // Decay meters smoothly while paused
+        for (auto& m : stem_meter_) m.store(m.load(std::memory_order_relaxed) * 0.75f, std::memory_order_relaxed);
+        master_meter_l_.store(master_meter_l_.load(std::memory_order_relaxed) * 0.75f, std::memory_order_relaxed);
+        master_meter_r_.store(master_meter_r_.load(std::memory_order_relaxed) * 0.75f, std::memory_order_relaxed);
+        return;
+    }
 
-    const bool  is_play  = playing_.load(std::memory_order_acquire);
-    const float master_g = master_gain_.load(std::memory_order_relaxed);
-    const float audio_v  = audio_muted_.load(std::memory_order_relaxed) ? 0.0f : audio_volume_.load(std::memory_order_relaxed);
-    const float midi_v   = midi_muted_.load(std::memory_order_relaxed) ? 0.0f : midi_volume_.load(std::memory_order_relaxed);
-    const float audio_w  = audio_v * master_g;
-    const float midi_w   = midi_v * master_g;
+    // Metronome Count-In pre-roll before releasing transport
+    if (count_in_active_.load(std::memory_order_acquire)) {
+        const float metro_v = std::max(0.5f, metronome_volume_.load(std::memory_order_relaxed));
+        const int   bpb     = std::clamp(beats_per_bar_.load(std::memory_order_relaxed), 1, 16);
+        const double inv_sr = 1.0 / static_cast<double>(sample_rate_);
 
-    if (!is_play) {
-        // Render active audition voices when transport is paused
-        if (tsf_ && tsf_active_voice_count(tsf_) > 0) {
-            tsf_render_float(tsf_, out_interleaved_lr, static_cast<int>(frame_count), 0);
-            for (uint32_t i = 0; i < frame_count * 2; ++i) {
-                out_interleaved_lr[i] *= master_g;
+        for (uint32_t i = 0; i < frame_count; ++i) {
+            if (count_in_samples_rem_ <= 0) {
+                if (count_in_beats_rem_ <= 0) {
+                    count_in_active_.store(false, std::memory_order_release);
+                    count_in_display_beat_.store(0, std::memory_order_relaxed);
+                    // Render remaining frames of this callback as normal audio
+                    render_frames(out_interleaved_lr + i * 2, frame_count - i);
+                    return;
+                }
+                const bool is_db = (count_in_beat_idx_ % bpb) == 0;
+                click_freq_      = is_db ? 1568.0 : 1046.5;
+                click_len_       = std::max(1, static_cast<int>(sample_rate_ * 0.035));
+                click_rem_       = click_len_;
+                click_phase_     = 0.0;
+                count_in_samples_rem_ = count_in_beat_len_;
+                count_in_display_beat_.store((count_in_beat_idx_ % bpb) + 1, std::memory_order_relaxed);
+                ++count_in_beat_idx_;
+                --count_in_beats_rem_;
             }
+            float s = 0.0f;
+            if (click_rem_ > 0) {
+                const double env = static_cast<double>(click_rem_) / static_cast<double>(click_len_);
+                s = static_cast<float>(std::sin(click_phase_) * env * env * 0.45 * metro_v);
+                click_phase_ += kTwoPi * click_freq_ * inv_sr;
+                --click_rem_;
+            }
+            --count_in_samples_rem_;
+            out_interleaved_lr[i * 2 + 0] = s;
+            out_interleaved_lr[i * 2 + 1] = s;
         }
         return;
     }
 
-    bool any_audio_solo = false;
-    bool any_midi_solo  = false;
-    for (int s = 0; s < kNumStems; ++s) {
-        if (mixers_[static_cast<size_t>(s)].audio_solo.load(std::memory_order_relaxed)) any_audio_solo = true;
-        if (mixers_[static_cast<size_t>(s)].midi_solo.load(std::memory_order_relaxed)) any_midi_solo = true;
+    const float spd       = std::clamp(speed_.load(std::memory_order_relaxed), 0.50f, 1.50f);
+    const float total_st  = transpose_semi_.load(std::memory_order_relaxed) + fine_cents_.load(std::memory_order_relaxed) * 0.01f;
+    const bool  formants  = preserve_formants_.load(std::memory_order_relaxed);
+    const bool  need_dsp  = (std::abs(spd - 1.0f) > 1e-3f) || (std::abs(total_st) > 1e-3f);
+
+    if (stretch_out_l_.size() < frame_count) {
+        stretch_out_l_.resize(frame_count);
+        stretch_out_r_.resize(frame_count);
     }
 
-    if (active_schedule_ && tsf_) {
-        apply_channel_programs_on_audio_thread(tsf_, *active_schedule_);
-        sync_channel_volumes_on_audio_thread(tsf_, *active_schedule_, any_midi_solo);
+    if (!need_dsp) {
+        if (stretch_was_active_) {
+            impl_->stretch.reset();
+            stretch_in_accum_   = 0.0;
+            stretch_was_active_ = false;
+        }
+        mix_source_block_on_audio_thread(stretch_out_l_.data(), stretch_out_r_.data(), frame_count);
+    } else {
+        if (!stretch_was_active_) {
+            impl_->stretch.reset();
+            stretch_in_accum_   = 0.0;
+            stretch_was_active_ = true;
+            last_transpose_st_  = total_st + 99.0f; // Force update
+        }
+        if (std::abs(total_st - last_transpose_st_) > 1e-3f || formants != last_formant_flag_) {
+            impl_->stretch.setTransposeSemitones(total_st);
+            impl_->stretch.setFormantSemitones(0.0f, formants);
+            last_transpose_st_ = total_st;
+            last_formant_flag_ = formants;
+        }
+
+        stretch_in_accum_ += static_cast<double>(frame_count) * static_cast<double>(spd);
+        const uint32_t in_frames = static_cast<uint32_t>(std::max(0.0, std::floor(stretch_in_accum_)));
+        stretch_in_accum_ -= static_cast<double>(in_frames);
+
+        if (mix_buf_l_.size() < std::max<uint32_t>(1, in_frames)) {
+            mix_buf_l_.resize(std::max<uint32_t>(256, in_frames));
+            mix_buf_r_.resize(std::max<uint32_t>(256, in_frames));
+        }
+        if (in_frames > 0) {
+            mix_source_block_on_audio_thread(mix_buf_l_.data(), mix_buf_r_.data(), in_frames);
+        }
+
+        float* in_ptrs[2]  = {mix_buf_l_.data(), mix_buf_r_.data()};
+        float* out_ptrs[2] = {stretch_out_l_.data(), stretch_out_r_.data()};
+        impl_->stretch.process(in_ptrs, static_cast<int>(in_frames), out_ptrs, static_cast<int>(frame_count));
     }
 
-    constexpr uint32_t kSubBlock = 64;
-    std::array<float, kSubBlock * 2> midi_tmp{};
+    const float mg      = std::clamp(master_gain_.load(std::memory_order_relaxed), 0.0f, 2.0f);
+    const bool  lim_on  = limiter_enabled_.load(std::memory_order_relaxed);
+    float pk_l = 0.0f, pk_r = 0.0f;
 
-    uint64_t cur_frame       = transport_frame_.load(std::memory_order_acquire);
-    const uint64_t tot_frame = total_frames_.load(std::memory_order_acquire);
-    const bool loop_on       = loop_enabled_.load(std::memory_order_acquire);
-    const uint64_t loop_s    = loop_start_frame_.load(std::memory_order_relaxed);
-    const uint64_t loop_e    = loop_end_frame_.load(std::memory_order_relaxed);
-
-    const bool src_mode  = source_preview_mode_.load(std::memory_order_acquire);
-    const bool click_on  = metronome_enabled_.load(std::memory_order_acquire);
-    const uint64_t sil_fade_frames = static_cast<uint64_t>(std::max(1, (sample_rate_ * 3) / 1000));
-
-    uint32_t rendered = 0;
-    while (rendered < frame_count) {
-        if (tot_frame > 0 && cur_frame >= tot_frame) {
-            if (loop_on && loop_e > loop_s) {
-                cur_frame = loop_s;
-                if (tsf_) tsf_note_off_all(tsf_);
-                if (active_schedule_) event_cursor_ = lower_bound_event_index(active_schedule_->events, cur_frame);
-                if (active_clicks_) click_cursor_ = lower_bound_click_index(*active_clicks_, cur_frame);
-                click_rem_ = 0;
-            } else {
-                playing_.store(false, std::memory_order_release);
-                if (tsf_) tsf_note_off_all(tsf_);
-                break;
-            }
-        }
-
-        uint32_t chunk = std::min<uint32_t>(kSubBlock, frame_count - rendered);
-        if (loop_on && loop_e > loop_s && cur_frame < loop_e && (cur_frame + chunk) >= loop_e) {
-            chunk = static_cast<uint32_t>(loop_e - cur_frame);
-            if (chunk == 0) chunk = 1;
-        }
-        if (tot_frame > 0 && (cur_frame + chunk) > tot_frame) {
-            chunk = static_cast<uint32_t>(tot_frame - cur_frame);
-        }
-
-        float* dst = out_interleaved_lr + static_cast<size_t>(rendered) * 2;
-
-        if (src_mode) {
-            // Stage 1: Raw source mix playback
-            if (active_source_ && !active_source_->empty() && cur_frame < active_source_->num_frames() && audio_w > 1e-5f) {
-                const uint32_t avail = static_cast<uint32_t>(std::min<uint64_t>(chunk, active_source_->num_frames() - cur_frame));
-                const float* src_l   = active_source_->left.data() + cur_frame;
-                const float* src_r   = (active_source_->right.size() == active_source_->left.size())
-                                           ? (active_source_->right.data() + cur_frame)
-                                           : src_l;
-                for (uint32_t i = 0; i < avail; ++i) {
-                    dst[i * 2]     += src_l[i] * audio_w;
-                    dst[i * 2 + 1] += src_r[i] * audio_w;
-                }
-            }
+    for (uint32_t i = 0; i < frame_count; ++i) {
+        float l = stretch_out_l_[i] * mg;
+        float r = stretch_out_r_[i] * mg;
+        if (lim_on) {
+            l = soft_limit_sample(l);
+            r = soft_limit_sample(r);
         } else {
-            // Stage 2 / Stage 3: Sample-accurate MIDI dispatch + Multi-stem Audio PCM + SoundFont MIDI
-            // 1. Dispatch all MIDI events due at or before cur_frame, then split chunk at next upcoming event frame!
-            if (active_schedule_ && tsf_) {
-                const auto& evs = active_schedule_->events;
-                while (event_cursor_ < evs.size() && evs[event_cursor_].frame <= cur_frame) {
-                    const auto& ev = evs[event_cursor_++];
-                    if (ev.frame + sample_rate_ < cur_frame) continue;
-                    switch (ev.kind) {
-                        case ScheduledMidiEvent::Kind::NoteOn: {
-                            const auto s_idx  = static_cast<size_t>(ev.stem_index);
-                            const bool m_mute = mixers_[s_idx].midi_mute.load(std::memory_order_relaxed);
-                            const bool m_solo = mixers_[s_idx].midi_solo.load(std::memory_order_relaxed);
-                            if (!m_mute && (!any_midi_solo || m_solo)) {
-                                tsf_channel_note_on(
-                                    tsf_, ev.channel, ev.key, static_cast<float>(ev.velocity) / 127.0f);
-                            }
-                            break;
-                        }
-                        case ScheduledMidiEvent::Kind::NoteOff:
-                            tsf_channel_note_off(tsf_, ev.channel, ev.key);
-                            break;
-                        case ScheduledMidiEvent::Kind::PitchWheel:
-                            tsf_channel_set_pitchwheel(tsf_, ev.channel, ev.pitch_wheel);
-                            break;
-                        case ScheduledMidiEvent::Kind::Sustain:
-                            tsf_channel_set_sustain(tsf_, ev.channel, ev.velocity >= 64 ? 1 : 0);
-                            break;
-                    }
-                }
-                // Split sub-block at the exact sample of the next MIDI event for 0.02 ms sample accuracy!
-                if (event_cursor_ < evs.size() && evs[event_cursor_].frame > cur_frame &&
-                    evs[event_cursor_].frame < cur_frame + chunk) {
-                    chunk = static_cast<uint32_t>(evs[event_cursor_].frame - cur_frame);
-                }
-            }
-
-            // 2. Mix multi-stem Audio PCM for [cur_frame, block_end) with live silence-region masking
-            if (active_stems_ && audio_w > 1e-5f) {
-                for (int s = 0; s < kNumStems; ++s) {
-                    const auto idx    = static_cast<size_t>(s);
-                    const bool a_mute = mixers_[idx].audio_mute.load(std::memory_order_relaxed);
-                    const bool a_solo = mixers_[idx].audio_solo.load(std::memory_order_relaxed);
-                    if (a_mute || (any_audio_solo && !a_solo)) continue;
-
-                    const auto& buf = (*active_stems_)[idx];
-                    if (buf.empty() || cur_frame >= buf.num_frames()) continue;
-
-                    const float g        = audio_w * mixers_[idx].audio_gain.load(std::memory_order_relaxed);
-                    const uint32_t avail = static_cast<uint32_t>(std::min<uint64_t>(chunk, buf.num_frames() - cur_frame));
-                    const float* src_l   = buf.left.data() + cur_frame;
-                    const float* src_r   = (buf.right.size() == buf.left.size()) ? (buf.right.data() + cur_frame) : src_l;
-                    const bool has_sil   = active_silences_ && !(*active_silences_)[idx].empty();
-                    if (!has_sil) {
-                        for (uint32_t i = 0; i < avail; ++i) {
-                            dst[i * 2]     += src_l[i] * g;
-                            dst[i * 2 + 1] += src_r[i] * g;
-                        }
-                    } else {
-                        const auto& sil_vec = (*active_silences_)[idx];
-                        for (uint32_t i = 0; i < avail; ++i) {
-                            const float sg = g * silence_envelope_at(cur_frame + i, sil_vec, sil_fade_frames);
-                            if (sg > 1e-6f) {
-                                dst[i * 2]     += src_l[i] * sg;
-                                dst[i * 2 + 1] += src_r[i] * sg;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 3. Render TinySoundFont MIDI sub-block and blend with Audio PCM
-            if (tsf_) {
-                tsf_render_float(tsf_, midi_tmp.data(), static_cast<int>(chunk), 0);
-                if (midi_w > 1e-5f) {
-                    for (uint32_t i = 0; i < chunk * 2; ++i) {
-                        dst[i] += midi_tmp[i] * midi_w;
-                    }
-                }
-            }
+            l = std::clamp(l, -1.0f, 1.0f);
+            r = std::clamp(r, -1.0f, 1.0f);
         }
-
-        // 4. Optional Metronome Click Track (punchy woodblock ping with independent volume up to 250%)
-        if (click_on && active_clicks_ && !active_clicks_->empty()) {
-            const float click_vol = metronome_volume_.load(std::memory_order_relaxed);
-            const auto& marks     = *active_clicks_;
-            for (uint32_t i = 0; i < chunk; ++i) {
-                const uint64_t f = cur_frame + i;
-                while (click_cursor_ < marks.size() && marks[click_cursor_].frame < f) {
-                    ++click_cursor_;
-                }
-                if (click_cursor_ < marks.size() && marks[click_cursor_].frame == f) {
-                    const bool is_db = marks[click_cursor_].is_downbeat;
-                    click_freq_      = is_db ? 1280.0 : 840.0;
-                    click_len_       = std::max(1, (sample_rate_ * (is_db ? 24 : 16)) / 1000);
-                    click_rem_       = click_len_;
-                    click_phase_     = 0.0;
-                    ++click_cursor_;
-                }
-                if (click_rem_ > 0) {
-                    const float env   = static_cast<float>(click_rem_) / static_cast<float>(click_len_);
-                    const float amp   = (click_freq_ > 1000.0 ? 0.62f : 0.42f) * env * env * click_vol * master_g;
-                    const float tone  = static_cast<float>(std::sin(click_phase_) + 0.35 * std::sin(click_phase_ * 2.4));
-                    const float s     = tone * amp;
-                    dst[i * 2]       += s;
-                    dst[i * 2 + 1]   += s;
-                    click_phase_     += 2.0 * 3.14159265358979323846 * click_freq_ / static_cast<double>(sample_rate_);
-                    --click_rem_;
-                }
-            }
-        }
-
-        cur_frame += chunk;
-        rendered  += chunk;
-
-        if (loop_on && loop_e > loop_s && cur_frame >= loop_e) {
-            cur_frame = loop_s;
-            if (tsf_) tsf_note_off_all(tsf_);
-            if (active_schedule_) event_cursor_ = lower_bound_event_index(active_schedule_->events, cur_frame);
-            if (active_clicks_) click_cursor_ = lower_bound_click_index(*active_clicks_, cur_frame);
-            click_rem_ = 0;
-        }
+        out_interleaved_lr[i * 2 + 0] = l;
+        out_interleaved_lr[i * 2 + 1] = r;
+        pk_l = std::max(pk_l, std::abs(l));
+        pk_r = std::max(pk_r, std::abs(r));
     }
 
-    // Soft clip safety limiter on master bus
-    for (uint32_t i = 0; i < frame_count * 2; ++i) {
-        out_interleaved_lr[i] = std::clamp(out_interleaved_lr[i], -1.0f, 1.0f);
-    }
-
-    transport_frame_.store(cur_frame, std::memory_order_release);
+    master_meter_l_.store(std::max(pk_l, master_meter_l_.load(std::memory_order_relaxed) * 0.80f), std::memory_order_relaxed);
+    master_meter_r_.store(std::max(pk_r, master_meter_r_.load(std::memory_order_relaxed) * 0.80f), std::memory_order_relaxed);
 }
 
-const std::array<const char*, 128>& gm_program_names() {
-    static const std::array<const char*, 128> kNames = {{
-        "001 Acoustic Grand Piano",   "002 Bright Acoustic Piano",  "003 Electric Grand Piano",   "004 Honky-tonk Piano",
-        "005 Electric Piano 1",       "006 Electric Piano 2",       "007 Harpsichord",            "008 Clavinet",
-        "009 Celesta",                "010 Glockenspiel",           "011 Music Box",              "012 Vibraphone",
-        "013 Marimba",                "014 Xylophone",              "015 Tubular Bells",          "016 Dulcimer",
-        "017 Drawbar Organ",          "018 Percussive Organ",       "019 Rock Organ",             "020 Church Organ",
-        "021 Reed Organ",             "022 Accordion",              "023 Harmonica",              "024 Tango Accordion",
-        "025 Acoustic Guitar (nylon)","026 Acoustic Guitar (steel)","027 Electric Guitar (jazz)", "028 Electric Guitar (clean)",
-        "029 Electric Guitar (muted)","030 Overdriven Guitar",      "031 Distortion Guitar",      "032 Guitar Harmonics",
-        "033 Acoustic Bass",          "034 Electric Bass (finger)", "035 Electric Bass (pick)",   "036 Fretless Bass",
-        "037 Slap Bass 1",            "038 Slap Bass 2",            "039 Synth Bass 1",           "040 Synth Bass 2",
-        "041 Violin",                 "042 Viola",                  "043 Cello",                  "044 Contrabass",
-        "045 Tremolo Strings",        "046 Pizzicato Strings",      "047 Orchestral Harp",        "048 Timpani",
-        "049 String Ensemble 1",      "050 String Ensemble 2",      "051 Synth Strings 1",        "052 Synth Strings 2",
-        "053 Choir Aahs",             "054 Voice Oohs",             "055 Synth Voice",            "056 Orchestra Hit",
-        "057 Trumpet",                "058 Trombone",               "059 Tuba",                   "060 Muted Trumpet",
-        "061 French Horn",            "062 Brass Section",          "063 Synth Brass 1",          "064 Synth Brass 2",
-        "065 Soprano Sax",            "066 Alto Sax",               "067 Tenor Sax",              "068 Baritone Sax",
-        "069 Oboe",                   "070 English Horn",           "071 Bassoon",                "072 Clarinet",
-        "073 Piccolo",                "074 Flute",                  "075 Recorder",               "076 Pan Flute",
-        "077 Blown Bottle",           "078 Shakuhachi",             "079 Whistle",                "080 Ocarina",
-        "081 Lead 1 (square)",        "082 Lead 2 (sawtooth)",      "083 Lead 3 (calliope)",      "084 Lead 4 (chiff)",
-        "085 Lead 5 (charang)",       "086 Lead 6 (voice)",         "087 Lead 7 (fifths)",        "088 Lead 8 (bass + lead)",
-        "089 Pad 1 (new age)",        "090 Pad 2 (warm)",           "091 Pad 3 (polysynth)",      "092 Pad 4 (choir)",
-        "093 Pad 5 (bowed)",          "094 Pad 6 (metallic)",       "095 Pad 7 (halo)",           "096 Pad 8 (sweep)",
-        "097 FX 1 (rain)",            "098 FX 2 (soundtrack)",      "099 FX 3 (crystal)",         "100 FX 4 (atmosphere)",
-        "101 FX 5 (brightness)",      "102 FX 6 (goblins)",         "103 FX 7 (echoes)",          "104 FX 8 (sci-fi)",
-        "105 Sitar",                  "106 Banjo",                  "107 Shamisen",               "108 Koto",
-        "109 Kalimba",                "110 Bag pipe",               "111 Fiddle",                 "112 Shanai",
-        "113 Tinkle Bell",            "114 Agogo",                  "115 Steel Drums",            "116 Woodblock",
-        "117 Taiko Drum",             "118 Melodic Tom",            "119 Synth Drum",             "120 Reverse Cymbal",
-        "121 Guitar Fret Noise",      "122 Breath Noise",           "123 Seashore",               "124 Bird Tweet",
-        "125 Telephone Ring",         "126 Helicopter",             "127 Applause",               "128 Gunshot",
-    }};
-    return kNames;
-}
-
-const char* gm_drum_key_name(int midi_pitch) {
-    switch (midi_pitch) {
-        case 35: return "35 Acoustic Bass Drum";
-        case 36: return "36 Bass Drum 1 (Kick)";
-        case 37: return "37 Side Stick";
-        case 38: return "38 Acoustic Snare";
-        case 39: return "39 Hand Clap";
-        case 40: return "40 Electric Snare";
-        case 41: return "41 Low Floor Tom";
-        case 42: return "42 Closed Hi-Hat";
-        case 43: return "43 High Floor Tom";
-        case 44: return "44 Pedal Hi-Hat";
-        case 45: return "45 Low Tom";
-        case 46: return "46 Open Hi-Hat";
-        case 47: return "47 Low-Mid Tom";
-        case 48: return "48 Hi-Mid Tom";
-        case 49: return "49 Crash Cymbal 1";
-        case 50: return "50 High Tom";
-        case 51: return "51 Ride Cymbal 1";
-        case 52: return "52 Chinese Cymbal";
-        case 53: return "53 Ride Bell";
-        case 54: return "54 Tambourine";
-        case 55: return "55 Splash Cymbal";
-        case 56: return "56 Cowbell";
-        case 57: return "57 Crash Cymbal 2";
-        case 59: return "59 Ride Cymbal 2";
-        default: return nullptr;
-    }
-}
-
-} // namespace midifier
+} // namespace stem

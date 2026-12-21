@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TP_DIR="${ROOT_DIR}/third_party"
-mkdir -p "${TP_DIR}/miniaudio" "${TP_DIR}/pocketfft" "${TP_DIR}/nlohmann" "${TP_DIR}/tinysoundfont"
+mkdir -p "${TP_DIR}/miniaudio" "${TP_DIR}/pocketfft" "${TP_DIR}/nlohmann"
 
 if [ ! -f "${TP_DIR}/ggml/CMakeLists.txt" ]; then
     echo "[setup_third_party] Cloning ggml-org/ggml..."
@@ -41,10 +41,14 @@ if [ ! -f "${TP_DIR}/nlohmann/json.hpp" ]; then
         -o "${TP_DIR}/nlohmann/json.hpp"
 fi
 
-if [ ! -f "${TP_DIR}/tinysoundfont/tsf.h" ]; then
-    echo "[setup_third_party] Downloading TinySoundFont tsf.h..."
-    curl -fsSL https://raw.githubusercontent.com/schellingb/TinySoundFont/master/tsf.h \
-        -o "${TP_DIR}/tinysoundfont/tsf.h"
+if [ ! -f "${TP_DIR}/signalsmith-stretch/signalsmith-stretch.h" ]; then
+    echo "[setup_third_party] Cloning Signalsmith-Audio/signalsmith-stretch..."
+    git clone --depth 1 https://github.com/Signalsmith-Audio/signalsmith-stretch.git "${TP_DIR}/signalsmith-stretch"
+fi
+
+if [ ! -f "${TP_DIR}/signalsmith-linear/stft.h" ]; then
+    echo "[setup_third_party] Cloning Signalsmith-Audio/linear..."
+    git clone --depth 1 https://github.com/Signalsmith-Audio/linear.git "${TP_DIR}/signalsmith-linear"
 fi
 
 if [ ! -f "${TP_DIR}/imgui/imgui.h" ]; then

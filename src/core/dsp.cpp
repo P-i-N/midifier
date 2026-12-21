@@ -7,7 +7,7 @@
 #include <cmath>
 #include <complex>
 
-namespace midifier {
+namespace stem {
 
 namespace {
 constexpr double kPi = 3.14159265358979323846;
@@ -255,137 +255,85 @@ std::vector<float> beat_this_log_mel(
     return out;
 }
 
-std::vector<float> madmom_log_filterbank(
-    int   sr,
-    int   n_fft,
-    int   bands_per_octave,
-    float fmin,
-    float fmax,
-    int*  out_n_bands) {
-    const double factor = std::pow(2.0, 1.0 / static_cast<double>(bands_per_octave));
-    std::vector<double> centers;
-    for (double f = fmin; f <= static_cast<double>(fmax) * (1.0 + 1e-12); f *= factor) {
-        centers.push_back(f);
-    }
+// ============================================================================
+// Studio 3-Band Biquad EQ (Audio EQ Cookbook)
+// ============================================================================
 
-    const int n_fft_half = n_fft / 2;
-    const int n_bins     = n_fft / 2 + 1;
-    std::vector<int> unique_bins;
-    for (double freq : centers) {
-        int best_b = 0;
-        double best_d = 1e18;
-        for (int b = 0; b < n_fft_half; ++b) {
-            const double bf = static_cast<double>(b) * static_cast<double>(sr) / static_cast<double>(n_fft);
-            const double d  = std::abs(bf - freq);
-            if (d < best_d) {
-                best_d = d;
-                best_b = b;
-            }
-        }
-        if (unique_bins.empty() || best_b > unique_bins.back()) {
-            unique_bins.push_back(best_b);
-        }
-    }
+namespace {
 
-    const int n_filters = std::max(1, static_cast<int>(unique_bins.size()) - 2);
-    if (out_n_bands) *out_n_bands = n_filters;
+BiquadCoeffs make_low_shelf(float sr, float freq, float q, float gain_db) {
+    if (std::abs(gain_db) < 0.05f) return {};
+    const double A     = std::pow(10.0, static_cast<double>(gain_db) / 40.0);
+    const double w0    = 2.0 * kPi * static_cast<double>(freq) / static_cast<double>(sr);
+    const double cosw0 = std::cos(w0);
+    const double sinw0 = std::sin(w0);
+    const double alpha = sinw0 / (2.0 * static_cast<double>(q));
+    const double two_sqrt_A_alpha = 2.0 * std::sqrt(A) * alpha;
 
-    std::vector<float> fb(static_cast<size_t>(n_filters * n_bins), 0.0f);
-    for (int i = 0; i < n_filters; ++i) {
-        const int left   = unique_bins[static_cast<size_t>(i)];
-        const int center = unique_bins[static_cast<size_t>(i + 1)];
-        const int right  = unique_bins[static_cast<size_t>(i + 2)];
-        float* row       = fb.data() + static_cast<size_t>(i * n_bins);
-
-        if (right - left < 2) {
-            if (left >= 0 && left < n_fft_half) row[left] = 1.0f;
-        } else {
-            for (int b = left; b < center; ++b) {
-                row[b] = static_cast<float>(b - left) / static_cast<float>(center - left);
-            }
-            if (center >= 0 && center < n_fft_half) row[center] = 1.0f;
-            for (int b = center + 1; b < std::min(right, n_fft_half); ++b) {
-                row[b] = static_cast<float>(right - b) / static_cast<float>(right - center);
-            }
-        }
-
-        double s = 0.0;
-        for (int b = 0; b < n_bins; ++b) s += row[b];
-        if (s > 0.0) {
-            for (int b = 0; b < n_bins; ++b) row[b] = static_cast<float>(row[b] / s);
-        }
-    }
-    return fb;
+    const double b0 = A * ((A + 1.0) - (A - 1.0) * cosw0 + two_sqrt_A_alpha);
+    const double b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosw0);
+    const double b2 = A * ((A + 1.0) - (A - 1.0) * cosw0 - two_sqrt_A_alpha);
+    const double a0 = (A + 1.0) + (A - 1.0) * cosw0 + two_sqrt_A_alpha;
+    const double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw0);
+    const double a2 = (A + 1.0) + (A - 1.0) * cosw0 - two_sqrt_A_alpha;
+    const double inv_a0 = 1.0 / a0;
+    return {static_cast<float>(b0 * inv_a0), static_cast<float>(b1 * inv_a0), static_cast<float>(b2 * inv_a0),
+            static_cast<float>(a1 * inv_a0), static_cast<float>(a2 * inv_a0)};
 }
 
-std::vector<float> adtof_log_spec(
-    const std::vector<float>& mono_audio,
-    int                       sr,
-    const std::vector<float>& log_fb,
-    int                       n_bands,
-    int&                      out_frames) {
-    const std::vector<float> sig = (sr == 44100) ? mono_audio : resample_mono(mono_audio, sr, 44100);
-    const auto win = periodic_hann_window(2048);
-    const ComplexSpectrum spec = stft_1d(sig, 2048, 441, win, /*normalized=*/false, /*center=*/true);
-    const std::vector<float> mag = spec.magnitude();
+BiquadCoeffs make_peaking_eq(float sr, float freq, float q, float gain_db) {
+    if (std::abs(gain_db) < 0.05f) return {};
+    const double A     = std::pow(10.0, static_cast<double>(gain_db) / 40.0);
+    const double w0    = 2.0 * kPi * static_cast<double>(freq) / static_cast<double>(sr);
+    const double cosw0 = std::cos(w0);
+    const double sinw0 = std::sin(w0);
+    const double alpha = sinw0 / (2.0 * static_cast<double>(q));
 
-    int bands = n_bands;
-    const std::vector<float> fb = log_fb.empty() ? madmom_log_filterbank(44100, 2048, 12, 20.0f, 20000.0f, &bands) : log_fb;
-    out_frames = spec.n_frames;
-    const int n_bins = spec.n_bins;
-
-    std::vector<float> out(static_cast<size_t>(out_frames * bands));
-    for (int m = 0; m < bands; ++m) {
-        const float* fb_row = fb.data() + static_cast<size_t>(m * n_bins);
-        for (int t = 0; t < out_frames; ++t) {
-            double sum = 0.0;
-            for (int b = 0; b < n_bins; ++b) {
-                sum += static_cast<double>(fb_row[b]) * static_cast<double>(mag[static_cast<size_t>(b * out_frames + t)]);
-            }
-            out[static_cast<size_t>(t * bands + m)] = static_cast<float>(std::log10(1.0 + std::max(0.0, sum)));
-        }
-    }
-    return out;
+    const double b0 = 1.0 + alpha * A;
+    const double b1 = -2.0 * cosw0;
+    const double b2 = 1.0 - alpha * A;
+    const double a0 = 1.0 + alpha / A;
+    const double a1 = -2.0 * cosw0;
+    const double a2 = 1.0 - alpha / A;
+    const double inv_a0 = 1.0 / a0;
+    return {static_cast<float>(b0 * inv_a0), static_cast<float>(b1 * inv_a0), static_cast<float>(b2 * inv_a0),
+            static_cast<float>(a1 * inv_a0), static_cast<float>(a2 * inv_a0)};
 }
 
-float narrowband_pitch_energy_db(
-    const std::vector<float>& spec_mag,
-    int                       n_bins,
-    int                       n_frames,
-    int                       sr,
-    int                       n_fft,
-    int                       hop_length,
-    int                       midi_pitch,
-    double                    onset_sec,
-    double                    window_sec) {
-    if (n_bins <= 0 || n_frames <= 0) return -120.0f;
-    const double f0     = 440.0 * std::pow(2.0, (midi_pitch - 69) / 12.0);
-    const double bin_hz = static_cast<double>(sr) / static_cast<double>(n_fft);
-    const int t0 = std::clamp(static_cast<int>(std::llround(onset_sec * sr / hop_length)), 0, n_frames - 1);
-    const int t1 = std::clamp(static_cast<int>(std::llround((onset_sec + window_sec) * sr / hop_length)), t0 + 1, n_frames);
+BiquadCoeffs make_high_shelf(float sr, float freq, float q, float gain_db) {
+    if (std::abs(gain_db) < 0.05f) return {};
+    const double A     = std::pow(10.0, static_cast<double>(gain_db) / 40.0);
+    const double w0    = 2.0 * kPi * static_cast<double>(freq) / static_cast<double>(sr);
+    const double cosw0 = std::cos(w0);
+    const double sinw0 = std::sin(w0);
+    const double alpha = sinw0 / (2.0 * static_cast<double>(q));
+    const double two_sqrt_A_alpha = 2.0 * std::sqrt(A) * alpha;
 
-    double energy = 0.0;
-    for (double harm : {1.0, 2.0}) {
-        const double fh = f0 * harm;
-        if (fh >= sr * 0.5) continue;
-        const int cbin = static_cast<int>(std::llround(fh / bin_hz));
-        const int lo   = std::max(0, cbin - 2);
-        const int hi   = std::min(n_bins, cbin + 3);
-        if (hi > lo) {
-            double patch_sq = 0.0;
-            int count = 0;
-            for (int b = lo; b < hi; ++b) {
-                for (int t = t0; t < t1; ++t) {
-                    const double v = spec_mag[static_cast<size_t>(b * n_frames + t)];
-                    patch_sq += v * v;
-                    ++count;
-                }
-            }
-            if (count > 0) energy += patch_sq / static_cast<double>(count);
-        }
-    }
-    if (energy <= 1e-14) return -120.0f;
-    return std::max(-120.0f, static_cast<float>(10.0 * std::log10(energy)));
+    const double b0 = A * ((A + 1.0) + (A - 1.0) * cosw0 + two_sqrt_A_alpha);
+    const double b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosw0);
+    const double b2 = A * ((A + 1.0) + (A - 1.0) * cosw0 - two_sqrt_A_alpha);
+    const double a0 = (A + 1.0) - (A - 1.0) * cosw0 + two_sqrt_A_alpha;
+    const double a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw0);
+    const double a2 = (A + 1.0) - (A - 1.0) * cosw0 - two_sqrt_A_alpha;
+    const double inv_a0 = 1.0 / a0;
+    return {static_cast<float>(b0 * inv_a0), static_cast<float>(b1 * inv_a0), static_cast<float>(b2 * inv_a0),
+            static_cast<float>(a1 * inv_a0), static_cast<float>(a2 * inv_a0)};
 }
 
-} // namespace midifier
+} // namespace
+
+void StereoEq3Band::configure(float sample_rate, const StemEqState& st) {
+    const bool any_gain = std::abs(st.low_db) >= 0.05f || std::abs(st.mid_db) >= 0.05f || std::abs(st.high_db) >= 0.05f;
+    active = st.enabled && any_gain && sample_rate > 1000.0f;
+    if (!active) {
+        low.c  = {};
+        mid.c  = {};
+        high.c = {};
+        return;
+    }
+    low.c  = make_low_shelf(sample_rate, 120.0f, 0.707f, std::clamp(st.low_db, -15.0f, 15.0f));
+    mid.c  = make_peaking_eq(sample_rate, 1200.0f, 0.90f, std::clamp(st.mid_db, -15.0f, 15.0f));
+    high.c = make_high_shelf(sample_rate, 6500.0f, 0.707f, std::clamp(st.high_db, -15.0f, 15.0f));
+}
+
+} // namespace stem

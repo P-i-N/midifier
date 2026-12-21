@@ -1,30 +1,60 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <map>
 #include <optional>
-#include <set>
 #include <string>
 #include <vector>
 
-namespace midifier {
+namespace stem {
+
+// ============================================================================
+// Workflow Stages & Separator Backends
+// ============================================================================
 
 enum class WorkflowStage : int {
-    Empty       = 0,
-    BeatSetup   = 1,
-    StemsReady  = 2,
-    Transcribed = 3,
+    Empty     = 0,
+    BeatSetup = 1, // Stage 1: Beat Pivots/Shadows, Sections, Trim & Tempo Warp
+    Studio    = 2, // Stage 2: Stems, Mixer, Duck Regions, Pitch Editor, Chords, Spectrogram, Export
 };
 
-struct TimeRange {
-    double start_sec = 0.0;
-    double end_sec   = 0.0;
-
-    double duration() const { return end_sec > start_sec ? (end_sec - start_sec) : 0.0; }
+enum class SeparatorKind : int {
+    HTDemucs6       = 0, // Fast 6-stem Hybrid Transformer Demucs
+    Hybrid          = 1, // HTDemucs 6s pre-pass -> selective DeFormer-S on active guitar/other windows
+    DeFormer12      = 2, // Detailed 12-stem latent De-Mix Transformer (DeFormer-S)
+    RoFormerKaraoke = 3, // Ultra-clean 2-stem Karaoke (Mel-Band RoFormer: Vocals + Instrumental)
+    RoFormerHybrid  = 4, // Mel-Band RoFormer Vocals + HTDemucs 6s on clean Instrumental residual
 };
+
+inline const char* separator_kind_slug(SeparatorKind k) {
+    switch (k) {
+        case SeparatorKind::HTDemucs6:       return "htdemucs";
+        case SeparatorKind::Hybrid:          return "hybrid";
+        case SeparatorKind::DeFormer12:      return "deformer";
+        case SeparatorKind::RoFormerKaraoke: return "roformer";
+        case SeparatorKind::RoFormerHybrid:  return "roformer_hybrid";
+    }
+    return "htdemucs";
+}
+
+inline const char* separator_kind_display_name(SeparatorKind k) {
+    switch (k) {
+        case SeparatorKind::HTDemucs6:       return "HTDemucs 6s (Fast Band)";
+        case SeparatorKind::Hybrid:          return "Hybrid (HTDemucs + DeFormer)";
+        case SeparatorKind::DeFormer12:      return "DeFormer-S (12-Stem Full)";
+        case SeparatorKind::RoFormerKaraoke: return "Mel-Band RoFormer (Ultra Karaoke)";
+        case SeparatorKind::RoFormerHybrid:  return "RoFormer + HTDemucs (Clean Band)";
+    }
+    return "HTDemucs 6s";
+}
+
+// ============================================================================
+// Stem Taxonomy (12 Musical Channels)
+// ============================================================================
 
 enum class StemKind : int {
     Drums       = 0,
@@ -47,96 +77,32 @@ struct StemRoutingSpec {
     StemKind    stem;
     const char* slug;
     const char* display_name;
-    const char* default_backend; // "adtof", "basic_pitch", "none"
-    int         midi_channel;    // 0..15 (9 == GM Channel 10 Drums)
-    int         gm_program;      // 0..127
-    bool        pitch_bend_default;
-    int         pitch_bend_range_semitones;
-    bool        mono_priority_default;
-    const char* bleed_group;     // "" if none
+    bool        is_harmonic;        // Included in chord/key chroma analysis
+    bool        is_monophonic_hint; // Default candidate for Melodyne Pitch Blobs & Auto-Tune
 };
 
 inline constexpr std::array<StemRoutingSpec, kNumStems> kStemRouting = {{
-    {StemKind::Drums,       "drums",        "Drums",              "adtof",       9,  0,   false, 2, false, ""},
-    {StemKind::Bass,        "bass",         "Bass",               "basic_pitch", 1,  33,  true,  2, true,  ""},
-    {StemKind::Vocals,      "vocals",       "Vocals",             "basic_pitch", 2,  52,  true,  2, true,  "sustained_melody"},
-    {StemKind::Piano,       "piano",        "Piano",              "basic_pitch", 0,  0,   false, 2, false, "piano_keys"},
-    {StemKind::AcGuitar,    "ac_guitar",    "Acoustic Guitar",    "basic_pitch", 3,  25,  true,  2, false, "guitars"},
-    {StemKind::EGuitar,     "e_guitar",     "Electric Guitar",    "basic_pitch", 4,  29,  true,  2, false, "guitars"},
-    {StemKind::Wind,        "wind",         "Wind & Brass",       "basic_pitch", 5,  65,  true,  2, false, "sustained_melody"},
-    {StemKind::PitchedPerc, "pitched_perc", "Pitched Percussion", "basic_pitch", 6,  11,  false, 2, false, ""},
-    {StemKind::Keys,        "keys",         "Keys & Synth",       "basic_pitch", 7,  4,   false, 2, false, "piano_keys"},
-    {StemKind::Sitar,       "sitar",        "Sitar",              "basic_pitch", 8,  104, true,  2, false, ""},
-    {StemKind::Sfx,         "sfx",          "SFX",                "none",        11, 122, false, 2, false, ""},
-    {StemKind::Strings,     "strings",      "Strings",            "basic_pitch", 10, 48,  true,  2, false, "sustained_melody"},
+    {StemKind::Drums,       "drums",        "Drums",              false, false},
+    {StemKind::Bass,        "bass",         "Bass",               false, true },
+    {StemKind::Vocals,      "vocals",       "Vocals",             false, true },
+    {StemKind::Piano,       "piano",        "Piano",              true,  false},
+    {StemKind::AcGuitar,    "ac_guitar",    "Acoustic Guitar",    true,  false},
+    {StemKind::EGuitar,     "e_guitar",     "Electric Guitar",    true,  false},
+    {StemKind::Wind,        "wind",         "Wind & Brass",       true,  true },
+    {StemKind::PitchedPerc, "pitched_perc", "Pitched Percussion", true,  false},
+    {StemKind::Keys,        "keys",         "Keys & Synth",       true,  false},
+    {StemKind::Sitar,       "sitar",        "Sitar",              true,  true },
+    {StemKind::Sfx,         "sfx",          "SFX / Other",        false, false},
+    {StemKind::Strings,     "strings",      "Strings",            true,  false},
 }};
 
 inline const StemRoutingSpec& stem_spec(StemKind s) {
     return kStemRouting[static_cast<size_t>(s)];
 }
 
-enum class AmtModelKind : int {
-    Auto       = 0, // Smart default per track (SOME Vocal for Vocals, MuScriptor for polyphonic/drums, BasicPitch fallback)
-    MuScriptor = 1, // MuScriptor-Large (1.4B) multi-instrument Transformer
-    BasicPitch = 2, // Spotify Basic Pitch (HCQT Conv2D — sensitive to quiet strings/pads & continuous bends)
-    SomeVocal  = 3, // OpenVPI SOME Conformer (dedicated singing voice & monophonic expressive melody)
-    Adtof      = 4, // ADTOF Conv+BiGRU (dedicated 5-class drum kit)
-};
-
-inline constexpr int kNumAmtModels = 5;
-
-inline const char* amt_model_slug(AmtModelKind kind) {
-    switch (kind) {
-        case AmtModelKind::Auto:       return "auto";
-        case AmtModelKind::MuScriptor: return "muscriptor";
-        case AmtModelKind::BasicPitch: return "basic_pitch";
-        case AmtModelKind::SomeVocal:  return "some_vocal";
-        case AmtModelKind::Adtof:      return "adtof";
-    }
-    return "auto";
-}
-
-inline const char* amt_model_display_name(AmtModelKind kind) {
-    switch (kind) {
-        case AmtModelKind::Auto:       return "Auto";
-        case AmtModelKind::MuScriptor: return "MuScriptor-Large";
-        case AmtModelKind::BasicPitch: return "Basic Pitch";
-        case AmtModelKind::SomeVocal:  return "SOME Vocal";
-        case AmtModelKind::Adtof:      return "ADTOF Drums";
-    }
-    return "Auto";
-}
-
-inline const char* amt_model_short_label(AmtModelKind kind) {
-    switch (kind) {
-        case AmtModelKind::Auto:       return "Auto";
-        case AmtModelKind::MuScriptor: return "MuScr";
-        case AmtModelKind::BasicPitch: return "BasicP";
-        case AmtModelKind::SomeVocal:  return "SOME";
-        case AmtModelKind::Adtof:      return "ADTOF";
-    }
-    return "Auto";
-}
-
-inline AmtModelKind amt_model_from_slug(const std::string& slug) {
-    if (slug == "muscriptor") return AmtModelKind::MuScriptor;
-    if (slug == "basic_pitch" || slug == "basicpitch" || slug == "bp") return AmtModelKind::BasicPitch;
-    if (slug == "some_vocal" || slug == "some" || slug == "vocal") return AmtModelKind::SomeVocal;
-    if (slug == "adtof" || slug == "drums") return AmtModelKind::Adtof;
-    return AmtModelKind::Auto;
-}
-
-inline bool amt_model_supports_stem(AmtModelKind kind, StemKind stem) {
-    if (stem == StemKind::Sfx) return false;
-    switch (kind) {
-        case AmtModelKind::Auto:       return true;
-        case AmtModelKind::MuScriptor: return true;
-        case AmtModelKind::BasicPitch: return stem != StemKind::Drums;
-        case AmtModelKind::SomeVocal:  return stem != StemKind::Drums;
-        case AmtModelKind::Adtof:      return stem == StemKind::Drums;
-    }
-    return false;
-}
+// ============================================================================
+// Audio Buffers & Non-Destructive Duck / Fade Regions
+// ============================================================================
 
 struct StereoBuffer {
     int                sample_rate = 44100;
@@ -150,105 +116,116 @@ struct StereoBuffer {
     }
 };
 
-struct NoteEvent {
-    int    pitch       = 60; // 0..127
-    double onset_sec   = 0.0;
-    double offset_sec  = 0.0;
-    int    velocity    = 96; // 1..127
-    float  confidence  = 1.0f;
-    int    raw_note_id = -1;
-    bool   user_locked = false;
+struct DuckRegion {
+    double start_sec = 0.0;
+    double end_sec   = 0.0;
+    float  gain_db   = -96.0f; // <= -90 dB = full mute; e.g. -18 dB = vocal guide duck
+    float  fade_ms   = 35.0f;  // Smooth raised-cosine crossfade at both edges
 
-    double duration_sec() const { return offset_sec > onset_sec ? (offset_sec - onset_sec) : 0.0; }
-};
-
-struct PitchBendPoint {
-    double time_sec  = 0.0;
-    float  semitones = 0.0f;
-};
-
-struct SustainEvent {
-    double time_sec = 0.0;
-    int    value    = 0; // 0..127
-};
-
-struct RawTrackTranscription {
-    StemKind                    stem = StemKind::Piano;
-    std::string                 backend_id;
-    std::vector<NoteEvent>      notes;
-    std::vector<PitchBendPoint> pitch_bends;
-    std::vector<SustainEvent>   sustains;
-
-    double             frame_rate_hz = 0.0;
-    int                n_frames      = 0;
-    int                onset_cols    = 0;
-    int                frame_cols    = 0;
-    int                contour_cols  = 0;
-    std::vector<float> onset_posterior;   // row-major [n_frames, onset_cols]
-    std::vector<float> frame_posterior;   // row-major [n_frames, frame_cols]
-    std::vector<float> contour_posterior; // row-major [n_frames, contour_cols]
-};
-
-struct TrackCleanupParams {
-    float       energy_gate_db       = -45.0f;
-    float       onset_threshold      = 0.50f;
-    float       frame_threshold      = 0.30f;
-    float       min_duration_ms      = 40.0f;
-    int         min_velocity         = 18;
-    float       gap_heal_ms          = 25.0f;
-    bool        debleed_enabled      = true;
-    float       debleed_margin_db    = 12.0f;
-    std::string quantize_subdivision = "1/16"; // "off","1/4","1/8","1/16","1/8T","1/16T","auto"
-    float       quantize_strength    = 1.0f;
-    std::optional<bool> pitch_bend_enabled;
-    std::optional<bool> mono_priority;
-};
-
-struct UserEditOverlay {
-    std::map<int, NoteEvent>                    locked_notes;
-    std::set<int>                               deleted_raw_ids;
-    int                                         next_user_id = -1000;
-    std::optional<std::vector<PitchBendPoint>>  pitch_bends_override;
-
-    NoteEvent add_drawn_note(int pitch, double onset_s, double offset_s, int velocity = 96) {
-        const int uid = next_user_id--;
-        NoteEvent n{pitch, onset_s, offset_s, velocity, 1.0f, uid, true};
-        locked_notes[uid] = n;
-        return n;
-    }
-
-    void modify_note(NoteEvent n) {
-        n.user_locked = true;
-        locked_notes[n.raw_note_id] = n;
-        deleted_raw_ids.erase(n.raw_note_id);
-    }
-
-    void delete_note(int raw_id) {
-        locked_notes.erase(raw_id);
-        if (raw_id >= 0) {
-            deleted_raw_ids.insert(raw_id);
-        }
-    }
-
-    bool empty() const {
-        return locked_notes.empty() && deleted_raw_ids.empty() && !pitch_bends_override.has_value();
-    }
-
-    void clear() {
-        locked_notes.clear();
-        deleted_raw_ids.clear();
-        pitch_bends_override.reset();
+    double duration() const { return end_sec > start_sec ? (end_sec - start_sec) : 0.0; }
+    float  linear_gain() const {
+        if (gain_db <= -90.0f) return 0.0f;
+        return std::pow(10.0f, std::clamp(gain_db, -90.0f, 12.0f) / 20.0f);
     }
 };
 
-struct TrackMixerState {
-    bool  audio_mute = false;
-    bool  audio_solo = false;
-    float audio_gain = 1.0f;
-    bool  midi_mute  = false;
-    bool  midi_solo  = false;
-    float midi_gain  = 1.0f;
+// ============================================================================
+// Studio Mixer, 3-Band EQ, Tempo Warp & Export Config
+// ============================================================================
+
+struct StemEqState {
+    bool  enabled = false;
+    float low_db  = 0.0f; // 120 Hz Low Shelf (-12 .. +12 dB)
+    float mid_db  = 0.0f; // 1.2 kHz Peaking  (-12 .. +12 dB)
+    float high_db = 0.0f; // 6.5 kHz High Shelf (-12 .. +12 dB)
 };
+
+struct StemMixerState {
+    bool        mute = false;
+    bool        solo = false;
+    float       gain = 1.0f;  // 0.0 .. 2.0 (1.0 = 0 dB)
+    float       pan  = 0.0f;  // -1.0 (L) .. 0.0 (C) .. +1.0 (R)
+    StemEqState eq;
+};
+
+struct TempoWarpConfig {
+    bool   enabled    = false;
+    double target_bpm = 120.0;
+};
+
+struct MasterPlaybackState {
+    float speed                    = 1.0f;  // 0.50 .. 1.50
+    float transpose_semitones      = 0.0f;  // -12.0 .. +12.0
+    float fine_cents               = 0.0f;  // -50.0 .. +50.0
+    bool  preserve_formants        = true;
+    bool  ab_original_mix          = false; // True = audition original full mix (loudness-matched)
+    int   count_in_bars            = 0;     // 0, 1, or 2 bars metronome count-in before Play/Loop
+    bool  loop_trainer_enabled     = false;
+    float loop_trainer_start_speed = 0.70f;
+    float loop_trainer_step        = 0.05f;
+    int   loop_trainer_repeats     = 2;
+    float master_gain              = 0.90f;
+    bool  limiter_enabled          = true;
+};
+
+enum class ExportFormat : int {
+    Wav16  = 0,
+    Wav24  = 1,
+    Wav32F = 2,
+    Flac16 = 3,
+    Flac24 = 4,
+};
+
+inline const char* export_format_label(ExportFormat fmt) {
+    switch (fmt) {
+        case ExportFormat::Wav16:  return "WAV 16-bit PCM";
+        case ExportFormat::Wav24:  return "WAV 24-bit PCM";
+        case ExportFormat::Wav32F: return "WAV 32-bit Float";
+        case ExportFormat::Flac16: return "FLAC 16-bit Lossless";
+        case ExportFormat::Flac24: return "FLAC 24-bit Lossless";
+    }
+    return "WAV 24-bit PCM";
+}
+
+inline const char* export_format_extension(ExportFormat fmt) {
+    switch (fmt) {
+        case ExportFormat::Wav16:
+        case ExportFormat::Wav24:
+        case ExportFormat::Wav32F: return ".wav";
+        case ExportFormat::Flac16:
+        case ExportFormat::Flac24: return ".flac";
+    }
+    return ".wav";
+}
+
+enum class ExportPreset : int {
+    CustomMix  = 0, // Current mixer Mute/Solo/Gain/Pan/EQ/Duck/Pitch state
+    Karaoke    = 1, // Mute Vocals, keep all accompaniment
+    Acapella   = 2, // Solo Vocals
+    NoGuitar   = 3, // Mute Acoustic + Electric Guitars
+    NoDrums    = 4, // Mute Drums
+    NoBass     = 5, // Mute Bass
+    NoPiano    = 6, // Mute Piano + Keys
+    BatchStems = 7, // Export each active stem as an individual file
+};
+
+inline const char* export_preset_label(ExportPreset p) {
+    switch (p) {
+        case ExportPreset::CustomMix:  return "Custom Studio Mix";
+        case ExportPreset::Karaoke:    return "Karaoke (No Vocals)";
+        case ExportPreset::Acapella:   return "Acapella (Vocals Only)";
+        case ExportPreset::NoGuitar:   return "Guitar Minus One";
+        case ExportPreset::NoDrums:    return "Drumless Backing Track";
+        case ExportPreset::NoBass:     return "Bass Minus One";
+        case ExportPreset::NoPiano:    return "Piano / Keys Minus One";
+        case ExportPreset::BatchStems: return "Batch Individual Stems";
+    }
+    return "Custom Studio Mix";
+}
+
+// ============================================================================
+// Beat Grid, Bar Pivots & Tempo Map
+// ============================================================================
 
 struct TempoSegment {
     double time_sec = 0.0;
@@ -265,24 +242,211 @@ struct BarPivot {
 struct BeatGrid {
     std::vector<double>       beats_sec;
     std::vector<double>       downbeats_sec;
-    std::vector<BarPivot>     bar_pivots;    // User-editable pivots, each carrying its own BPM & metrum
+    std::vector<BarPivot>     bar_pivots;
     int                       beats_per_bar = 4;
     int                       beat_unit     = 4;
     double                    median_bpm    = 120.0;
     std::vector<TempoSegment> tempo_segments;
 };
 
-struct MidiTrackData {
-    StemKind                    stem                      = StemKind::Piano;
-    std::string                 name;
-    int                         midi_channel              = 0;
-    int                         gm_program                = 0;
-    std::vector<NoteEvent>      notes;
-    std::vector<PitchBendPoint> pitch_bends;
-    std::vector<SustainEvent>   sustains;
-    int                         pitch_bend_range_semitones = 2;
-    float                       rms_db                    = -120.0f;
-    bool                        gated                     = false;
+// ============================================================================
+// M2: Harmonic Analysis (Chords, Key, Scale/Mode, Song Sections)
+// ============================================================================
+
+inline const char* pitch_class_name(int pc, bool prefer_flats = false) {
+    static constexpr std::array<const char*, 12> kSharps = {
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"
+    };
+    static constexpr std::array<const char*, 12> kFlats = {
+        "C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"
+    };
+    const int norm = ((pc % 12) + 12) % 12;
+    return prefer_flats ? kFlats[static_cast<size_t>(norm)] : kSharps[static_cast<size_t>(norm)];
+}
+
+enum class ScaleMode : int {
+    Ionian        = 0, // Major
+    Aeolian       = 1, // Natural Minor
+    Dorian        = 2,
+    Mixolydian    = 3,
+    Phrygian      = 4,
+    Lydian        = 5,
+    HarmonicMinor = 6,
+    Chromatic     = 7,
 };
 
-} // namespace midifier
+inline constexpr int kNumScaleModes = 8;
+
+inline const char* scale_mode_name(ScaleMode m) {
+    switch (m) {
+        case ScaleMode::Ionian:        return "Major";
+        case ScaleMode::Aeolian:       return "Minor";
+        case ScaleMode::Dorian:        return "Dorian";
+        case ScaleMode::Mixolydian:    return "Mixolydian";
+        case ScaleMode::Phrygian:      return "Phrygian";
+        case ScaleMode::Lydian:        return "Lydian";
+        case ScaleMode::HarmonicMinor: return "Harmonic Minor";
+        case ScaleMode::Chromatic:     return "Chromatic";
+    }
+    return "Major";
+}
+
+inline uint16_t scale_mode_pitch_mask(int tonic_pc, ScaleMode mode) {
+    static constexpr std::array<uint16_t, 8> kRelMasks = {
+        0b101010110101, // Ionian:        0,2,4,5,7,9,11
+        0b010110101101, // Aeolian:       0,2,3,5,7,8,10
+        0b011010101101, // Dorian:        0,2,3,5,7,9,10
+        0b011010110101, // Mixolydian:    0,2,4,5,7,9,10
+        0b010110101011, // Phrygian:      0,1,3,5,7,8,10
+        0b101011010101, // Lydian:        0,2,4,6,7,9,11
+        0b100110101101, // HarmonicMinor: 0,2,3,5,7,8,11
+        0b111111111111, // Chromatic
+    };
+    const uint16_t rel = kRelMasks[static_cast<size_t>(std::clamp(static_cast<int>(mode), 0, 7))];
+    const int t = ((tonic_pc % 12) + 12) % 12;
+    uint16_t mask = 0;
+    for (int i = 0; i < 12; ++i) {
+        if (rel & (1u << i)) {
+            mask |= static_cast<uint16_t>(1u << ((i + t) % 12));
+        }
+    }
+    return mask;
+}
+
+struct ChordEvent {
+    double      start_sec   = 0.0;
+    double      end_sec     = 0.0;
+    int         root_pc     = -1; // -1 = N (No Chord), 0..11 = C..B
+    std::string quality;          // "", "m", "7", "maj7", "m7", "sus2", "sus4", "dim", "dim7", "m7b5", "aug", "6", "m6", "add9", "5"
+    int         bass_pc     = -1; // -1 or == root_pc for root position; otherwise slash chord e.g. C/E
+    float       confidence  = 1.0f;
+    bool        user_edited = false;
+
+    std::string label(int transpose_semi = 0, bool prefer_flats = false) const {
+        if (root_pc < 0) return "N";
+        const int r = ((root_pc + transpose_semi) % 12 + 12) % 12;
+        std::string out = std::string(pitch_class_name(r, prefer_flats)) + quality;
+        if (bass_pc >= 0 && ((bass_pc % 12 + 12) % 12) != ((root_pc % 12 + 12) % 12)) {
+            const int b = ((bass_pc + transpose_semi) % 12 + 12) % 12;
+            out += "/";
+            out += pitch_class_name(b, prefer_flats);
+        }
+        return out;
+    }
+};
+
+struct KeyScaleResult {
+    int       tonic_pc     = 0;
+    ScaleMode mode         = ScaleMode::Ionian;
+    float     confidence   = 0.0f;
+    float     tuning_cents = 0.0f; // Deviation from A=440 Hz (-50..+50 cents)
+    bool      user_edited  = false;
+
+    std::string label(int transpose_semi = 0) const {
+        const int t = ((tonic_pc + transpose_semi) % 12 + 12) % 12;
+        return std::string(pitch_class_name(t)) + " " + scale_mode_name(mode);
+    }
+};
+
+struct SongSection {
+    double      start_sec   = 0.0;
+    double      end_sec     = 0.0;
+    std::string label; // "Intro", "Verse 1", "Chorus 1", "Bridge", "Solo", "Outro"
+    int         color_idx   = 0;
+    bool        user_edited = false;
+};
+
+struct HarmonicAnalysis {
+    bool                     analyzed = false;
+    KeyScaleResult           key;
+    std::vector<ChordEvent>  chords;
+    std::vector<SongSection> sections;
+};
+
+// ============================================================================
+// M3: Melodyne-Style Pitch Blobs, Auto-Tune & Harmony Layers
+// ============================================================================
+
+enum class ScaleLockMode : int {
+    DetectedKey = 0,
+    ActiveChord = 1,
+    Chromatic   = 2,
+    Custom      = 3,
+};
+
+struct PitchFrame {
+    double time_sec   = 0.0;
+    float  f0_hz      = 0.0f;
+    float  midi_semi  = 0.0f; // Continuous MIDI pitch (69.0 = A4 440 Hz)
+    float  confidence = 0.0f;
+    bool   voiced     = false;
+};
+
+struct PitchBlob {
+    int    id                = 0;
+    double start_sec         = 0.0;
+    double end_sec           = 0.0;
+    float  detected_semi     = 60.0f; // Median detected pitch (continuous MIDI semitones)
+    float  target_semi       = 60.0f; // Desired target pitch center
+    float  pitch_center_pct  = 0.0f;  // 0..100%: pulls slow drift toward target_semi
+    float  vibrato_scale     = 1.0f;  // 0.0..2.0 (1.0 = preserve original vibrato)
+    float  gain_db           = 0.0f;  // -18..+12 dB per-note level
+    float  formant_semi      = 0.0f;  // -4..+4 st per-note formant tweak
+    double time_offset_start = 0.0;   // Timing nudge (sec) on left edge
+    double time_offset_end   = 0.0;   // Timing nudge (sec) on right edge
+    bool   user_edited       = false;
+
+    double duration() const { return end_sec > start_sec ? (end_sec - start_sec) : 0.0; }
+};
+
+struct AutoTuneConfig {
+    bool          enabled               = false;
+    ScaleLockMode scale_lock_mode       = ScaleLockMode::DetectedKey;
+    uint16_t      custom_pitch_mask     = 0x0FFFu;
+    float         retune_speed_ms       = 35.0f; // 0 = hard T-Pain tune, 35-80 = natural
+    float         amount                = 0.85f; // 0.0 .. 1.0
+    float         vibrato_preserve      = 0.65f; // 0.0 .. 1.0
+    bool          preserve_formants     = true;
+    float         formant_shift_semi    = 0.0f;  // -4.0 .. +4.0
+    // Whole-stem shift & fine tune (used for both polyphonic and monophonic stems)
+    float         whole_stem_shift_semi = 0.0f;  // -12.0 .. +12.0
+    float         whole_stem_fine_cents = 0.0f;  // -50.0 .. +50.0
+};
+
+struct HarmonyLayerConfig {
+    bool  enabled           = false;
+    int   interval_diatonic = 2;    // Diatonic scale steps: +2=+3rd, -2=-3rd, +4=+5th, +7=+Oct
+    float gain              = 0.55f;
+    float pan               = 0.35f;
+    float formant_shift     = 0.0f;
+};
+
+struct StemPitchTrack {
+    bool                            analyzed = false;
+    double                          hop_sec  = 0.01; // 100 Hz frame rate
+    std::vector<PitchFrame>         frames;
+    std::vector<PitchBlob>          blobs;
+    int                             next_blob_id = 1;
+    AutoTuneConfig                  autotune;
+    std::vector<HarmonyLayerConfig> harmonies;
+
+    bool has_active_edits() const {
+        if (autotune.enabled) return true;
+        if (std::abs(autotune.whole_stem_shift_semi) > 0.005f || std::abs(autotune.whole_stem_fine_cents) > 0.5f) return true;
+        if (std::abs(autotune.formant_shift_semi) > 0.01f) return true;
+        for (const auto& h : harmonies) {
+            if (h.enabled) return true;
+        }
+        for (const auto& b : blobs) {
+            if (b.user_edited || std::abs(b.target_semi - b.detected_semi) > 0.01f ||
+                b.pitch_center_pct > 0.5f || std::abs(b.vibrato_scale - 1.0f) > 0.01f ||
+                std::abs(b.gain_db) > 0.05f || std::abs(b.formant_semi) > 0.01f ||
+                std::abs(b.time_offset_start) > 0.001 || std::abs(b.time_offset_end) > 0.001) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+} // namespace stem

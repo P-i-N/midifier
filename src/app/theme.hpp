@@ -11,7 +11,7 @@
 #include <fstream>
 #include <string>
 
-namespace midifier {
+namespace stem {
 
 enum class DawThemeId : int {
     MidnightStudio = 0, // Sleek obsidian dark + cyan/emerald studio (Logic / Studio One inspired)
@@ -538,14 +538,14 @@ inline DawThemeId daw_theme_from_slug(const std::string& slug) {
 inline std::filesystem::path ui_prefs_file_path() {
 #ifdef _WIN32
     if (const char* appdata = std::getenv("APPDATA")) {
-        return std::filesystem::path(appdata) / "midifier" / "ui_prefs.cfg";
+        return std::filesystem::path(appdata) / "stem" / "ui_prefs.cfg";
     }
 #else
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME")) {
-        return std::filesystem::path(xdg) / "midifier" / "ui_prefs.cfg";
+        return std::filesystem::path(xdg) / "stem" / "ui_prefs.cfg";
     }
     if (const char* home = std::getenv("HOME")) {
-        return std::filesystem::path(home) / ".config" / "midifier" / "ui_prefs.cfg";
+        return std::filesystem::path(home) / ".config" / "stem" / "ui_prefs.cfg";
     }
 #endif
     return {};
@@ -698,4 +698,4 @@ inline UiFontSet& ui_fonts() {
     return g_fonts;
 }
 
-} // namespace midifier
+} // namespace stem

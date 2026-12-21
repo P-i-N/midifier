@@ -13,7 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace midifier {
+namespace stem {
 
 class VulkanEngine {
 public:
@@ -89,4 +89,4 @@ std::vector<float> make_rope_swap_matrix(int head_dim);
 // Expand [seq_len, head_dim/2] half-dim cos/sin tables into repeated-pair [seq_len, head_dim] layout.
 std::vector<float> expand_rope_pairs(const std::vector<float>& half_table, int seq_len, int half_dim);
 
-} // namespace midifier
+} // namespace stem

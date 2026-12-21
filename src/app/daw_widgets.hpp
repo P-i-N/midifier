@@ -7,7 +7,7 @@
 #include <cmath>
 #include <cstdio>
 
-namespace midifier::daw_widgets {
+namespace stem::daw_widgets {
 
 // Sleek DAW horizontal fader (filled progress-bar style with crisp thumb needle & legible label).
 // Supports click/drag anywhere along track, double-click to reset to `default_val`, and mousewheel nudge.
@@ -86,7 +86,7 @@ inline bool daw_fader(
                           detail::to_u32(muted ? th.text_disabled : eff_col, 1.0f), 1.5f);
     }
 
-    dl->AddRect(p0, p1, bd_c, 4.5f, 0, 1.0f);
+    dl->AddRect(p0, p1, bd_c, 4.5f, 1.0f);
 
     // Optional clean centered/padded text label
     if (label_text && label_text[0] != '\0') {
@@ -124,50 +124,50 @@ inline void draw_segmented_rms_meter(
     }
 }
 
-// Vector Midifier studio emblem: acoustic waveform morphing into glowing piano-roll MIDI bars!
-inline void draw_midifier_emblem(ImDrawList* dl, ImVec2 center, float size) {
+// Vector Stem studio emblem: single mixed waveform prism-splitting into 4 glowing color-coded stems!
+inline void draw_stem_emblem(ImDrawList* dl, ImVec2 center, float size) {
     const auto& th = current_daw_theme();
     const float r  = size * 0.5f;
     const ImVec2 p0(center.x - r, center.y - r);
     const ImVec2 p1(center.x + r, center.y + r);
 
-    // Outer rounded hardware badge with subtle glow border
+    // Outer rounded hardware badge with subtle accent border
     dl->AddRectFilled(p0, p1, detail::to_u32(th.bg_lcd), r * 0.34f);
-    dl->AddRect(p0, p1, detail::to_u32(th.accent, 0.75f), r * 0.34f, 0, 1.5f);
+    dl->AddRect(p0, p1, detail::to_u32(th.accent, 0.78f), r * 0.34f, 1.5f);
 
-    // Left half: 4 stylized audio waveform bars (accent color)
-    const float w_heights[4] = {0.26f, 0.56f, 0.76f, 0.42f};
-    const float bar_w        = std::max(2.2f, size * 0.068f);
-    const float bar_gap      = size * 0.045f;
-    const float left_start   = center.x - r * 0.72f;
-    for (int i = 0; i < 4; ++i) {
+    // Left: incoming mixed stereo waveform bars
+    const float w_heights[3] = {0.34f, 0.72f, 0.48f};
+    const float bar_w        = std::max(2.4f, size * 0.072f);
+    const float bar_gap      = size * 0.048f;
+    const float left_start   = center.x - r * 0.70f;
+    for (int i = 0; i < 3; ++i) {
         const float bx = left_start + static_cast<float>(i) * (bar_w + bar_gap);
         const float bh = r * w_heights[i];
-        const ImU32 c  = detail::to_u32(i % 2 == 0 ? th.accent : th.accent_secondary, 0.95f);
-        dl->AddRectFilled(ImVec2(bx, center.y - bh), ImVec2(bx + bar_w, center.y + bh), c, bar_w * 0.5f);
+        dl->AddRectFilled(ImVec2(bx, center.y - bh), ImVec2(bx + bar_w, center.y + bh),
+                          detail::to_u32(th.text_primary, 0.90f), bar_w * 0.5f);
     }
 
-    // Subtle divider arrow chevron
-    const float cx = center.x + r * 0.02f;
-    dl->AddLine(ImVec2(cx - r * 0.06f, center.y - r * 0.16f), ImVec2(cx + r * 0.08f, center.y),
-                detail::to_u32(th.text_disabled, 0.85f), 1.6f);
-    dl->AddLine(ImVec2(cx + r * 0.08f, center.y), ImVec2(cx - r * 0.06f, center.y + r * 0.16f),
-                detail::to_u32(th.text_disabled, 0.85f), 1.6f);
-
-    // Right half: 3 stepped horizontal MIDI notes (piano roll motif)
-    struct NoteBar { float x0, x1, y_off; ImVec4 col; };
-    const NoteBar notes[3] = {
-        {0.18f, 0.62f, -0.34f, th.cta_green},
-        {0.34f, 0.74f,  0.00f, th.warning_gold},
-        {0.20f, 0.54f,  0.34f, th.accent},
+    // Center prism split node
+    const float px = center.x - r * 0.06f;
+    const ImVec2 prism[3] = {
+        ImVec2(px - r * 0.08f, center.y - r * 0.24f),
+        ImVec2(px + r * 0.14f, center.y),
+        ImVec2(px - r * 0.08f, center.y + r * 0.24f),
     };
-    const float nh = std::max(3.0f, size * 0.085f);
-    for (const auto& nb : notes) {
-        dl->AddRectFilled(
-            ImVec2(center.x + r * nb.x0, center.y + r * nb.y_off - nh * 0.5f),
-            ImVec2(center.x + r * nb.x1, center.y + r * nb.y_off + nh * 0.5f),
-            detail::to_u32(nb.col, 0.96f),
-            nh * 0.45f);
+    dl->AddTriangleFilled(prism[0], prism[1], prism[2], detail::to_u32(th.accent, 0.85f));
+
+    // Right: 4 diverging color-coded stem lanes (Vocals, Drums, Bass, Harmony)
+    const ImVec4 lane_cols[4] = {th.accent, th.warning_gold, th.cta_green, th.accent_secondary};
+    const float  lane_y[4]    = {-0.46f, -0.15f, 0.16f, 0.47f};
+    const float  lane_w[4]    = {0.64f, 0.54f, 0.68f, 0.58f};
+    const float  lh           = std::max(2.8f, size * 0.072f);
+    for (int i = 0; i < 4; ++i) {
+        const float y  = center.y + r * lane_y[i];
+        const float x0 = center.x + r * 0.14f;
+        const float x1 = x0 + r * lane_w[i];
+        dl->AddLine(ImVec2(px + r * 0.10f, center.y), ImVec2(x0, y), detail::to_u32(lane_cols[i], 0.55f), 1.4f);
+        dl->AddRectFilled(ImVec2(x0, y - lh * 0.5f), ImVec2(x1, y + lh * 0.5f),
+                          detail::to_u32(lane_cols[i], 0.96f), lh * 0.48f);
     }
 }
 
@@ -190,7 +190,7 @@ inline bool draw_theme_picker_row(const DawThemePalette& candidate, bool selecte
                                    : detail::with_alpha(cur.bg_button_hover, 0.65f);
         dl->AddRectFilled(p0, p1, detail::to_u32(bg), 5.0f);
         if (selected) {
-            dl->AddRect(p0, p1, detail::to_u32(cur.accent, 0.80f), 5.0f, 0, 1.2f);
+            dl->AddRect(p0, p1, detail::to_u32(cur.accent, 0.80f), 5.0f, 1.2f);
         }
     }
 
@@ -215,4 +215,4 @@ inline bool draw_theme_picker_row(const DawThemePalette& candidate, bool selecte
     return clicked;
 }
 
-} // namespace midifier::daw_widgets
+} // namespace stem::daw_widgets

@@ -5,7 +5,7 @@
 #include <complex>
 #include <vector>
 
-namespace midifier {
+namespace stem {
 
 struct ComplexSpectrum {
     int n_bins   = 0; // n_fft / 2 + 1
@@ -23,17 +23,17 @@ std::vector<float> rectangular_window(int window_length);
 float compute_rms_db(const std::vector<float>& samples, float floor_db = -120.0f);
 float compute_rms_db(const StereoBuffer& buf, float floor_db = -120.0f);
 
-// 1D real STFT matching torch.stft(..., return_complex=True) and midifier_ref.dsp.stft_complex.
+// 1D real STFT matching torch.stft(..., return_complex=True).
 ComplexSpectrum stft_1d(
     const std::vector<float>& signal,
     int                       n_fft,
     int                       hop_length,
     const std::vector<float>& window,
-    bool                      normalized = false,
-    bool                      center     = true,
+    bool                      normalized  = false,
+    bool                      center      = true,
     bool                      reflect_pad = true);
 
-// 1D overlap-add iSTFT matching torch.istft and midifier_ref.dsp.istft_complex.
+// 1D overlap-add iSTFT matching torch.istft.
 std::vector<float> istft_1d(
     const ComplexSpectrum&    spec,
     int                       n_fft,
@@ -58,33 +58,60 @@ std::vector<float> beat_this_log_mel(
     const std::vector<float>& mel_fb,
     int&                      out_frames);
 
-// Logarithmic filterbank (~84 bins x 1025) matching ADTOF-pytorch.
-std::vector<float> madmom_log_filterbank(
-    int   sr               = 44100,
-    int   n_fft            = 2048,
-    int   bands_per_octave = 12,
-    float fmin             = 20.0f,
-    float fmax             = 20000.0f,
-    int*  out_n_bands      = nullptr);
+// ============================================================================
+// Studio 3-Band Biquad EQ & Transparent Soft-Limiter (Real-Time + Offline)
+// ============================================================================
 
-// Compute [T, n_bands] 100-fps logarithmic spectrogram matching ADTOF-pytorch.
-std::vector<float> adtof_log_spec(
-    const std::vector<float>& mono_audio,
-    int                       sr,
-    const std::vector<float>& log_fb,
-    int                       n_bands,
-    int&                      out_frames);
+struct BiquadCoeffs {
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+    float a1 = 0.0f, a2 = 0.0f;
+};
 
-// Measure local fundamental + 2nd-harmonic energy (dB) around a MIDI pitch & onset time.
-float narrowband_pitch_energy_db(
-    const std::vector<float>& spec_mag,
-    int                       n_bins,
-    int                       n_frames,
-    int                       sr,
-    int                       n_fft,
-    int                       hop_length,
-    int                       midi_pitch,
-    double                    onset_sec,
-    double                    window_sec = 0.08);
+struct StereoBiquad {
+    BiquadCoeffs c;
+    float z1_l = 0.0f, z2_l = 0.0f;
+    float z1_r = 0.0f, z2_r = 0.0f;
 
-} // namespace midifier
+    void reset() { z1_l = z2_l = z1_r = z2_r = 0.0f; }
+
+    inline void process(float& l, float& r) {
+        const float yl = c.b0 * l + z1_l;
+        z1_l = c.b1 * l - c.a1 * yl + z2_l;
+        z2_l = c.b2 * l - c.a2 * yl;
+        l    = yl;
+
+        const float yr = c.b0 * r + z1_r;
+        z1_r = c.b1 * r - c.a1 * yr + z2_r;
+        z2_r = c.b2 * r - c.a2 * yr;
+        r    = yr;
+    }
+};
+
+struct StereoEq3Band {
+    StereoBiquad low;
+    StereoBiquad mid;
+    StereoBiquad high;
+    bool         active = false;
+
+    void configure(float sample_rate, const StemEqState& st);
+    void reset() { low.reset(); mid.reset(); high.reset(); }
+
+    inline void process_sample(float& l, float& r) {
+        if (!active) return;
+        low.process(l, r);
+        mid.process(l, r);
+        high.process(l, r);
+    }
+};
+
+// Transparent soft-clip brickwall limiter: 100% linear below 0.85 (-1.4 dBFS), smooth tanh knee up to 0.985.
+inline float soft_limit_sample(float x) {
+    constexpr float kThresh = 0.85f;
+    constexpr float kHead   = 0.135f; // max asymptotic = 0.85 + 0.135 = 0.985
+    const float ax = std::abs(x);
+    if (ax <= kThresh) return x;
+    const float sign = (x >= 0.0f) ? 1.0f : -1.0f;
+    return sign * (kThresh + kHead * std::tanh((ax - kThresh) / kHead));
+}
+
+} // namespace stem

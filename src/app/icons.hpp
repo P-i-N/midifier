@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <cmath>
 
-namespace midifier::ui_icons {
+namespace stem::ui_icons {
 
 enum class Icon {
     FolderOpen,
@@ -50,16 +50,16 @@ inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, Im
 
     switch (icon) {
         case Icon::FolderOpen: {
-            dl->AddRect(ImVec2(x - r * 0.85f, y - r * 0.40f), ImVec2(x + r * 0.85f, y + r * 0.68f), col, 1.8f, 0, t);
+            dl->AddRect(ImVec2(x - r * 0.85f, y - r * 0.40f), ImVec2(x + r * 0.85f, y + r * 0.68f), col, 1.8f, t);
             dl->AddLine(ImVec2(x - r * 0.85f, y - r * 0.40f), ImVec2(x - r * 0.85f, y - r * 0.68f), col, t);
             dl->AddLine(ImVec2(x - r * 0.85f, y - r * 0.68f), ImVec2(x - r * 0.12f, y - r * 0.68f), col, t);
             dl->AddLine(ImVec2(x - r * 0.12f, y - r * 0.68f), ImVec2(x + r * 0.08f, y - r * 0.40f), col, t);
             break;
         }
         case Icon::Save: {
-            dl->AddRect(ImVec2(x - r * 0.72f, y - r * 0.75f), ImVec2(x + r * 0.72f, y + r * 0.75f), col, 1.5f, 0, t);
+            dl->AddRect(ImVec2(x - r * 0.72f, y - r * 0.75f), ImVec2(x + r * 0.72f, y + r * 0.75f), col, 1.5f, t);
             dl->AddRectFilled(ImVec2(x - r * 0.42f, y - r * 0.75f), ImVec2(x + r * 0.32f, y - r * 0.18f), col, 1.0f);
-            dl->AddRect(ImVec2(x - r * 0.45f, y + r * 0.10f), ImVec2(x + r * 0.45f, y + r * 0.72f), col, 1.0f, 0, t * 0.85f);
+            dl->AddRect(ImVec2(x - r * 0.45f, y + r * 0.10f), ImVec2(x + r * 0.45f, y + r * 0.72f), col, 1.0f, t * 0.85f);
             break;
         }
         case Icon::ExportMidi: {
@@ -99,7 +99,7 @@ inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, Im
             break;
         }
         case Icon::Loop: {
-            dl->AddRect(ImVec2(x - r * 0.72f, y - r * 0.45f), ImVec2(x + r * 0.72f, y + r * 0.45f), col, r * 0.35f, 0, t);
+            dl->AddRect(ImVec2(x - r * 0.72f, y - r * 0.45f), ImVec2(x + r * 0.72f, y + r * 0.45f), col, r * 0.35f, t);
             dl->AddTriangleFilled(
                 ImVec2(x + r * 0.15f, y - r * 0.78f),
                 ImVec2(x + r * 0.58f, y - r * 0.45f),
@@ -175,7 +175,7 @@ inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, Im
             break;
         }
         case Icon::PianoKeys: {
-            dl->AddRect(ImVec2(x - r * 0.80f, y - r * 0.62f), ImVec2(x + r * 0.80f, y + r * 0.62f), col, 1.5f, 0, t);
+            dl->AddRect(ImVec2(x - r * 0.80f, y - r * 0.62f), ImVec2(x + r * 0.80f, y + r * 0.62f), col, 1.5f, t);
             dl->AddLine(ImVec2(x - r * 0.26f, y - r * 0.62f), ImVec2(x - r * 0.26f, y + r * 0.62f), col, t * 0.7f);
             dl->AddLine(ImVec2(x + r * 0.26f, y - r * 0.62f), ImVec2(x + r * 0.26f, y + r * 0.62f), col, t * 0.7f);
             dl->AddRectFilled(ImVec2(x - r * 0.46f, y - r * 0.62f), ImVec2(x - r * 0.08f, y + r * 0.05f), col);
@@ -254,7 +254,7 @@ inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, Im
         case Icon::Trash: {
             dl->AddLine(ImVec2(x - r * 0.68f, y - r * 0.45f), ImVec2(x + r * 0.68f, y - r * 0.45f), col, t);
             dl->AddLine(ImVec2(x - r * 0.24f, y - r * 0.68f), ImVec2(x + r * 0.24f, y - r * 0.68f), col, t);
-            dl->AddRect(ImVec2(x - r * 0.48f, y - r * 0.45f), ImVec2(x + r * 0.48f, y + r * 0.70f), col, 1.2f, 0, t);
+            dl->AddRect(ImVec2(x - r * 0.48f, y - r * 0.45f), ImVec2(x + r * 0.48f, y + r * 0.70f), col, 1.2f, t);
             dl->AddLine(ImVec2(x - r * 0.16f, y - r * 0.20f), ImVec2(x - r * 0.16f, y + r * 0.46f), col, t * 0.8f);
             dl->AddLine(ImVec2(x + r * 0.16f, y - r * 0.20f), ImVec2(x + r * 0.16f, y + r * 0.46f), col, t * 0.8f);
             break;
@@ -386,4 +386,4 @@ inline bool icon_text_button(
     return clicked;
 }
 
-} // namespace midifier::ui_icons
+} // namespace stem::ui_icons

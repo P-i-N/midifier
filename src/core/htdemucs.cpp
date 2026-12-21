@@ -11,7 +11,7 @@
 #include <stdexcept>
 #include <thread>
 
-namespace midifier {
+namespace stem {
 
 namespace {
 
@@ -737,4 +737,4 @@ std::array<StereoBuffer, kNumStems> HTDemucsSeparator::separate(const StereoBuff
     return result;
 }
 
-} // namespace midifier
+} // namespace stem
