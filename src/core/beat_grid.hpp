@@ -8,6 +8,22 @@
 namespace stem {
 
 // DBN-free beat & downbeat peak picking matching CPJKU/beat_this (ISMIR 2024).
+struct PickedBeats {
+    std::vector<double> beats_sec;
+    std::vector<float>  beat_probs;
+    std::vector<double> downbeats_sec;
+    std::vector<float>  downbeat_probs;
+};
+
+PickedBeats pick_beats_and_downbeats_scored(
+    const std::vector<float>& beat_logits,
+    const std::vector<float>& downbeat_logits,
+    double                    fps                 = 50.0,
+    double                    beat_threshold      = 0.5,
+    double                    downbeat_threshold  = 0.5,
+    int                       neighborhood_frames = 7,
+    bool                      from_probabilities  = false);
+
 std::pair<std::vector<double>, std::vector<double>> pick_beats_and_downbeats(
     const std::vector<float>& beat_logits,
     const std::vector<float>& downbeat_logits,
@@ -23,6 +39,19 @@ BeatGrid build_tempo_grid(
     double                     duration_sec,
     bool                       dynamic_tempo = true,
     double                     fallback_bpm  = 120.0);
+
+// Confidence- and silence-aware tempo grid builder (handles initial silence,
+// half-bar echoes, live-band tempo drift, partial transition bars, and half-time bridges).
+BeatGrid build_tempo_grid(
+    const std::vector<double>& beats_sec,
+    const std::vector<float>&  beat_probs,
+    const std::vector<double>& downbeats_sec,
+    const std::vector<float>&  downbeat_probs,
+    double                     duration_sec,
+    bool                       dynamic_tempo  = true,
+    double                     fallback_bpm   = 120.0,
+    const std::vector<float>*  rms_db_50fps   = nullptr,
+    double                     rms_fps        = 50.0);
 
 BeatGrid rebuild_grid_metadata(
     BeatGrid grid,

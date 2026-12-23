@@ -16,6 +16,12 @@ struct ma_device;
 
 namespace stem {
 
+enum class NoteAuditionMode : int {
+    Off           = 0,
+    SustainMiddle = 1, // Pitch drag: phase-aligned crossfade loop in the middle of the note
+    LoopWholeNote = 2, // Stretch drag: repeatedly play whole note/group at live stretch ratio
+};
+
 class AudioEngine {
 public:
     explicit AudioEngine(int sample_rate = 44100);
@@ -34,8 +40,32 @@ public:
     void load_session(const StemSession& session);
     // Load raw source audio mix for Stage 1 Beat & Warp preview.
     void load_source_audio(const StereoBuffer& source_audio, const BeatGrid& beat_grid);
-    // Fast (< 0.1 ms) hot-swap of a single pitch-edited stem buffer (from Melodyne / Auto-Tune).
+    // Fast (< 0.1 ms) hot-swap of pitch-edited stem buffers (all 12 or zero-copy single stem!).
     void update_pitch_edited_stems(const std::array<StereoBuffer, kNumStems>& edited);
+    void update_pitch_edited_stem(StemKind stem, const StereoBuffer& edited_buf);
+    void update_pitch_edited_stem_shared(StemKind stem, std::shared_ptr<const StereoBuffer> edited_sp);
+
+    // Real-time Melodyne-style drag audition preview (runs lock-free on audio thread with zero glitches!):
+    // - SustainMiddle: bakes a phase-aligned crossfade middle loop so dragging pitch up/down sounds like one
+    //   continuous sustained vocal note shifting smoothly in real time.
+    // - LoopWholeNote: repeatedly plays the whole note/group at live `stretch_ratio` with a crisp 150ms gap
+    //   between repeats so shrinking/expanding duration is immediately audible.
+    void start_note_audition(
+        NoteAuditionMode    mode,
+        const StereoBuffer& clip,
+        float               f0_hz,
+        float               pitch_shift_semi,
+        float               formant_shift_semi,
+        bool                preserve_formants,
+        float               stretch_ratio = 1.0f,
+        float               gain          = 1.0f);
+    void update_note_audition(
+        float pitch_shift_semi,
+        float formant_shift_semi,
+        float stretch_ratio,
+        float gain);
+    void stop_note_audition();
+    bool is_note_audition_active() const { return audition_active_.load(std::memory_order_acquire); }
     // Fast (< 0.05 ms) live update of per-stem Duck/Fade regions.
     void update_duck_regions(const std::array<std::vector<DuckRegion>, kNumStems>& regions);
     // Fast (< 0.05 ms) update of beat/downbeat click marks for metronome & count-in.
@@ -108,12 +138,14 @@ private:
         bool     is_downbeat = false;
     };
 
-    using StemsAudioArray = std::array<StereoBuffer, kNumStems>;
-    using DuckRegionsArray = std::array<std::vector<DuckRegion>, kNumStems>;
-    using ClickMarksVec   = std::vector<ClickMark>;
+    using StemsAudioArray   = std::array<StereoBuffer, kNumStems>;
+    using PitchStemPtrArray = std::array<std::shared_ptr<const StereoBuffer>, kNumStems>;
+    using DuckRegionsArray  = std::array<std::vector<DuckRegion>, kNumStems>;
+    using ClickMarksVec     = std::vector<ClickMark>;
 
     void garbage_collect_retired_on_ui_thread();
     void mix_source_block_on_audio_thread(float* out_l, float* out_r, uint32_t count);
+    void render_note_audition_on_audio_thread(float* out_l, float* out_r, uint32_t count);
 
     int         sample_rate_ = 44100;
     std::string last_device_error_;
@@ -159,7 +191,7 @@ private:
     std::mutex                                          handoff_mutex_;
     std::shared_ptr<const StereoBuffer>                 staged_source_;
     std::shared_ptr<const StemsAudioArray>              staged_stems_;
-    std::shared_ptr<const StemsAudioArray>              staged_pitch_stems_;
+    PitchStemPtrArray                                   staged_pitch_stems_{};
     std::shared_ptr<const DuckRegionsArray>             staged_ducks_;
     std::shared_ptr<const ClickMarksVec>                staged_clicks_;
     std::atomic<uint64_t>                               staged_version_{0};
@@ -172,11 +204,38 @@ private:
     // Audio-thread local state
     std::shared_ptr<const StereoBuffer>     active_source_;
     std::shared_ptr<const StemsAudioArray>  active_stems_;
-    std::shared_ptr<const StemsAudioArray>  active_pitch_stems_;
+    PitchStemPtrArray                       active_pitch_stems_{};
     std::shared_ptr<const DuckRegionsArray> active_ducks_;
     std::shared_ptr<const ClickMarksVec>    active_clicks_;
     uint64_t                                active_version_  = 0;
     uint64_t                                active_seek_gen_ = 0;
+
+    // Real-time Melodyne drag audition state (lock-free atomic params + try_lock clip handoff)
+    std::mutex                          audition_mutex_;
+    std::shared_ptr<const StereoBuffer> staged_audition_clip_;
+    std::shared_ptr<const StereoBuffer> active_audition_clip_;
+    std::atomic<uint64_t>               staged_audition_gen_{0};
+    uint64_t                            active_audition_gen_     = 0;
+    std::atomic<bool>                   audition_active_{false};
+    std::atomic<int>                    audition_mode_{0};
+    std::atomic<float>                  audition_shift_semi_{0.0f};
+    std::atomic<float>                  audition_formant_semi_{0.0f};
+    std::atomic<bool>                   audition_preserve_fmt_{true};
+    std::atomic<float>                  audition_f0_hz_{220.0f};
+    std::atomic<float>                  audition_stretch_ratio_{1.0f};
+    std::atomic<float>                  audition_gain_{1.0f};
+
+    // Audio-thread local audition playback state
+    size_t             aud_loop_pos_       = 0;
+    double             aud_in_accum_       = 0.0;
+    int                aud_gap_rem_        = 0;
+    float              aud_env_            = 0.0f;
+    float              aud_last_shift_     = 999.0f;
+    float              aud_last_fmt_       = 999.0f;
+    float              aud_last_f0_        = -1.0f;
+    bool               aud_last_pfmt_      = true;
+    std::vector<float> aud_in_l_;
+    std::vector<float> aud_in_r_;
 
     std::array<StereoEq3Band, kNumStems> eq_filters_;
     std::array<StemEqState, kNumStems>   cached_eq_state_{};

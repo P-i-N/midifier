@@ -458,8 +458,28 @@ BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo, con
         }
     }
 
-    auto [beats_s, downbeats_s] = pick_beats_and_downbeats(full_beat, full_down, 50.0);
-    return build_tempo_grid(beats_s, downbeats_s, mix.duration_sec(), dynamic_tempo);
+    // Compute 50-fps RMS dB envelope so dead-silence intro/outro border artifacts are ignored
+    std::vector<float> rms_db_50fps(static_cast<size_t>(total_frames), -120.0f);
+    const int rms_hop = std::max(1, mix.sample_rate / 50);
+    for (int f = 0; f < total_frames; ++f) {
+        const size_t i0 = static_cast<size_t>(f) * static_cast<size_t>(rms_hop);
+        if (i0 >= mono.size()) break;
+        const size_t i1 = std::min(mono.size(), i0 + static_cast<size_t>(rms_hop));
+        double sq = 0.0;
+        for (size_t i = i0; i < i1; ++i) {
+            const double v = static_cast<double>(mono[i]);
+            sq += v * v;
+        }
+        const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, i1 - i0)));
+        rms_db_50fps[static_cast<size_t>(f)] = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -120.0f;
+    }
+
+    const auto picked = pick_beats_and_downbeats_scored(full_beat, full_down, 50.0);
+    return build_tempo_grid(
+        picked.beats_sec, picked.beat_probs,
+        picked.downbeats_sec, picked.downbeat_probs,
+        mix.duration_sec(), dynamic_tempo, 120.0,
+        &rms_db_50fps, 50.0);
 }
 
 // ============================================================================

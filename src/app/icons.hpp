@@ -40,6 +40,7 @@ enum class Icon {
     ChevronRight,
     Close,
     Palette,
+    YouTube,
 };
 
 inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, ImU32 col) {
@@ -308,6 +309,17 @@ inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, Im
             dl->AddCircleFilled(ImVec2(x - r * 0.28f, y - r * 0.24f), r * 0.17f, col);
             dl->AddCircleFilled(ImVec2(x + r * 0.28f, y - r * 0.22f), r * 0.17f, col);
             dl->AddCircleFilled(ImVec2(x - r * 0.04f, y + r * 0.30f), r * 0.17f, col);
+            break;
+        }
+        case Icon::YouTube: {
+            // Crisp rounded video screen with centered play triangle
+            dl->AddRect(ImVec2(x - r * 0.88f, y - r * 0.62f), ImVec2(x + r * 0.88f, y + r * 0.62f),
+                        col, r * 0.30f, 0, t);
+            dl->AddTriangleFilled(
+                ImVec2(x - r * 0.22f, y - r * 0.32f),
+                ImVec2(x + r * 0.38f, y),
+                ImVec2(x - r * 0.22f, y + r * 0.32f),
+                col);
             break;
         }
     }

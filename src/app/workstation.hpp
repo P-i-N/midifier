@@ -3,8 +3,11 @@
 #include "app/audio_engine.hpp"
 #include "app/command_history.hpp"
 #include "app/theme.hpp"
+#include "core/harmony.hpp"
 #include "core/pipeline.hpp"
+#include "core/pitch_synth.hpp"
 #include "core/project.hpp"
+#include "core/youtube_dl.hpp"
 
 #include "imgui.h"
 
@@ -31,6 +34,14 @@ enum class TimelineTool : int {
 enum class PitchEditorTool : int {
     Select = 0,
     Split  = 1,
+};
+
+enum class SnapGridDiv : int {
+    Off         = 0,
+    Bar         = 1,
+    Beat        = 2,
+    HalfBeat    = 3,
+    QuarterBeat = 4,
 };
 
 struct WaveformEnvelope {
@@ -81,13 +92,27 @@ public:
 
     void set_spectrogram_hooks(SpectrogramTextureHooks hooks);
     void set_dialog_hooks(NativeDialogHooks hooks) { dialog_hooks_ = std::move(hooks); }
+    void set_window_state_provider(std::function<AppWindowState()> provider) {
+        window_state_provider_ = std::move(provider);
+    }
 
-    void set_project(StemProject project, const std::filesystem::path& project_path = {});
+    // Persistent last-state & crash-resilient autosave (opt-in so headless tests stay isolated)
+    void enable_state_persistence(const std::filesystem::path& state_dir = {});
+    bool restore_last_state(bool restore_session = true);
+    void save_last_state(const AppWindowState* window_override = nullptr, bool wait_for_cache = true);
+
+    void set_project(
+        StemProject                  project,
+        const std::filesystem::path& project_path      = {},
+        bool                         preserve_viewport = false);
 
     // Asynchronous GPU & DSP pipeline actions
     void start_open_audio_async(const std::filesystem::path& audio_path);
+    void start_youtube_download_async(const std::string& raw_url);
     void start_separate_stems_async();
     void start_tempo_warp_async(bool enable, double target_bpm);
+    void refresh_yt_dlp_status(const std::filesystem::path& explicit_path = {});
+    const YtDlpStatus& yt_dlp_status() const { return yt_dlp_status_; }
     void cancel_active_job();
     void shutdown_gracefully();
     bool is_busy() const { return worker_busy_.load(std::memory_order_acquire); }
@@ -123,8 +148,16 @@ private:
     void ensure_pipeline_initialized_on_worker();
     void record_worker_progress(const PipelineProgressUpdate& upd);
     void rebuild_waveform_envelopes();
+    void rebuild_stem_waveform_envelope(StemKind stem, double dirty_t0_sec = -1.0, double dirty_t1_sec = -1.0);
     void rebuild_selected_spectrogram();
     void release_spectrogram_texture();
+
+    // Fast incremental dirty-region patch (< 5 ms) & non-blocking background multi-threaded global pitch synthesis
+    void apply_pitch_dirty_region(StemKind stem, double dirty_t0_sec, double dirty_t1_sec);
+    void schedule_async_pitch_render(StemKind stem, bool immediate = false);
+    void poll_async_pitch_render();
+    void cancel_and_join_pitch_render();
+    void flush_pending_pitch_render();
 
     void format_musical_time(double time_sec, char* out_buf, size_t out_cap) const;
 
@@ -139,13 +172,24 @@ private:
     void render_tab_spectrogram(float height);
     void render_tab_export(float height);
     void render_path_modal_popups();
+    void render_youtube_download_modal();
     void render_gpu_progress_overlay();
     void handle_global_shortcuts();
 
     void              sync_audio_to_view_stage();
+    void              sync_ui_state_to_project();
+    void              apply_ui_state_from_project(const ProjectUiState& ui_state);
+    void              schedule_audio_cache_sync();
+    void              wait_for_audio_cache_writer();
+    void              maybe_autosave_last_state();
+    LastSessionState  build_last_session_state(const AppWindowState* window_override) const;
     BeatSetupSnapshot capture_beat_snapshot() const;
     void              record_beat_edit(const std::string& label, const BeatSetupSnapshot& before);
     void              apply_undo_redo_sync();
+    bool              is_any_timeline_drag_active() const;
+    double            snap_time_to_grid(double t_sec, const BeatGrid& bg, double max_dur, bool bypass = false) const;
+    void              zoom_active_timeline(float factor);
+    void              fit_active_timeline();
 
     AudioEngine&          audio_;
     std::filesystem::path models_dir_;
@@ -178,6 +222,9 @@ private:
     BeatDragTarget    beat_drag_target_       = BeatDragTarget::None;
     size_t            beat_drag_index_        = 0;
     int               shadow_drag_bar_offset_ = 0;
+    float             beat_drag_start_mx_     = 0.0f;
+    double            beat_drag_orig_time_    = 0.0;
+    bool              beat_drag_moved_        = false;
     BeatSetupSnapshot beat_drag_before_;
     BeatSetupSnapshot bpm_drag_before_;
     bool              bpm_drag_active_        = false;
@@ -190,11 +237,16 @@ private:
     float             beat_view_scroll_s_     = 0.0f;
     bool              snap_scroll_to_playhead_= false;
 
-    // Stage 2: Loop markers & Duck/Fade painting
-    enum class LoopDragTarget { None, LoopStart, LoopEnd };
+    // Stage 2: Loop markers, Beat-Grid Snap & Duck/Fade painting
+    enum class LoopDragTarget { None, LoopStart, LoopEnd, LoopMove };
     LoopDragTarget loop_drag_target_   = LoopDragTarget::None;
+    float          loop_drag_start_mx_ = 0.0f;
+    double         loop_drag_orig_t0_  = 0.0;
+    double         loop_drag_orig_t1_  = 0.0;
+    bool           loop_drag_moved_    = false;
     double         loop_ctx_time_s_    = 0.0;
     TimelineTool   timeline_tool_      = TimelineTool::Seek;
+    SnapGridDiv    snap_grid_div_      = SnapGridDiv::Beat;
     float          duck_paint_gain_db_ = -96.0f; // Default: full mute (can dial to -18 dB for vocal guide)
     float          duck_paint_fade_ms_ = 35.0f;
     bool           duck_dragging_      = false;
@@ -207,19 +259,69 @@ private:
     bool           need_zoom_to_fit_   = true;
     bool           quit_requested_     = false;
 
-    // M3: Melodyne Visual Pitch Editor interactive state
+    // Shared Stage 2 exact horizontal alignment geometry (Top Tracks <-> Bottom Pitch Editor / Spectrogram)
+    static constexpr float kStudioHeaderW = 264.0f;
+    float          studio_timeline_x0_    = 0.0f;
+    float          studio_timeline_w_     = 600.0f;
+    std::string    spec_hover_readout_    = "Hover spectrogram for pitch & Hz";
+    int                  chord_voicing_mode_    = 0;  // 0=Auto (Piano+Guitar), 1=Piano, 2=Guitar, 3=Compact Text
+    int                  chord_edit_idx_        = -1; // Shared chord index for right-click chord editor popup
+    GuitarCapoSuggestion cached_capo_sugg_;
+    int                  cached_capo_tr_        = 999;
+    size_t               cached_capo_chords_n_  = 0;
+    int                  cached_capo_key_pc_    = -1;
+    int                  cached_capo_key_mode_  = -1;
+    int                  cached_capo_tuning_    = -1;
+    bool                 capo_sugg_dirty_       = true;
+
+    // M3: Melodyne Visual Pitch Editor interactive state (single + box multiselect + group pitch/stretch)
     PitchEditorTool pitch_tool_              = PitchEditorTool::Select;
     int             selected_blob_id_        = -1;
+    std::set<int>   selected_blob_ids_;
     float           pitch_view_center_midi_  = 64.0f;
     float           pitch_row_height_px_     = 14.0f;
     int             pitch_last_fitted_stem_  = -1;
     enum class BlobDragMode { None, MovePitch, ResizeLeft, ResizeRight };
     BlobDragMode    blob_drag_mode_          = BlobDragMode::None;
     int             blob_drag_id_            = -1;
+    float           blob_drag_start_x_       = 0.0f;
     float           blob_drag_start_y_       = 0.0f;
+    bool            blob_drag_moved_         = false;
     float           blob_drag_orig_semi_     = 60.0f;
+    float           blob_drag_anchor_det_    = 60.0f;
+    float           blob_drag_anchor_fmt_    = 0.0f;
+    float           blob_drag_anchor_gain_db_= 0.0f;
     double          blob_drag_orig_edge_     = 0.0;
+    double          blob_drag_grp_t0_        = 0.0;
+    double          blob_drag_grp_t1_        = 0.0;
+    double          blob_drag_orig_src_t0_   = 0.0;
+    double          blob_drag_orig_src_t1_   = 0.0;
+    bool            blob_audition_started_     = false;
+    bool            blob_audition_uses_edited_ = false;
     StemPitchTrack  blob_drag_before_track_;
+    bool            blob_box_selecting_      = false;
+    bool            blob_box_moved_          = false;
+    ImVec2          blob_box_start_{0.0f, 0.0f};
+    ImVec2          blob_box_end_{0.0f, 0.0f};
+
+    // Cached O(N+B) pitch edit curve & background multi-threaded pitch re-synthesis state
+    PitchEditCurve                        cached_pitch_curve_;
+    int                                   cached_pitch_curve_stem_ = -1;
+    bool                                  pitch_curve_dirty_       = true;
+    std::thread                           pitch_render_thread_;
+    std::atomic<bool>                     pitch_render_busy_{false};
+    std::atomic<bool>                     pitch_render_cancel_{false};
+    uint64_t                              pitch_render_gen_        = 0;
+    bool                                  pitch_render_pending_    = false;
+    StemKind                              pitch_render_pending_stem_ = StemKind::Vocals;
+    std::chrono::steady_clock::time_point pitch_render_due_tp_{};
+    std::mutex                            pitch_render_mutex_;
+    struct CompletedPitchRender {
+        StemKind     stem = StemKind::Vocals;
+        uint64_t     gen  = 0;
+        StereoBuffer audio;
+    };
+    std::optional<CompletedPitchRender>   pitch_render_completed_;
 
     // Separation & Export UI settings
     int            separator_model_mode_  = 0; // 0=HTDemucs 6s, 1=Hybrid, 2=DeFormer 12s, 3=RoFormer Karaoke, 4=RoFormer+HTDemucs
@@ -238,6 +340,14 @@ private:
     PathPopupMode          popup_mode_      = PathPopupMode::None;
     bool                   open_popup_next_ = false;
     std::array<char, 1024> path_input_buf_{};
+
+    // YouTube Download (yt-dlp) availability & modal dialog state
+    YtDlpStatus                           yt_dlp_status_;
+    std::chrono::steady_clock::time_point last_yt_dlp_probe_tp_{};
+    bool                                  open_youtube_modal_next_ = false;
+    bool                                  yt_focus_input_next_     = false;
+    std::array<char, 1024>                yt_url_buf_{};
+    std::string                           yt_modal_error_;
 
     // Background GPU / DSP worker thread & telemetry
     std::unique_ptr<StemPipeline>         pipeline_;
@@ -265,6 +375,18 @@ private:
     };
     std::mutex                        ext_queue_mutex_;
     std::vector<QueuedExternalAction> ext_queue_;
+
+    // Persistent last-state & async audio cache writer
+    bool                                  state_persistence_enabled_ = false;
+    std::filesystem::path                 state_dir_;
+    std::function<AppWindowState()>       window_state_provider_;
+    std::string                           audio_cache_id_;
+    std::string                           audio_cache_written_id_;
+    uint64_t                              audio_cache_seq_           = 0;
+    mutable std::mutex                    cache_mutex_;
+    std::thread                           cache_writer_thread_;
+    std::string                           last_saved_state_json_;
+    std::chrono::steady_clock::time_point last_autosave_tp_{};
 
     std::string status_msg_ = "Open or drop an audio file to measure BPM, separate stems & edit pitch.";
 };

@@ -212,6 +212,16 @@ void StemSession::rerender_pitch_stem(StemKind stem) {
     pitch_edited_stems[idx] = synthesize_pitch_edited_stem(src, pitch_tracks[idx], harmony);
 }
 
+void StemSession::patch_pitch_stem(StemKind stem, double dirty_t0_sec, double dirty_t1_sec) {
+    const size_t idx = static_cast<size_t>(stem);
+    const auto& src  = active_stems()[idx];
+    if (src.empty() || !pitch_tracks[idx].has_active_edits()) {
+        pitch_edited_stems[idx] = {};
+        return;
+    }
+    patch_pitch_edited_stem(src, pitch_edited_stems[idx], pitch_tracks[idx], harmony, dirty_t0_sec, dirty_t1_sec);
+}
+
 void StemSession::export_mixdown(
     const std::filesystem::path& output_path,
     ExportPreset                 preset,
@@ -720,9 +730,12 @@ StemSession StemPipeline::analyze_audio_file(
     session.timings_sec["analyze_total"] = elapsed_sec(t_total);
 
     char done_msg[192];
-    std::snprintf(done_msg, sizeof(done_msg), "Detected %.2f BPM (%d/%d) — %zu bars in %.2fs",
+    std::snprintf(done_msg, sizeof(done_msg), "Detected %.2f BPM (%d/%d) — %zu bars (%zu %s) in %.2fs",
                   session.beat_grid.median_bpm, session.beat_grid.beats_per_bar, session.beat_grid.beat_unit,
-                  session.beat_grid.downbeats_sec.size(), beat_s);
+                  session.beat_grid.downbeats_sec.size(),
+                  session.beat_grid.bar_pivots.size(),
+                  session.beat_grid.bar_pivots.size() == 1 ? "pivot" : "pivots",
+                  beat_s);
     report(1.0f, 1.0f, 5, "Beat Grid Ready", done_msg, true);
     return session;
 }

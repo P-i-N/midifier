@@ -100,6 +100,7 @@ struct StemSession {
     // M3: Run pYIN + Viterbi pitch analysis on a stem and/or re-synthesize edited Melodyne/Auto-Tune audio.
     void analyze_pitch_for_stem(StemKind stem);
     void rerender_pitch_stem(StemKind stem);
+    void patch_pitch_stem(StemKind stem, double dirty_t0_sec, double dirty_t1_sec);
 
     // Export mixdown (Custom, Karaoke, Acapella, Minus-One presets) in WAV 16/24/32F or FLAC 16/24.
     void export_mixdown(

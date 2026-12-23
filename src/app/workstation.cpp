@@ -137,6 +137,96 @@ void draw_diagonal_hatch(ImDrawList* dl, ImVec2 r_min, ImVec2 r_max, ImU32 line_
     dl->PopClipRect();
 }
 
+void draw_guitar_chord_diagram(
+    ImDrawList*                       dl,
+    ImVec2                            f0,
+    float                             fw,
+    float                             fh,
+    const std::array<int, 6>&         frets,
+    const DawThemePalette&            th,
+    bool                              compact,
+    bool                              has_capo = false,
+    const std::array<const char*, 6>* str_names = nullptr) {
+    if (fw < 26.0f || fh < 22.0f) return;
+    int min_f = 99, max_f = 0;
+    for (int f : frets) {
+        if (f > 0) { min_f = std::min(min_f, f); max_f = std::max(max_f, f); }
+    }
+    const int base_f  = (max_f <= 4 || min_f == 99) ? 1 : min_f;
+    const float pad_x = compact ? 5.0f : 12.0f;
+
+    dl->AddRectFilled(f0, ImVec2(f0.x + fw, f0.y + fh), detail::to_u32(th.bg_canvas), compact ? 2.5f : 4.0f);
+    // Nut / Capo top bar (highlighted in warning_gold when Capo is applied on open/1st-position shapes!)
+    const ImVec4 nut_col = (base_f == 1 && has_capo) ? th.warning_gold : th.text_primary;
+    dl->AddLine(f0, ImVec2(f0.x + fw, f0.y), detail::to_u32(nut_col), base_f == 1 ? (compact ? 2.4f : 3.2f) : 1.0f);
+    for (int r = 1; r <= 4; ++r) {
+        const float y = f0.y + fh * (static_cast<float>(r) / 4.0f);
+        dl->AddLine(ImVec2(f0.x, y), ImVec2(f0.x + fw, y), detail::to_u32(th.border), 1.0f);
+    }
+    static constexpr std::array<const char*, 6> kDefaultStrNames = {"E","A","D","G","B","e"};
+    const auto& s_names = str_names ? *str_names : kDefaultStrNames;
+    const float dot_r = compact ? std::clamp(fw * 0.068f, 2.2f, 4.2f) : std::clamp(std::min(fw, fh) * 0.055f, 4.2f, 6.5f);
+    // Draw authentic rounded barre capsule when all inner strings are held on or above min_f with no open strings
+    bool has_open = false;
+    int barre_lo = 6, barre_hi = -1;
+    for (int s = 0; s < 6; ++s) {
+        const int f = frets[static_cast<size_t>(s)];
+        if (f == 0) has_open = true;
+        if (f > 0 && f == min_f) {
+            barre_lo = std::min(barre_lo, s);
+            barre_hi = std::max(barre_hi, s);
+        }
+    }
+    if (!has_open && min_f > 0 && min_f < 99 && barre_hi > barre_lo) {
+        bool valid_barre = true;
+        for (int s = barre_lo; s <= barre_hi; ++s) {
+            if (frets[static_cast<size_t>(s)] < min_f) { valid_barre = false; break; }
+        }
+        if (valid_barre) {
+            const float rel_b = static_cast<float>(min_f - base_f) + 0.5f;
+            if (rel_b >= 0.0f && rel_b <= 4.0f) {
+                const float x_lo = f0.x + pad_x + static_cast<float>(barre_lo) * ((fw - 2.0f * pad_x) / 5.0f);
+                const float x_hi = f0.x + pad_x + static_cast<float>(barre_hi) * ((fw - 2.0f * pad_x) / 5.0f);
+                const float yb   = f0.y + fh * (rel_b / 4.0f);
+                dl->AddRectFilled(ImVec2(x_lo - dot_r, yb - dot_r * 0.85f),
+                                  ImVec2(x_hi + dot_r, yb + dot_r * 0.85f),
+                                  detail::to_u32(th.accent, 0.92f), dot_r);
+            }
+        }
+    }
+    for (int s = 0; s < 6; ++s) {
+        const float x = f0.x + pad_x + static_cast<float>(s) * ((fw - 2.0f * pad_x) / 5.0f);
+        dl->AddLine(ImVec2(x, f0.y), ImVec2(x, f0.y + fh), detail::to_u32(th.text_secondary, 0.72f), 1.0f);
+        const int f = frets[static_cast<size_t>(s)];
+        if (f < 0) {
+            if (compact) {
+                dl->AddLine(ImVec2(x - 2.2f, f0.y - 6.5f), ImVec2(x + 2.2f, f0.y - 2.2f), detail::to_u32(th.danger), 1.2f);
+                dl->AddLine(ImVec2(x + 2.2f, f0.y - 6.5f), ImVec2(x - 2.2f, f0.y - 2.2f), detail::to_u32(th.danger), 1.2f);
+            } else {
+                dl->AddText(ImVec2(x - 3.5f, f0.y - 15.0f), detail::to_u32(th.danger), "x");
+            }
+        } else if (f == 0) {
+            dl->AddCircle(ImVec2(x, f0.y - (compact ? 4.5f : 7.0f)), compact ? 2.3f : 3.8f, detail::to_u32(th.cta_green), 12, 1.3f);
+        } else {
+            const float rel = static_cast<float>(f - base_f) + 0.5f;
+            if (rel >= 0.0f && rel <= 4.0f) {
+                const float y = f0.y + fh * (rel / 4.0f);
+                dl->AddCircleFilled(ImVec2(x, y), dot_r, detail::to_u32(th.accent), 14);
+            }
+        }
+        if (!compact) {
+            const char* sn = s_names[static_cast<size_t>(s)];
+            const float sw = ImGui::CalcTextSize(sn).x;
+            dl->AddText(ImVec2(x - sw * 0.5f, f0.y + fh + 2.0f), detail::to_u32(th.text_disabled), sn);
+        }
+    }
+    if (base_f > 1) {
+        char bf[12];
+        std::snprintf(bf, sizeof(bf), compact ? "%d" : "%dfr", base_f);
+        dl->AddText(ImVec2(f0.x + fw + (compact ? 2.0f : 5.0f), f0.y + 2.0f), detail::to_u32(th.warning_gold), bf);
+    }
+}
+
 } // namespace
 
 ImU32 stem_color_u32(StemKind stem, float alpha) {
@@ -169,7 +259,14 @@ WorkstationUI::WorkstationUI(
     : audio_(audio_engine),
       models_dir_(models_dir),
       vulkan_device_(vulkan_device),
-      force_cpu_(force_cpu) {}
+      force_cpu_(force_cpu) {
+    refresh_yt_dlp_status();
+}
+
+void WorkstationUI::refresh_yt_dlp_status(const std::filesystem::path& explicit_path) {
+    yt_dlp_status_        = detect_yt_dlp(explicit_path);
+    last_yt_dlp_probe_tp_ = std::chrono::steady_clock::now();
+}
 
 WorkstationUI::~WorkstationUI() {
     shutdown_gracefully();
@@ -199,11 +296,265 @@ void WorkstationUI::cancel_active_job() {
 }
 
 void WorkstationUI::shutdown_gracefully() {
+    audio_.stop_note_audition();
+    cancel_and_join_pitch_render();
     worker_cancel_requested_.store(true, std::memory_order_release);
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
     worker_busy_.store(false, std::memory_order_release);
+    wait_for_audio_cache_writer();
+}
+
+void WorkstationUI::enable_state_persistence(const std::filesystem::path& state_dir) {
+    state_dir_                 = state_dir.empty() ? default_app_state_dir() : state_dir;
+    state_persistence_enabled_ = !state_dir_.empty();
+    last_autosave_tp_          = std::chrono::steady_clock::now();
+}
+
+void WorkstationUI::sync_ui_state_to_project() {
+    auto& u = project_.ui;
+    u.view_stage             = has_session_ ? view_stage_ : WorkflowStage::Empty;
+    u.playhead_sec           = has_session_ ? std::max(0.0, audio_.position_seconds()) : 0.0;
+    u.metronome_enabled      = audio_.metronome_enabled();
+    u.follow_playhead        = follow_playhead_;
+    u.snap_grid_div          = static_cast<int>(snap_grid_div_);
+    u.snap_to_grid           = (snap_grid_div_ != SnapGridDiv::Off);
+    u.beat_view_px_per_sec   = beat_view_px_per_sec_;
+    u.beat_view_scroll_s     = beat_view_scroll_s_;
+    u.timeline_scroll_s      = timeline_scroll_s_;
+    u.selected_pivot_index   = selected_pivot_index_;
+    u.timeline_tool          = static_cast<int>(timeline_tool_);
+    u.duck_paint_gain_db     = duck_paint_gain_db_;
+    u.duck_paint_fade_ms     = duck_paint_fade_ms_;
+    u.pitch_tool             = static_cast<int>(pitch_tool_);
+    u.pitch_view_center_midi = pitch_view_center_midi_;
+    u.pitch_row_height_px    = pitch_row_height_px_;
+    u.separator_model_mode   = separator_model_mode_;
+    u.separation_speed_mode  = separation_speed_mode_;
+    u.auto_prune_silent      = auto_prune_silent_;
+    u.stem_decode_mask       = stem_decode_mask_;
+    u.export_preset          = static_cast<int>(export_preset_);
+    u.export_format          = static_cast<int>(export_format_);
+    u.export_include_silent  = export_include_silent_;
+    u.export_bake_fx         = export_bake_fx_;
+    u.save_embed_stems       = save_embed_stems_;
+}
+
+void WorkstationUI::apply_ui_state_from_project(const ProjectUiState& u) {
+    follow_playhead_        = u.follow_playhead;
+    snap_grid_div_          = static_cast<SnapGridDiv>(std::clamp(u.snap_grid_div, 0, 4));
+    beat_view_px_per_sec_   = std::clamp(u.beat_view_px_per_sec, 15.0f, 600.0f);
+    beat_view_scroll_s_     = std::max(0.0f, u.beat_view_scroll_s);
+    timeline_scroll_s_      = std::max(0.0f, u.timeline_scroll_s);
+    selected_pivot_index_   = std::max(0, u.selected_pivot_index);
+    timeline_tool_          = static_cast<TimelineTool>(std::clamp(u.timeline_tool, 0, 1));
+    duck_paint_gain_db_     = std::clamp(u.duck_paint_gain_db, -96.0f, 0.0f);
+    duck_paint_fade_ms_     = std::clamp(u.duck_paint_fade_ms, 2.0f, 500.0f);
+    pitch_tool_             = static_cast<PitchEditorTool>(std::clamp(u.pitch_tool, 0, 1));
+    pitch_view_center_midi_ = std::clamp(u.pitch_view_center_midi, 24.0f, 96.0f);
+    pitch_row_height_px_    = std::clamp(u.pitch_row_height_px, 9.0f, 28.0f);
+    separator_model_mode_   = std::clamp(u.separator_model_mode, 0, 4);
+    separation_speed_mode_  = std::clamp(u.separation_speed_mode, 0, 2);
+    auto_prune_silent_      = u.auto_prune_silent;
+    stem_decode_mask_       = u.stem_decode_mask ? u.stem_decode_mask : kStemMaskDefault10;
+    export_preset_          = static_cast<ExportPreset>(std::clamp(u.export_preset, 0, 7));
+    export_format_          = static_cast<ExportFormat>(std::clamp(u.export_format, 0, 4));
+    export_include_silent_  = u.export_include_silent;
+    export_bake_fx_         = u.export_bake_fx;
+    save_embed_stems_       = u.save_embed_stems;
+}
+
+void WorkstationUI::wait_for_audio_cache_writer() {
+    if (cache_writer_thread_.joinable()) {
+        cache_writer_thread_.join();
+    }
+}
+
+void WorkstationUI::schedule_audio_cache_sync() {
+    if (!state_persistence_enabled_ || !has_session_ || state_dir_.empty()) return;
+    wait_for_audio_cache_writer();
+
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    const std::string next_id =
+        std::to_string(now_ns) + "_" + std::to_string(++audio_cache_seq_);
+    audio_cache_id_ = next_id;
+
+    // Copy only the immutable raw audio buffers + pitch frames needed for cache write
+    StemSession snap;
+    snap.source_path          = project_.session.source_path;
+    snap.sample_rate          = project_.session.sample_rate;
+    const bool need_src_copy  = !project_.session.source_audio.empty() &&
+                                (snap.source_path.empty() || !std::filesystem::is_regular_file(snap.source_path));
+    if (need_src_copy) {
+        snap.source_audio = project_.session.source_audio;
+    }
+    snap.trimmed_source_audio = project_.session.trimmed_source_audio;
+    snap.stems_audio          = project_.session.stems_audio;
+    for (int i = 0; i < kNumStems; ++i) {
+        const size_t idx            = static_cast<size_t>(i);
+        snap.pitch_tracks[idx].analyzed = project_.session.pitch_tracks[idx].analyzed;
+        snap.pitch_tracks[idx].frames   = project_.session.pitch_tracks[idx].frames;
+    }
+
+    const auto dir = state_dir_;
+    cache_writer_thread_ = std::thread([this, dir, next_id, s = std::move(snap)]() {
+        try {
+            save_audio_cache(dir, next_id, s);
+            std::lock_guard<std::mutex> lk(cache_mutex_);
+            audio_cache_written_id_ = next_id;
+        } catch (...) {
+        }
+    });
+}
+
+LastSessionState WorkstationUI::build_last_session_state(const AppWindowState* window_override) const {
+    LastSessionState st;
+    st.has_session          = has_session_;
+    st.current_project_path = current_project_path_;
+    {
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        st.audio_cache_id = audio_cache_written_id_;
+    }
+    if (window_override) {
+        st.window = *window_override;
+    } else if (window_state_provider_) {
+        st.window = window_state_provider_();
+    }
+    st.project = project_;
+    return st;
+}
+
+void WorkstationUI::save_last_state(const AppWindowState* window_override, bool wait_for_cache) {
+    if (!state_persistence_enabled_ || state_dir_.empty()) return;
+    if (wait_for_cache) {
+        wait_for_audio_cache_writer();
+    }
+    sync_ui_state_to_project();
+    const LastSessionState st = build_last_session_state(window_override);
+    try {
+        const std::string payload = serialize_last_state_json_string(st);
+        if (!wait_for_cache && payload == last_saved_state_json_) {
+            return;
+        }
+        write_last_state_json_atomic(state_dir_, payload);
+        last_saved_state_json_ = payload;
+    } catch (...) {
+    }
+}
+
+void WorkstationUI::maybe_autosave_last_state() {
+    if (!state_persistence_enabled_ || state_dir_.empty()) return;
+    if (is_busy() || is_any_timeline_drag_active()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_autosave_tp_).count() < 3000) {
+        return;
+    }
+    last_autosave_tp_ = now;
+    // Wait until initial async audio cache finishes before publishing a new session JSON referencing it
+    if (has_session_ && !audio_cache_id_.empty()) {
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        if (audio_cache_written_id_ != audio_cache_id_) return;
+    }
+    save_last_state(nullptr, false);
+}
+
+bool WorkstationUI::restore_last_state(bool restore_session) {
+    if (!state_persistence_enabled_ || state_dir_.empty()) return false;
+    std::string warn;
+    auto loaded = load_last_state(state_dir_, restore_session, &warn);
+    if (!loaded.has_value()) return false;
+
+    // Always restore user preferences (snap grid, follow playhead, separator/export prefs)
+    apply_ui_state_from_project(loaded->project.ui);
+    project_.ui = loaded->project.ui;
+    audio_.set_metronome(project_.ui.metronome_enabled);
+    audio_.set_metronome_volume(project_.ui.metronome_volume);
+
+    if (!restore_session || !loaded->has_session) {
+        if (restore_session && !warn.empty()) {
+            status_msg_ = warn;
+        }
+        return false;
+    }
+
+    project_              = std::move(loaded->project);
+    current_project_path_ = std::move(loaded->current_project_path);
+    has_session_          = true;
+    history_.clear();
+    audio_cache_id_ = loaded->audio_cache_id;
+    {
+        std::lock_guard<std::mutex> lk(cache_mutex_);
+        audio_cache_written_id_ = loaded->audio_cache_id;
+    }
+
+    if (project_.session.workflow_stage == WorkflowStage::Empty) {
+        bool has_stems = false;
+        for (const auto& sb : project_.session.stems_audio) {
+            if (!sb.empty()) { has_stems = true; break; }
+        }
+        project_.session.workflow_stage = has_stems ? WorkflowStage::Studio : WorkflowStage::BeatSetup;
+    }
+    if (project_.session.source_beat_grid.beats_sec.empty()) {
+        project_.session.source_beat_grid = project_.session.beat_grid;
+    }
+    if (project_.session.initial_beat_grid.beats_sec.empty()) {
+        project_.session.initial_beat_grid = project_.session.source_beat_grid;
+    }
+    if (project_.session.song_end_sec <= project_.session.song_start_sec + 0.1) {
+        project_.session.song_start_sec = 0.0;
+        project_.session.song_end_sec   = !project_.session.source_audio.empty()
+                                              ? project_.session.source_audio.duration_sec()
+                                              : project_.session.duration_sec;
+    }
+
+    // Restore exact stage view tab (respecting available data)
+    view_stage_ = project_.ui.view_stage;
+    if (view_stage_ == WorkflowStage::Empty ||
+        (view_stage_ == WorkflowStage::Studio && project_.session.workflow_stage < WorkflowStage::Studio)) {
+        view_stage_ = project_.session.workflow_stage;
+    }
+
+    apply_ui_state_from_project(project_.ui);
+    if (selected_pivot_index_ >= static_cast<int>(project_.session.source_beat_grid.bar_pivots.size())) {
+        selected_pivot_index_ = std::max(0, static_cast<int>(project_.session.source_beat_grid.bar_pivots.size()) - 1);
+    }
+
+    need_zoom_to_fit_       = false;
+    pitch_last_fitted_stem_ = static_cast<int>(project_.ui.selected_stem);
+    selected_blob_id_       = -1;
+    selected_blob_ids_.clear();
+    pitch_curve_dirty_      = true;
+    audio_.stop_note_audition();
+    blob_audition_started_  = false;
+    cancel_and_join_pitch_render();
+
+    rebuild_waveform_envelopes();
+    sync_audio_to_view_stage();
+    audio_.set_metronome(project_.ui.metronome_enabled);
+    audio_.set_metronome_volume(project_.ui.metronome_volume);
+    const double active_dur = (view_stage_ == WorkflowStage::BeatSetup)
+                                  ? std::max(0.0, project_.session.source_audio.duration_sec())
+                                  : std::max(0.0, project_.session.active_duration_sec());
+    audio_.seek_seconds(std::clamp(project_.ui.playhead_sec, 0.0, active_dur));
+
+    if (view_stage_ == WorkflowStage::Studio) {
+        rebuild_selected_spectrogram();
+    }
+
+    // Record baseline serialized state so idle restore doesn't immediately rewrite disk
+    sync_ui_state_to_project();
+    last_saved_state_json_ = serialize_last_state_json_string(build_last_session_state(nullptr));
+    last_autosave_tp_      = std::chrono::steady_clock::now();
+
+    const std::string title = project_.session.source_path.empty()
+                                  ? std::string("previous session")
+                                  : project_.session.source_path.filename().string();
+    status_msg_ = warn.empty() ? ("Restored last session: " + title)
+                               : ("Restored " + title + " — " + warn);
+    return true;
 }
 
 void WorkstationUI::wait_for_worker() {
@@ -218,6 +569,13 @@ void WorkstationUI::select_stem(StemKind stem) {
     if (!changed && spectrogram_stem_ == static_cast<int>(stem)) return;
     project_.ui.selected_stem = stem;
     if (changed) {
+        audio_.stop_note_audition();
+        blob_audition_started_ = false;
+        selected_blob_id_      = -1;
+        selected_blob_ids_.clear();
+        blob_drag_mode_     = BlobDragMode::None;
+        blob_box_selecting_ = false;
+        pitch_curve_dirty_  = true;
         const auto& blobs = project_.session.pitch_tracks[static_cast<size_t>(stem)].blobs;
         if (!blobs.empty()) {
             std::vector<float> pitches;
@@ -229,13 +587,15 @@ void WorkstationUI::select_stem(StemKind stem) {
             pitch_view_center_midi_ = 45.0f;
         }
     }
-    rebuild_selected_spectrogram();
+    if (project_.ui.show_bottom_rack && project_.ui.bottom_tab == StudioBottomTab::Spectrogram) {
+        rebuild_selected_spectrogram();
+    }
 }
 
 void WorkstationUI::set_bottom_tab(StudioBottomTab tab) {
     project_.ui.bottom_tab       = tab;
     project_.ui.show_bottom_rack = true;
-    if (tab == StudioBottomTab::Spectrogram) {
+    if (tab == StudioBottomTab::Spectrogram && spectrogram_stem_ != static_cast<int>(project_.ui.selected_stem)) {
         rebuild_selected_spectrogram();
     }
 }
@@ -270,11 +630,89 @@ void WorkstationUI::apply_undo_redo_sync() {
         }
         audio_.update_duck_regions(eff_ducks);
         audio_.update_beat_grid(sess.active_beat_grid());
-        // Refresh selected stem pitch synth on undo/redo
-        sess.rerender_pitch_stem(project_.ui.selected_stem);
-        audio_.update_pitch_edited_stems(sess.pitch_edited_stems);
-        rebuild_waveform_envelopes();
+        // Refresh ONLY the selected stem's pitch synth asynchronously (never stalls UI or copies other 11 stems!)
+        pitch_curve_dirty_ = true;
+        capo_sugg_dirty_   = true;
+        schedule_async_pitch_render(project_.ui.selected_stem, /*immediate=*/true);
     }
+}
+
+bool WorkstationUI::is_any_timeline_drag_active() const {
+    return beat_drag_target_ != BeatDragTarget::None ||
+           loop_drag_target_ != LoopDragTarget::None ||
+           duck_dragging_ ||
+           blob_drag_mode_ != BlobDragMode::None ||
+           blob_box_selecting_ ||
+           ImGui::IsMouseDragging(ImGuiMouseButton_Middle);
+}
+
+double WorkstationUI::snap_time_to_grid(double t_sec, const BeatGrid& bg, double max_dur, bool bypass) const {
+    const double clamped = std::clamp(t_sec, 0.0, max_dur);
+    if (bypass || snap_grid_div_ == SnapGridDiv::Off) return clamped;
+
+    auto snap_to_list = [&](const std::vector<double>& pts) -> double {
+        double best_t = clamped;
+        double best_d = 1e9;
+        auto consider = [&](double cand) {
+            const double c = std::clamp(cand, 0.0, max_dur);
+            const double d = std::abs(c - clamped);
+            if (d < best_d) { best_d = d; best_t = c; }
+        };
+        consider(0.0);
+        consider(max_dur);
+        if (!pts.empty()) {
+            auto it = std::lower_bound(pts.begin(), pts.end(), clamped);
+            if (it != pts.end()) consider(*it);
+            if (it != pts.begin()) consider(*(it - 1));
+        }
+        return best_t;
+    };
+
+    if (snap_grid_div_ == SnapGridDiv::Bar) {
+        return snap_to_list(bg.downbeats_sec);
+    }
+    if (snap_grid_div_ == SnapGridDiv::Beat) {
+        return snap_to_list(bg.beats_sec);
+    }
+
+    // HalfBeat (2) or QuarterBeat (4) subdivisions between adjacent beats
+    const int sub_n = (snap_grid_div_ == SnapGridDiv::HalfBeat) ? 2 : 4;
+    if (bg.beats_sec.size() < 2) {
+        const double beat_s = 60.0 / std::clamp(bg.median_bpm, 30.0, 300.0);
+        const double step   = beat_s / static_cast<double>(sub_n);
+        return std::clamp(std::round(clamped / step) * step, 0.0, max_dur);
+    }
+    auto it = std::lower_bound(bg.beats_sec.begin(), bg.beats_sec.end(), clamped);
+    double b0 = 0.0, b1 = 0.0;
+    if (it == bg.beats_sec.begin()) {
+        const double ibi = std::max(0.05, bg.beats_sec[1] - bg.beats_sec[0]);
+        b1 = bg.beats_sec[0];
+        b0 = b1 - ibi;
+    } else if (it == bg.beats_sec.end()) {
+        const double ibi = std::max(0.05, bg.beats_sec.back() - bg.beats_sec[bg.beats_sec.size() - 2]);
+        b0 = bg.beats_sec.back();
+        b1 = b0 + ibi;
+    } else {
+        b1 = *it;
+        b0 = *(it - 1);
+    }
+    const double step = std::max(0.01, (b1 - b0) / static_cast<double>(sub_n));
+    const double k    = std::round((clamped - b0) / step);
+    return std::clamp(b0 + k * step, 0.0, max_dur);
+}
+
+void WorkstationUI::zoom_active_timeline(float factor) {
+    if (!has_session_) return;
+    if (view_stage_ == WorkflowStage::BeatSetup) {
+        beat_view_px_per_sec_ = std::clamp(beat_view_px_per_sec_ * factor, 15.0f, 600.0f);
+    } else {
+        project_.ui.timeline_px_per_sec = std::clamp(project_.ui.timeline_px_per_sec * factor, 18.0f, 600.0f);
+    }
+}
+
+void WorkstationUI::fit_active_timeline() {
+    if (!has_session_) return;
+    need_zoom_to_fit_ = true;
 }
 
 void WorkstationUI::sync_audio_to_view_stage() {
@@ -302,16 +740,23 @@ void WorkstationUI::set_view_stage(WorkflowStage stage) {
     if (!has_session_) return;
     if (stage == WorkflowStage::Studio && project_.session.workflow_stage < WorkflowStage::Studio) return;
     if (view_stage_ == stage) return;
+    audio_.stop_note_audition();
+    blob_audition_started_ = false;
     view_stage_       = stage;
     need_zoom_to_fit_ = true;
     sync_audio_to_view_stage();
-    if (stage == WorkflowStage::Studio) {
+    if (stage == WorkflowStage::Studio && project_.ui.show_bottom_rack && project_.ui.bottom_tab == StudioBottomTab::Spectrogram) {
         rebuild_selected_spectrogram();
     }
 }
 
-void WorkstationUI::set_project(StemProject project, const std::filesystem::path& project_path) {
-    project_              = std::move(project);
+void WorkstationUI::set_project(StemProject project, const std::filesystem::path& project_path, bool preserve_viewport) {
+    audio_.stop_note_audition();
+    blob_audition_started_ = false;
+    cancel_and_join_pitch_render();
+    pitch_curve_dirty_     = true;
+    capo_sugg_dirty_       = true;
+    project_               = std::move(project);
     current_project_path_ = project_path;
     has_session_          = true;
     history_.clear();
@@ -338,8 +783,19 @@ void WorkstationUI::set_project(StemProject project, const std::filesystem::path
                                               : project_.session.duration_sec;
     }
 
-    view_stage_       = project_.session.workflow_stage;
-    need_zoom_to_fit_ = true;
+    if (preserve_viewport) {
+        apply_ui_state_from_project(project_.ui);
+        view_stage_ = (project_.ui.view_stage != WorkflowStage::Empty &&
+                       !(project_.ui.view_stage == WorkflowStage::Studio && project_.session.workflow_stage < WorkflowStage::Studio))
+                          ? project_.ui.view_stage
+                          : project_.session.workflow_stage;
+        need_zoom_to_fit_       = false;
+        pitch_last_fitted_stem_ = static_cast<int>(project_.ui.selected_stem);
+    } else {
+        view_stage_             = project_.session.workflow_stage;
+        need_zoom_to_fit_       = true;
+        pitch_last_fitted_stem_ = -1;
+    }
 
     // Pick Vocals if active, else first loudest active stem
     if (view_stage_ == WorkflowStage::Studio) {
@@ -360,9 +816,17 @@ void WorkstationUI::set_project(StemProject project, const std::filesystem::path
 
     rebuild_waveform_envelopes();
     sync_audio_to_view_stage();
+    if (preserve_viewport) {
+        audio_.set_metronome(project_.ui.metronome_enabled);
+        const double active_dur = (view_stage_ == WorkflowStage::BeatSetup)
+                                      ? std::max(0.0, project_.session.source_audio.duration_sec())
+                                      : std::max(0.0, project_.session.active_duration_sec());
+        audio_.seek_seconds(std::clamp(project_.ui.playhead_sec, 0.0, active_dur));
+    }
     if (view_stage_ == WorkflowStage::Studio) {
         rebuild_selected_spectrogram();
     }
+    schedule_audio_cache_sync();
     status_msg_ = "Loaded " + (project_.session.source_path.empty() ? std::string("session")
                                                                     : project_.session.source_path.filename().string());
 }
@@ -375,6 +839,179 @@ void WorkstationUI::rebuild_waveform_envelopes() {
         const auto& buf = !project_.session.pitch_edited_stems[idx].empty() ? project_.session.pitch_edited_stems[idx] : stems[idx];
         waveforms_[idx] = build_waveform_envelope(buf, 256);
     }
+}
+
+void WorkstationUI::rebuild_stem_waveform_envelope(StemKind stem, double dirty_t0_sec, double dirty_t1_sec) {
+    const size_t idx = static_cast<size_t>(stem);
+    if (idx >= kNumStems) return;
+    const auto& stems = project_.session.active_stems();
+    const auto& buf   = !project_.session.pitch_edited_stems[idx].empty()
+                            ? project_.session.pitch_edited_stems[idx]
+                            : stems[idx];
+    if (buf.empty()) {
+        waveforms_[idx] = {};
+        return;
+    }
+
+    constexpr int kSpb = 256;
+    const size_t n     = buf.num_frames();
+    const size_t nb    = (n + kSpb - 1) / kSpb;
+    auto& env          = waveforms_[idx];
+
+    if (dirty_t0_sec >= 0.0 && dirty_t1_sec > dirty_t0_sec &&
+        env.samples_per_bucket == kSpb && env.sample_rate == buf.sample_rate && env.max_val.size() == nb) {
+        const double pad = 0.25;
+        const size_t b0  = static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(std::floor((dirty_t0_sec - pad) * buf.sample_rate)) / kSpb));
+        const size_t b1  = std::min(nb, static_cast<size_t>(std::max<int64_t>(0, static_cast<int64_t>(std::ceil((dirty_t1_sec + pad) * buf.sample_rate)) / kSpb + 1)));
+        const bool has_r = (buf.right.size() == n);
+        for (size_t b = b0; b < b1; ++b) {
+            const size_t i0 = b * kSpb;
+            const size_t i1 = std::min(n, i0 + kSpb);
+            float lo = 0.0f, hi = 0.0f;
+            for (size_t i = i0; i < i1; ++i) {
+                const float v = has_r ? (0.5f * (buf.left[i] + buf.right[i])) : buf.left[i];
+                if (v < lo) lo = v;
+                if (v > hi) hi = v;
+            }
+            env.min_val[b] = lo;
+            env.max_val[b] = hi;
+        }
+        return;
+    }
+    env = build_waveform_envelope(buf, kSpb);
+}
+
+void WorkstationUI::cancel_and_join_pitch_render() {
+    pitch_render_pending_ = false;
+    pitch_render_cancel_.store(true, std::memory_order_release);
+    if (pitch_render_thread_.joinable()) {
+        pitch_render_thread_.join();
+    }
+    pitch_render_busy_.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(pitch_render_mutex_);
+    pitch_render_completed_.reset();
+}
+
+void WorkstationUI::flush_pending_pitch_render() {
+    const bool had_pending = pitch_render_pending_;
+    const StemKind p_stem  = pitch_render_pending_stem_;
+    if (pitch_render_thread_.joinable()) {
+        pitch_render_thread_.join();
+    }
+    pitch_render_busy_.store(false, std::memory_order_release);
+    poll_async_pitch_render();
+    if (had_pending && has_session_) {
+        pitch_render_pending_ = false;
+        project_.session.rerender_pitch_stem(p_stem);
+        audio_.update_pitch_edited_stem(p_stem, project_.session.pitch_edited_stems[static_cast<size_t>(p_stem)]);
+        rebuild_stem_waveform_envelope(p_stem);
+    }
+}
+
+void WorkstationUI::apply_pitch_dirty_region(StemKind stem, double dirty_t0_sec, double dirty_t1_sec) {
+    if (!has_session_) return;
+    pitch_curve_dirty_ = true;
+    const size_t si    = static_cast<size_t>(stem);
+    if (si >= kNumStems) return;
+
+    // If a global async pitch render is pending or in flight for this stem, cancel it and run a clean
+    // full render if global params changed, otherwise apply the < 5 ms incremental dirty-region patch!
+    if (pitch_render_pending_ || pitch_render_busy_.load(std::memory_order_acquire)) {
+        cancel_and_join_pitch_render();
+        schedule_async_pitch_render(stem, /*immediate=*/true);
+        return;
+    }
+
+    auto& sess = project_.session;
+    sess.patch_pitch_stem(stem, dirty_t0_sec, dirty_t1_sec);
+    audio_.update_pitch_edited_stem(stem, sess.pitch_edited_stems[si]);
+    rebuild_stem_waveform_envelope(stem, dirty_t0_sec, dirty_t1_sec);
+    if (spectrogram_stem_ == static_cast<int>(si)) {
+        spectrogram_stem_ = -1; // Lazily refresh if user switches to Spectrogram tab
+    }
+}
+
+void WorkstationUI::schedule_async_pitch_render(StemKind stem, bool immediate) {
+    if (!has_session_) return;
+    pitch_curve_dirty_        = true;
+    pitch_render_pending_     = true;
+    pitch_render_pending_stem_ = stem;
+    const auto now            = std::chrono::steady_clock::now();
+    pitch_render_due_tp_      = immediate ? now : (now + std::chrono::milliseconds(65));
+    if (pitch_render_busy_.load(std::memory_order_acquire)) {
+        pitch_render_cancel_.store(true, std::memory_order_release);
+    }
+}
+
+void WorkstationUI::poll_async_pitch_render() {
+    // 1. Adopt finished background pitch render on the UI thread (zero-copy single-stem swap!)
+    if (!pitch_render_busy_.load(std::memory_order_acquire)) {
+        std::optional<CompletedPitchRender> done;
+        {
+            std::lock_guard<std::mutex> lk(pitch_render_mutex_);
+            if (pitch_render_completed_.has_value()) {
+                done = std::move(pitch_render_completed_);
+                pitch_render_completed_.reset();
+            }
+        }
+        if (done.has_value() && has_session_ && done->gen == pitch_render_gen_) {
+            const size_t si = static_cast<size_t>(done->stem);
+            if (si < kNumStems) {
+                project_.session.pitch_edited_stems[si] = std::move(done->audio);
+                audio_.update_pitch_edited_stem(done->stem, project_.session.pitch_edited_stems[si]);
+                rebuild_stem_waveform_envelope(done->stem);
+                if (spectrogram_stem_ == static_cast<int>(si)) {
+                    spectrogram_stem_ = -1;
+                }
+            }
+        }
+    }
+
+    // 2. Launch debounced multi-threaded pitch render when due and previous render has finished
+    if (!pitch_render_pending_ || !has_session_) return;
+    if (pitch_render_busy_.load(std::memory_order_acquire)) {
+        pitch_render_cancel_.store(true, std::memory_order_release);
+        return;
+    }
+    if (std::chrono::steady_clock::now() < pitch_render_due_tp_) return;
+
+    if (pitch_render_thread_.joinable()) {
+        pitch_render_thread_.join();
+    }
+
+    const StemKind sk = pitch_render_pending_stem_;
+    const size_t si   = static_cast<size_t>(sk);
+    pitch_render_pending_ = false;
+    if (si >= kNumStems) return;
+
+    const auto& src = project_.session.active_stems()[si];
+    const auto& pt  = project_.session.pitch_tracks[si];
+    if (src.empty() || !pt.has_active_edits()) {
+        project_.session.pitch_edited_stems[si] = {};
+        audio_.update_pitch_edited_stem(sk, project_.session.pitch_edited_stems[si]);
+        rebuild_stem_waveform_envelope(sk);
+        return;
+    }
+
+    const uint64_t gen = ++pitch_render_gen_;
+    pitch_render_cancel_.store(false, std::memory_order_release);
+    pitch_render_busy_.store(true, std::memory_order_release);
+
+    StereoBuffer     src_copy  = src;
+    StemPitchTrack   pt_copy   = pt;
+    HarmonicAnalysis harm_copy = project_.session.harmony;
+
+    pitch_render_thread_ = std::thread([this, sk, gen,
+                                        s = std::move(src_copy),
+                                        t = std::move(pt_copy),
+                                        h = std::move(harm_copy)]() mutable {
+        StereoBuffer rendered = synthesize_pitch_edited_stem(s, t, h, &pitch_render_cancel_);
+        if (!pitch_render_cancel_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(pitch_render_mutex_);
+            pitch_render_completed_ = CompletedPitchRender{sk, gen, std::move(rendered)};
+        }
+        pitch_render_busy_.store(false, std::memory_order_release);
+    });
 }
 
 void WorkstationUI::rebuild_selected_spectrogram() {
@@ -493,6 +1130,77 @@ void WorkstationUI::start_open_audio_async(const std::filesystem::path& audio_pa
     });
 }
 
+void WorkstationUI::start_youtube_download_async(const std::string& raw_url) {
+    if (is_busy()) return;
+    if (!yt_dlp_status_.available) {
+        status_msg_ = "YouTube Download requires yt-dlp (not found on PATH).";
+        return;
+    }
+    std::string url_err;
+    const std::string norm_url = normalize_youtube_url(raw_url, &url_err);
+    if (norm_url.empty()) {
+        status_msg_ = url_err.empty() ? "Invalid YouTube URL." : url_err;
+        return;
+    }
+    if (worker_thread_.joinable()) worker_thread_.join();
+
+    std::filesystem::path dl_base = !state_dir_.empty() ? state_dir_ : default_app_state_dir();
+    if (dl_base.empty()) dl_base = std::filesystem::temp_directory_path() / "stem";
+    const std::filesystem::path download_dir = dl_base / "downloads";
+    const YtDlpStatus tool_snap              = yt_dlp_status_;
+
+    worker_cancel_requested_.store(false, std::memory_order_release);
+    worker_busy_.store(true, std::memory_order_release);
+    worker_progress_.store(0.02f, std::memory_order_relaxed);
+    worker_stage_progress_.store(0.0f, std::memory_order_relaxed);
+    worker_stage_index_.store(0, std::memory_order_relaxed);
+    worker_start_tp_            = std::chrono::steady_clock::now();
+    progress_overlay_minimized_ = false;
+    {
+        std::lock_guard<std::mutex> lk(worker_mutex_);
+        worker_job_title_        = "YouTube Download & Beat Analysis";
+        worker_stage_msg_        = "Downloading from YouTube";
+        worker_detail_msg_       = norm_url;
+        worker_activity_log_.clear();
+        worker_error_.clear();
+        worker_cancelled_notice_ = false;
+        completed_session_.reset();
+    }
+
+    worker_thread_ = std::thread([this, norm_url, download_dir, tool_snap]() {
+        try {
+            const auto audio_path = download_youtube_audio(
+                norm_url, download_dir, tool_snap, &worker_cancel_requested_,
+                [this](const YouTubeDownloadProgress& yp) {
+                    const float overall = std::clamp(yp.fraction * 0.55f, 0.02f, 0.55f);
+                    record_worker_progress({overall, yp.fraction, 0, yp.stage, yp.detail, false});
+                });
+
+            {
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                worker_job_title_ = "Stage 1: Beat Analysis — " + audio_path.filename().string();
+            }
+            ensure_pipeline_initialized_on_worker();
+            auto sess = pipeline_->analyze_audio_file(
+                audio_path, &worker_cancel_requested_, 2,
+                [this](const PipelineProgressUpdate& upd) {
+                    PipelineProgressUpdate mapped = upd;
+                    mapped.overall_progress       = 0.55f + 0.45f * std::clamp(upd.overall_progress, 0.0f, 1.0f);
+                    record_worker_progress(mapped);
+                });
+            std::lock_guard<std::mutex> lk(worker_mutex_);
+            completed_session_ = std::move(sess);
+        } catch (const PipelineCancelledException&) {
+            std::lock_guard<std::mutex> lk(worker_mutex_);
+            worker_cancelled_notice_ = true;
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(worker_mutex_);
+            worker_error_ = e.what();
+        }
+        worker_busy_.store(false, std::memory_order_release);
+    });
+}
+
 void WorkstationUI::start_separate_stems_async() {
     if (is_busy() || !has_session_) return;
     if (worker_thread_.joinable()) worker_thread_.join();
@@ -593,7 +1301,7 @@ void WorkstationUI::start_tempo_warp_async(bool enable, double target_bpm) {
 
 bool WorkstationUI::load_project_file(const std::filesystem::path& project_path) {
     try {
-        set_project(load_project(project_path), project_path);
+        set_project(load_project(project_path), project_path, true);
         return true;
     } catch (const std::exception& e) {
         status_msg_ = std::string("Project load failed: ") + e.what();
@@ -604,6 +1312,8 @@ bool WorkstationUI::load_project_file(const std::filesystem::path& project_path)
 bool WorkstationUI::save_project_file(const std::filesystem::path& project_path, bool embed_stems) {
     if (!has_session_) return false;
     try {
+        flush_pending_pitch_render();
+        sync_ui_state_to_project();
         save_project(project_path, project_, embed_stems);
         current_project_path_ = project_path;
         status_msg_           = "Saved project -> " + project_path.filename().string();
@@ -617,6 +1327,7 @@ bool WorkstationUI::save_project_file(const std::filesystem::path& project_path,
 bool WorkstationUI::export_mixdown_file(const std::filesystem::path& out_path, ExportPreset preset, ExportFormat fmt) {
     if (!has_session_) return false;
     try {
+        flush_pending_pitch_render();
         project_.session.export_mixdown(out_path, preset, fmt);
         status_msg_ = std::string("Exported ") + export_preset_label(preset) + " -> " + out_path.filename().string();
         return true;
@@ -629,6 +1340,7 @@ bool WorkstationUI::export_mixdown_file(const std::filesystem::path& out_path, E
 bool WorkstationUI::export_stems_folder(const std::filesystem::path& folder_path, ExportFormat fmt, bool include_silent) {
     if (!has_session_) return false;
     try {
+        flush_pending_pitch_render();
         auto files = project_.session.export_stems(folder_path, fmt, include_silent, export_bake_fx_);
         status_msg_ = "Exported " + std::to_string(files.size()) + " stems -> " + folder_path.string();
         return true;
@@ -644,6 +1356,8 @@ void WorkstationUI::enqueue_external_path(const std::filesystem::path& path, con
 }
 
 void WorkstationUI::poll_worker_and_queued_actions() {
+    poll_async_pitch_render();
+
     // 1. Complete finished background worker jobs
     if (!is_busy()) {
         std::optional<StemSession> done_sess;
@@ -666,7 +1380,15 @@ void WorkstationUI::poll_worker_and_queued_actions() {
         if (done_sess.has_value()) {
             StemProject next_proj = project_;
             next_proj.session     = std::move(*done_sess);
-            set_project(std::move(next_proj), current_project_path_);
+            const bool is_new_audio = (next_proj.session.workflow_stage == WorkflowStage::BeatSetup);
+            if (is_new_audio) {
+                next_proj.ui.guitar_capo_fret = 0;
+            }
+            const auto keep_path  = is_new_audio
+                                        ? std::filesystem::path{}
+                                        : current_project_path_;
+            set_project(std::move(next_proj), keep_path);
+            last_autosave_tp_ = {};
             if (project_.session.workflow_stage == WorkflowStage::BeatSetup) {
                 char msg[160];
                 std::snprintf(msg, sizeof(msg), "Measured %.2f BPM (%d/%d) — adjust Bar Pivots, Trim & Warp, then Decompose.",
@@ -750,15 +1472,31 @@ void WorkstationUI::handle_global_shortcuts() {
     snap_scroll_to_playhead_ = false;
     const ImGuiIO& io        = ImGui::GetIO();
     if (io.WantTextInput) return;
+    if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Escape) && is_busy()) {
-        cancel_active_job();
-        return;
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        if (is_busy()) {
+            cancel_active_job();
+            return;
+        }
+        if (!selected_blob_ids_.empty() || selected_blob_id_ >= 0) {
+            selected_blob_ids_.clear();
+            selected_blob_id_ = -1;
+        }
     }
     if (!has_session_) return;
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Space)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_Space) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter)) {
         audio_.toggle_play_pause();
+    }
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_A) &&
+        view_stage_ == WorkflowStage::Studio &&
+        project_.ui.show_bottom_rack &&
+        project_.ui.bottom_tab == StudioBottomTab::PitchEditor) {
+        const auto& blobs = project_.session.pitch_tracks[static_cast<size_t>(project_.ui.selected_stem)].blobs;
+        selected_blob_ids_.clear();
+        for (const auto& b : blobs) selected_blob_ids_.insert(b.id);
+        if (!blobs.empty()) selected_blob_id_ = blobs.front().id;
     }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) {
         if (io.KeyShift) {
@@ -829,6 +1567,20 @@ void WorkstationUI::render_top_toolbar() {
         else { popup_mode_ = PathPopupMode::OpenAudio; open_popup_next_ = true; }
     }
     ImGui::SameLine(0.0f, 4.0f);
+    {
+        const bool yt_disabled = !yt_dlp_status_.available || is_busy();
+        const std::string yt_tip = yt_dlp_status_.available
+                                       ? std::string("YouTube Download (via yt-dlp)")
+                                       : yt_dlp_install_help_text();
+        ImGui::BeginDisabled(yt_disabled);
+        if (ui_icons::icon_button("##yt_dl_top", Icon::YouTube, yt_tip.c_str(), false, th.danger, ImVec2(30.0f, 30.0f))) {
+            open_youtube_modal_next_ = true;
+            yt_focus_input_next_     = true;
+            yt_modal_error_.clear();
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::SameLine(0.0f, 4.0f);
     ImGui::BeginDisabled(!has_session_);
     if (ui_icons::icon_button("##save_p", Icon::Save, "Save .stem Project", false, th.accent, ImVec2(30.0f, 30.0f))) {
         if (dialog_hooks_.save_project_dialog) dialog_hooks_.save_project_dialog();
@@ -880,7 +1632,16 @@ void WorkstationUI::render_top_toolbar() {
                 ImGui::RadioButton("HTDemucs 6s (Fast Band)", &separator_model_mode_, 0);
                 ImGui::RadioButton("Hybrid (HTDemucs -> Selective DeFormer)", &separator_model_mode_, 1);
                 ImGui::RadioButton("DeFormer-S (Full 12-Stem)", &separator_model_mode_, 2);
-                const bool has_rof = pipeline_ && pipeline_->has_roformer();
+                bool has_rof = pipeline_ && pipeline_->has_roformer();
+                if (!has_rof && !models_dir_.empty()) {
+                    has_rof = std::filesystem::is_regular_file(models_dir_ / "mel-band-roformer-vocal-f16.gguf");
+                }
+                if (!has_rof) {
+                    try {
+                        const auto md = discover_models_dir(models_dir_);
+                        has_rof = std::filesystem::is_regular_file(md / "mel-band-roformer-vocal-f16.gguf");
+                    } catch (...) {}
+                }
                 ImGui::BeginDisabled(!has_rof);
                 ImGui::RadioButton("Mel-Band RoFormer (Ultra Karaoke 2-Stem)", &separator_model_mode_, 3);
                 ImGui::RadioButton("RoFormer + HTDemucs (Ultra Clean Band)", &separator_model_mode_, 4);
@@ -914,7 +1675,8 @@ void WorkstationUI::render_top_toolbar() {
     if (has_session_) {
         ImGui::SameLine(0.0f, 12.0f);
         const bool playing = audio_.is_playing();
-        if (ui_icons::icon_button("##play", playing ? Icon::Pause : Icon::Play, playing ? "Pause (Space)" : "Play (Space)",
+        if (ui_icons::icon_button("##play", playing ? Icon::Pause : Icon::Play,
+                                  playing ? "Pause (Space / Num Enter)" : "Play (Space / Num Enter)",
                                   playing, th.cta_green, ImVec2(32.0f, 30.0f))) {
             audio_.toggle_play_pause();
         }
@@ -1039,17 +1801,66 @@ void WorkstationUI::render_top_toolbar() {
         }
     }
 
-    // 5. Right-aligned Master Gain + Theme Switcher
-    const float right_w = has_session_ ? 142.0f : 38.0f;
+    // 5. Right-aligned Shared Navigation (Zoom, Fit, Follow Playhead, Beat-Grid Snap) + Master Gain + Theme
+    const float right_w = has_session_ ? 346.0f : 38.0f;
     const float rx      = ImGui::GetWindowWidth() - right_w - 8.0f;
     if (rx > ImGui::GetCursorPosX() + 6.0f) ImGui::SameLine(rx);
     else ImGui::SameLine(0.0f, 8.0f);
 
     if (has_session_) {
+        if (ui_icons::icon_button("##tb_zout", Icon::ZoomOut, "Zoom Out (Mouse Wheel)", false, th.accent, ImVec2(26.0f, 28.0f))) {
+            zoom_active_timeline(1.0f / 1.3f);
+        }
+        ImGui::SameLine(0.0f, 2.0f);
+        if (ui_icons::icon_button("##tb_zin", Icon::ZoomIn, "Zoom In (Mouse Wheel)", false, th.accent, ImVec2(26.0f, 28.0f))) {
+            zoom_active_timeline(1.3f);
+        }
+        ImGui::SameLine(0.0f, 2.0f);
+        if (ImGui::Button("Fit", ImVec2(30.0f, 28.0f))) {
+            fit_active_timeline();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit entire song in timeline");
+
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ui_icons::icon_button("##tb_fol", Icon::Follow,
+                                  "Follow Playhead (automatically pauses while dragging markers)",
+                                  follow_playhead_, th.accent, ImVec2(28.0f, 28.0f))) {
+            follow_playhead_ = !follow_playhead_;
+        }
+
+        // Shared Beat-Grid Snap control (Off / Bar / Beat / 1/2 / 1/4)
+        ImGui::SameLine(0.0f, 4.0f);
+        static const char* kSnapShort[5] = {"Off", "Bar", "Beat", "1/2", "1/4"};
+        const bool snap_on = (snap_grid_div_ != SnapGridDiv::Off);
+        char snap_btn[24];
+        std::snprintf(snap_btn, sizeof(snap_btn), "Snap:%s", kSnapShort[static_cast<int>(snap_grid_div_)]);
+        ImGui::PushStyleColor(ImGuiCol_Button, snap_on ? th.accent : th.bg_button);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, snap_on ? detail::lift(th.accent, 0.08f) : th.bg_button_hover);
+        ImGui::PushStyleColor(ImGuiCol_Text, snap_on ? detail::contrast_ink(th.accent) : th.text_primary);
+        if (ImGui::Button(snap_btn, ImVec2(72.0f, 28.0f))) {
+            ImGui::OpenPopup("##SnapDivPop");
+        }
+        ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Beat-Grid Snap for Loop, Trim, Duck & Pitch timing\n(Click to choose grid | Hold Alt while dragging to bypass)");
+        }
+        if (ImGui::BeginPopup("##SnapDivPop")) {
+            ImGui::TextColored(th.accent, "Snap to Beat Grid");
+            ImGui::Separator();
+            static const char* kSnapFull[5] = {"Off (Free)", "Bar (Downbeats)", "Beat (1/1 Beat)", "Half Beat (1/2)", "Quarter Beat (1/4)"};
+            for (int i = 0; i < 5; ++i) {
+                if (ImGui::Selectable(kSnapFull[i], static_cast<int>(snap_grid_div_) == i)) {
+                    snap_grid_div_ = static_cast<SnapGridDiv>(i);
+                }
+            }
+            ImGui::EndPopup();
+        }
+
+        ImGui::SameLine(0.0f, 8.0f);
         char mst_lbl[24];
         std::snprintf(mst_lbl, sizeof(mst_lbl), "Out %.0f%%", project_.session.master.master_gain * 100.0f);
         if (daw_widgets::daw_fader("##mst_g", &project_.session.master.master_gain, 0.0f, 1.5f, 0.90f,
-                                   ImVec2(92.0f, 26.0f), th.cta_green, mst_lbl)) {
+                                   ImVec2(88.0f, 28.0f), th.cta_green, mst_lbl)) {
             audio_.set_master_gain(project_.session.master.master_gain);
         }
         ImGui::SameLine(0.0f, 6.0f);
@@ -1122,8 +1933,8 @@ void WorkstationUI::render_status_bar() {
 void WorkstationUI::render_empty_landing() {
     const auto& th   = current_daw_theme();
     const ImVec2 av  = ImGui::GetContentRegionAvail();
-    const float cw   = std::min(620.0f, av.x - 32.0f);
-    const float ch   = std::min(410.0f, av.y - 32.0f);
+    const float cw   = std::min(680.0f, av.x - 32.0f);
+    const float ch   = std::min(416.0f, av.y - 32.0f);
     ImGui::SetCursorPos(ImVec2(std::max(12.0f, (av.x - cw) * 0.5f), std::max(12.0f, (av.y - ch) * 0.5f)));
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_panel);
@@ -1167,23 +1978,70 @@ void WorkstationUI::render_empty_landing() {
     ImGui::Spacing();
     ImGui::Spacing();
 
-    // Primary Open Audio + Open Project buttons
+    // Primary Open Audio + YouTube Download + Open Project buttons
+    const float row_w = cw - 56.0f;
+    const float btn_open_w = std::floor(row_w * 0.36f);
+    const float btn_yt_w   = std::floor(row_w * 0.34f);
+    const float btn_proj_w = std::max(120.0f, row_w - btn_open_w - btn_yt_w - 20.0f);
+
     ImGui::PushStyleColor(ImGuiCol_Button, th.accent);
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.accent, 0.08f));
     ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.accent));
-    if (ImGui::Button("Open Audio File  (WAV / FLAC / MP3)", ImVec2(280.0f, 38.0f))) {
+    if (ImGui::Button("Open Audio File", ImVec2(btn_open_w, 38.0f))) {
         if (dialog_hooks_.open_audio_dialog) dialog_hooks_.open_audio_dialog();
         else { popup_mode_ = PathPopupMode::OpenAudio; open_popup_next_ = true; }
     }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Open a local audio file (WAV / FLAC / MP3)");
+    }
     ImGui::PopStyleColor(3);
+
     ImGui::SameLine(0.0f, 10.0f);
-    if (ImGui::Button("Open .stem Project", ImVec2(180.0f, 38.0f))) {
+    {
+        const bool yt_avail    = yt_dlp_status_.available;
+        const bool yt_disabled = !yt_avail || is_busy();
+        const ImVec4 yt_bg     = detail::mix_col(th.bg_button, th.danger, th.is_light ? 0.16f : 0.24f);
+        const ImVec4 yt_hov    = detail::mix_col(th.bg_button_hover, th.danger, th.is_light ? 0.24f : 0.34f);
+        ImGui::BeginDisabled(yt_disabled);
+        ImGui::PushStyleColor(ImGuiCol_Button, yt_bg);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, yt_hov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, detail::mix_col(th.bg_button_active, th.danger, 0.40f));
+        if (ImGui::Button("##yt_download_hero", ImVec2(btn_yt_w, 38.0f))) {
+            open_youtube_modal_next_ = true;
+            yt_focus_input_next_     = true;
+            yt_modal_error_.clear();
+        }
+        const ImVec2 bp0 = ImGui::GetItemRectMin();
+        const ImVec2 bp1 = ImGui::GetItemRectMax();
+        const char* yt_lbl = "YouTube Download";
+        const ImVec2 ts    = ImGui::CalcTextSize(yt_lbl);
+        constexpr float kIconSpan = 20.0f;
+        const float content_w = kIconSpan + 6.0f + ts.x;
+        const float start_x   = bp0.x + (bp1.x - bp0.x - content_w) * 0.5f;
+        const float mid_y     = 0.5f * (bp0.y + bp1.y);
+        const ImU32 icon_col  = ImGui::GetColorU32(yt_avail ? th.danger : th.text_disabled);
+        const ImU32 text_col  = ImGui::GetColorU32(th.text_primary);
+        ui_icons::draw_icon(dl, Icon::YouTube, ImVec2(start_x + 9.0f, mid_y), 8.2f, icon_col);
+        dl->AddText(ImVec2(start_x + kIconSpan + 4.0f, mid_y - ts.y * 0.5f), text_col, yt_lbl);
+        ImGui::PopStyleColor(3);
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            if (yt_avail) {
+                ImGui::SetTooltip("Download audio from a YouTube link using yt-dlp");
+            } else {
+                ImGui::SetTooltip("%s", yt_dlp_install_help_text().c_str());
+            }
+        }
+    }
+
+    ImGui::SameLine(0.0f, 10.0f);
+    if (ImGui::Button("Open .stem Project", ImVec2(btn_proj_w, 38.0f))) {
         if (dialog_hooks_.open_project_dialog) dialog_hooks_.open_project_dialog();
         else { popup_mode_ = PathPopupMode::OpenProject; open_popup_next_ = true; }
     }
 
     ImGui::Spacing();
-    ImGui::TextDisabled("Or drag & drop any song directly onto this window.");
+    ImGui::TextDisabled("Supports WAV / FLAC / MP3 — or drag & drop any song directly onto this window.");
 
     // Theme quick swatches row
     ImGui::Spacing();
@@ -1374,22 +2232,6 @@ void WorkstationUI::render_beat_setup_stage() {
     ImGui::TextColored(th.danger, "E %s", e_buf);
     if (ui_fonts().mono) ImGui::PopFont();
 
-    // Right-aligned zoom & follow icons
-    const float rz_x = ImGui::GetWindowWidth() - 96.0f;
-    if (rz_x > ImGui::GetCursorPosX() + 6.0f) ImGui::SameLine(rz_x);
-    else ImGui::SameLine(0.0f, 8.0f);
-    if (ui_icons::icon_button("##b_zout", Icon::ZoomOut, "Zoom Out", false, th.accent, ImVec2(24.0f, 24.0f))) {
-        beat_view_px_per_sec_ = std::clamp(beat_view_px_per_sec_ / 1.3f, 15.0f, 600.0f);
-    }
-    ImGui::SameLine(0.0f, 2.0f);
-    if (ui_icons::icon_button("##b_zin", Icon::ZoomIn, "Zoom In", false, th.accent, ImVec2(24.0f, 24.0f))) {
-        beat_view_px_per_sec_ = std::clamp(beat_view_px_per_sec_ * 1.3f, 15.0f, 600.0f);
-    }
-    ImGui::SameLine(0.0f, 2.0f);
-    if (ui_icons::icon_button("##b_fol", Icon::Follow, "Follow Playhead", follow_playhead_, th.accent, ImVec2(24.0f, 24.0f))) {
-        follow_playhead_ = !follow_playhead_;
-    }
-
     ImGui::EndChild();
     ImGui::PopStyleColor();
 
@@ -1413,12 +2255,13 @@ void WorkstationUI::render_beat_setup_stage() {
 
     const float px_per_s = std::clamp(beat_view_px_per_sec_, 15.0f, 600.0f);
     const double play_s  = audio_.position_seconds();
+    // Freeze auto-follow while dragging any marker or panning so the view NEVER jumps under the cursor!
     if (snap_scroll_to_playhead_) {
         const float px = static_cast<float>(play_s - beat_view_scroll_s_) * px_per_s;
         if (px < canvas_w * 0.05f || px > canvas_w * 0.92f) {
             beat_view_scroll_s_ = static_cast<float>(std::max(0.0, play_s - (canvas_w * 0.20f) / px_per_s));
         }
-    } else if (follow_playhead_ && audio_.is_playing()) {
+    } else if (follow_playhead_ && audio_.is_playing() && !is_any_timeline_drag_active()) {
         const float px = static_cast<float>(play_s - beat_view_scroll_s_) * px_per_s;
         if (px > canvas_w * 0.78f || px < canvas_w * 0.04f) {
             beat_view_scroll_s_ = static_cast<float>(std::max(0.0, play_s - (canvas_w * 0.16f) / px_per_s));
@@ -1440,6 +2283,41 @@ void WorkstationUI::render_beat_setup_stage() {
     auto time_to_x = [&](double t) -> float { return r_min.x + static_cast<float>(t - view_t0) * px_per_s; };
     auto x_to_time = [&](float x) -> double { return view_t0 + static_cast<double>(x - r_min.x) / px_per_s; };
 
+    const float sx = time_to_x(sess.song_start_sec);
+    const float ex = time_to_x(sess.song_end_sec);
+
+    struct BarHit { BeatDragTarget target = BeatDragTarget::None; size_t index = 0; double time_sec = 0.0; int bar_num = 0; };
+    auto hit_test = [&](ImVec2 p) -> BarHit {
+        const bool in_upper = (p.y >= r_min.y && p.y <= r_min.y + 22.0f);
+        const bool in_ruler = (p.y >= r_min.y && p.y <= r_max.y + 6.0f);
+        if ((in_upper && p.x >= sx - 4.0f && p.x <= sx + 48.0f) || std::abs(p.x - sx) <= 7.0f)
+            return {BeatDragTarget::StartMarker, 0, sess.song_start_sec, 0};
+        if ((in_upper && p.x >= ex - 48.0f && p.x <= ex + 4.0f) || std::abs(p.x - ex) <= 7.0f)
+            return {BeatDragTarget::EndMarker, 0, sess.song_end_sec, 0};
+        BarHit best{};
+        float best_dx = 999.0f;
+        for (size_t bi = 0; bi < grid.downbeats_sec.size(); ++bi) {
+            const double bt = grid.downbeats_sec[bi];
+            const float dx  = std::abs(p.x - time_to_x(bt));
+            size_t piv_idx  = 0;
+            const bool is_p = is_bar_pivot(grid, bt, &piv_idx, 0.025);
+            const float tol = in_ruler ? (is_p ? 11.0f : 9.0f) : (is_p ? 7.5f : 6.0f);
+            if (dx <= tol && dx < best_dx) {
+                best_dx = dx;
+                best = {is_p ? BeatDragTarget::PivotMarker : BeatDragTarget::ShadowMarker, is_p ? piv_idx : bi, bt, static_cast<int>(bi + 1)};
+            }
+        }
+        return best;
+    };
+
+    // Pre-register canvas hitbox? Wait: inspect mouse pos relative to canvas before drawing so hover highlights are immediate!
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 mp   = io.MousePos;
+    const bool mouse_in_canvas =
+        !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId) &&
+        mp.x >= r_min.x && mp.x <= w_max.x && mp.y >= r_min.y && mp.y <= w_max.y;
+    const BarHit hov_pre = (mouse_in_canvas && beat_drag_target_ == BeatDragTarget::None) ? hit_test(mp) : BarHit{};
+
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(r_min, r_max, detail::to_u32(th.bg_ruler), 4.0f, ImDrawFlags_RoundCornersTop);
     dl->AddRectFilled(w_min, w_max, detail::to_u32(th.bg_canvas));
@@ -1458,8 +2336,6 @@ void WorkstationUI::render_beat_setup_stage() {
 
     draw_waveform_envelope(dl, source_waveform_, w_min, w_max, view_t0, px_per_s, detail::to_u32(th.waveform_main, 0.92f));
 
-    const float sx = time_to_x(sess.song_start_sec);
-    const float ex = time_to_x(sess.song_end_sec);
     if (sx > w_min.x) {
         const ImVec2 tm(std::min(sx, w_max.x), w_max.y);
         dl->AddRectFilled(w_min, tm, detail::to_u32(th.trim_veil));
@@ -1484,41 +2360,67 @@ void WorkstationUI::render_beat_setup_stage() {
         size_t piv_idx = 0;
         const bool is_piv = is_bar_pivot(grid, bt, &piv_idx, 0.025);
         const bool is_sel = is_piv && (static_cast<int>(piv_idx) == selected_pivot_index_);
+        const bool is_hov =
+            (is_piv && ((hov_pre.target == BeatDragTarget::PivotMarker && hov_pre.index == piv_idx) ||
+                        (beat_drag_target_ == BeatDragTarget::PivotMarker && beat_drag_index_ == piv_idx))) ||
+            (!is_piv && hov_pre.target == BeatDragTarget::ShadowMarker && hov_pre.index == bar_i);
         const float cy    = r_max.y - 11.0f;
 
         if (is_piv) {
             const auto& pv     = grid.bar_pivots[piv_idx];
-            const ImVec4 pv_v  = is_sel ? detail::lift(th.warning_gold, 0.12f) : th.warning_gold;
-            const ImU32 line_c = detail::to_u32(pv_v, 0.96f);
-            dl->AddLine(ImVec2(x, r_min.y + 18.0f), ImVec2(x, w_max.y), line_c, is_sel ? 2.4f : 1.8f);
+            const ImVec4 pv_v  = (is_sel || is_hov) ? detail::lift(th.warning_gold, is_hov ? 0.22f : 0.12f) : th.warning_gold;
+            const ImU32 line_c = detail::to_u32(pv_v, 1.0f);
+            if (is_hov) {
+                dl->AddLine(ImVec2(x, r_min.y + 18.0f), ImVec2(x, w_max.y), detail::to_u32(pv_v, 0.30f), 7.0f);
+            }
+            dl->AddLine(ImVec2(x, r_min.y + 18.0f), ImVec2(x, w_max.y), line_c, is_hov ? 3.0f : (is_sel ? 2.4f : 1.8f));
             const float dx_c = std::max(r_min.x + 7.5f, x);
-            dl->AddQuadFilled(ImVec2(dx_c, cy - 6.5f), ImVec2(dx_c + 6.0f, cy),
-                              ImVec2(dx_c, cy + 6.5f), ImVec2(dx_c - 6.0f, cy), line_c);
+            const float rad  = is_hov ? 8.0f : 6.5f;
+            if (is_hov) {
+                dl->AddCircle(ImVec2(dx_c, cy), rad + 3.0f, detail::to_u32(th.text_primary, 0.80f), 16, 1.6f);
+            }
+            dl->AddQuadFilled(ImVec2(dx_c, cy - rad), ImVec2(dx_c + rad - 0.5f, cy),
+                              ImVec2(dx_c, cy + rad), ImVec2(dx_c - rad + 0.5f, cy), line_c);
             char p_lbl[48];
             std::snprintf(p_lbl, sizeof(p_lbl), "%zu (%.1f %d/%d)", bar_i + 1, pv.bpm, pv.beats_per_bar, pv.beat_unit);
-            dl->AddText(ImVec2(dx_c + 9.0f, r_max.y - 19.0f), line_c, p_lbl);
+            dl->AddText(ImVec2(dx_c + rad + 4.0f, r_max.y - 19.0f), line_c, p_lbl);
         } else {
-            dl->AddLine(ImVec2(x, r_min.y + 20.0f), ImVec2(x, w_max.y), detail::to_u32(th.shadow_bar, 0.56f), 1.2f);
-            dl->AddCircleFilled(ImVec2(x, cy), 4.0f, detail::to_u32(th.bg_ruler));
-            dl->AddCircle(ImVec2(x, cy), 4.0f, detail::to_u32(th.shadow_bar, 0.88f), 12, 1.4f);
+            const ImVec4 sh_v = is_hov ? detail::lift(th.shadow_bar, 0.25f) : th.shadow_bar;
+            if (is_hov) {
+                dl->AddLine(ImVec2(x, r_min.y + 20.0f), ImVec2(x, w_max.y), detail::to_u32(sh_v, 0.25f), 6.0f);
+            }
+            dl->AddLine(ImVec2(x, r_min.y + 20.0f), ImVec2(x, w_max.y), detail::to_u32(sh_v, is_hov ? 0.96f : 0.56f), is_hov ? 2.2f : 1.2f);
+            const float cr = is_hov ? 5.8f : 4.0f;
+            dl->AddCircleFilled(ImVec2(x, cy), cr, detail::to_u32(is_hov ? sh_v : th.bg_ruler));
+            dl->AddCircle(ImVec2(x, cy), cr, detail::to_u32(is_hov ? th.text_primary : sh_v, 0.95f), 14, is_hov ? 1.8f : 1.4f);
             char b_lbl[24];
             std::snprintf(b_lbl, sizeof(b_lbl), "%zu", bar_i + 1);
-            dl->AddText(ImVec2(x + 6.0f, r_max.y - 18.0f), detail::to_u32(th.text_secondary, 0.88f), b_lbl);
+            dl->AddText(ImVec2(x + cr + 3.0f, r_max.y - 18.0f), detail::to_u32(is_hov ? th.text_primary : th.text_secondary, 0.92f), b_lbl);
         }
     }
 
-    auto draw_trim_flag = [&](float x, const char* lbl, ImVec4 col_v, bool align_left) {
-        const ImU32 col = detail::to_u32(col_v, 1.0f);
-        dl->AddLine(ImVec2(x, r_min.y), ImVec2(x, w_max.y), col, 2.3f);
+    auto draw_trim_flag = [&](float x, const char* lbl, ImVec4 col_v, bool align_left, bool is_hov) {
+        const ImVec4 draw_v = is_hov ? detail::lift(col_v, 0.16f) : col_v;
+        const ImU32 col     = detail::to_u32(draw_v, 1.0f);
+        if (is_hov) {
+            dl->AddLine(ImVec2(x, r_min.y), ImVec2(x, w_max.y), detail::to_u32(draw_v, 0.30f), 7.5f);
+        }
+        dl->AddLine(ImVec2(x, r_min.y), ImVec2(x, w_max.y), col, is_hov ? 3.2f : 2.3f);
         const float fw = 48.0f, fh = 18.0f;
         const float fx0 = align_left ? x : (x - fw);
         dl->AddRectFilled(ImVec2(fx0, r_min.y + 1.0f), ImVec2(fx0 + fw, r_min.y + 1.0f + fh), col, 3.5f);
+        if (is_hov) {
+            dl->AddRect(ImVec2(fx0, r_min.y + 1.0f), ImVec2(fx0 + fw, r_min.y + 1.0f + fh),
+                        detail::to_u32(th.text_primary, 0.95f), 3.5f, 1.6f);
+        }
         const ImVec2 ts = ImGui::CalcTextSize(lbl);
         dl->AddText(ImVec2(fx0 + (fw - ts.x) * 0.5f, r_min.y + 1.0f + (fh - ts.y) * 0.5f),
-                    detail::to_u32(detail::contrast_ink(col_v)), lbl);
+                    detail::to_u32(detail::contrast_ink(draw_v)), lbl);
     };
-    draw_trim_flag(sx, "START", th.cta_green, true);
-    draw_trim_flag(ex, "END", th.danger, false);
+    const bool hov_start = (hov_pre.target == BeatDragTarget::StartMarker || beat_drag_target_ == BeatDragTarget::StartMarker);
+    const bool hov_end   = (hov_pre.target == BeatDragTarget::EndMarker || beat_drag_target_ == BeatDragTarget::EndMarker);
+    draw_trim_flag(sx, "START", th.cta_green, true, hov_start);
+    draw_trim_flag(ex, "END", th.danger, false, hov_end);
 
     const float play_x = time_to_x(play_s);
     dl->AddLine(ImVec2(play_x, r_min.y), ImVec2(play_x, w_max.y), detail::to_u32(th.playhead, 0.95f), 1.9f);
@@ -1531,9 +2433,7 @@ void WorkstationUI::render_beat_setup_stage() {
     ImGui::SetCursorScreenPos(r_min);
     ImGui::InvisibleButton("##beat_canvas_hit", ImVec2(canvas_w, ruler_h + wave_h),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-    const bool hovered  = ImGui::IsItemHovered();
-    const ImGuiIO& io   = ImGui::GetIO();
-    const ImVec2 mp     = io.MousePos;
+    const bool hovered = ImGui::IsItemHovered();
 
     if (hovered) {
         if (std::abs(io.MouseWheel) > 0.0f) {
@@ -1548,36 +2448,25 @@ void WorkstationUI::render_beat_setup_stage() {
         }
     }
 
-    struct BarHit { BeatDragTarget target = BeatDragTarget::None; size_t index = 0; double time_sec = 0.0; int bar_num = 0; };
-    auto hit_test = [&](ImVec2 p) -> BarHit {
-        const bool in_upper = (p.y >= r_min.y && p.y <= r_min.y + 22.0f);
-        const bool in_ruler = (p.y >= r_min.y && p.y <= r_max.y + 6.0f);
-        if ((in_upper && p.x >= sx - 4.0f && p.x <= sx + 48.0f) || std::abs(p.x - sx) <= 7.0f)
-            return {BeatDragTarget::StartMarker, 0, sess.song_start_sec, 0};
-        if ((in_upper && p.x >= ex - 48.0f && p.x <= ex + 4.0f) || std::abs(p.x - ex) <= 7.0f)
-            return {BeatDragTarget::EndMarker, 0, sess.song_end_sec, 0};
-        BarHit best{};
-        float best_dx = 999.0f;
-        for (size_t bi = 0; bi < grid.downbeats_sec.size(); ++bi) {
-            const double bt = grid.downbeats_sec[bi];
-            const float dx  = std::abs(p.x - time_to_x(bt));
-            size_t piv_idx  = 0;
-            const bool is_p = is_bar_pivot(grid, bt, &piv_idx, 0.025);
-            const float tol = in_ruler ? (is_p ? 10.0f : 8.0f) : (is_p ? 7.0f : 5.5f);
-            if (dx <= tol && dx < best_dx) {
-                best_dx = dx;
-                best = {is_p ? BeatDragTarget::PivotMarker : BeatDragTarget::ShadowMarker, is_p ? piv_idx : bi, bt, static_cast<int>(bi + 1)};
-            }
-        }
-        return best;
-    };
-
     if (hovered && beat_drag_target_ == BeatDragTarget::None) {
         if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
             beat_view_scroll_s_ = std::clamp(beat_view_scroll_s_ - io.MouseDelta.x / px_per_s, 0.0f, max_scroll);
         }
         const BarHit hov = hit_test(mp);
-        if (hov.target != BeatDragTarget::None) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        if (hov.target != BeatDragTarget::None) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            if (hov.target == BeatDragTarget::StartMarker) {
+                ImGui::SetTooltip("START Trim Marker — drag to trim intro (Hold Alt to bypass Snap)");
+            } else if (hov.target == BeatDragTarget::EndMarker) {
+                ImGui::SetTooltip("END Trim Marker — drag to trim outro (Hold Alt to bypass Snap)");
+            } else if (hov.target == BeatDragTarget::PivotMarker && hov.index < grid.bar_pivots.size()) {
+                const auto& pv = grid.bar_pivots[hov.index];
+                ImGui::SetTooltip("Bar %d Pivot (%.2f BPM, %d/%d)\nClick to select | Drag to shift | Right-click for menu",
+                                  hov.bar_num, pv.bpm, pv.beats_per_bar, pv.beat_unit);
+            } else if (hov.target == BeatDragTarget::ShadowMarker) {
+                ImGui::SetTooltip("Shadow Bar %d — drag to fine-tune Pivot BPM | Double-click to promote to Pivot", hov.bar_num);
+            }
+        }
 
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             beat_ctx_time_s_        = std::clamp(x_to_time(mp.x), 0.0, src_dur);
@@ -1593,11 +2482,17 @@ void WorkstationUI::render_beat_setup_stage() {
             record_beat_edit("Convert Shadow to Pivot", before);
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             if (hov.target == BeatDragTarget::StartMarker || hov.target == BeatDragTarget::EndMarker) {
-                beat_drag_target_ = hov.target;
-                beat_drag_before_ = capture_beat_snapshot();
+                beat_drag_target_   = hov.target;
+                beat_drag_start_mx_ = mp.x;
+                beat_drag_orig_time_= hov.time_sec;
+                beat_drag_moved_    = false;
+                beat_drag_before_   = capture_beat_snapshot();
             } else if (hov.target == BeatDragTarget::PivotMarker) {
                 beat_drag_target_     = BeatDragTarget::PivotMarker;
                 beat_drag_index_      = hov.index;
+                beat_drag_start_mx_   = mp.x;
+                beat_drag_orig_time_  = hov.time_sec;
+                beat_drag_moved_      = false;
                 selected_pivot_index_ = static_cast<int>(hov.index);
                 beat_drag_before_     = capture_beat_snapshot();
             } else if (hov.target == BeatDragTarget::ShadowMarker) {
@@ -1607,6 +2502,9 @@ void WorkstationUI::render_beat_setup_stage() {
                     beat_drag_target_       = BeatDragTarget::ShadowMarker;
                     beat_drag_index_        = owner_pi;
                     shadow_drag_bar_offset_ = bar_k;
+                    beat_drag_start_mx_     = mp.x;
+                    beat_drag_orig_time_    = hov.time_sec;
+                    beat_drag_moved_        = false;
                     selected_pivot_index_   = static_cast<int>(owner_pi);
                 }
             } else {
@@ -1641,38 +2539,61 @@ void WorkstationUI::render_beat_setup_stage() {
         ImGui::Separator();
         if (ImGui::MenuItem("Set START Here")) {
             const auto before   = capture_beat_snapshot();
-            sess.song_start_sec = std::clamp(beat_ctx_time_s_, 0.0, std::max(0.0, sess.song_end_sec - 0.5));
+            sess.song_start_sec = std::clamp(snap_time_to_grid(beat_ctx_time_s_, grid, src_dur, io.KeyAlt),
+                                             0.0, std::max(0.0, sess.song_end_sec - 0.5));
             notify_grid_edited();
             record_beat_edit("Set START Marker", before);
         }
         if (ImGui::MenuItem("Set END Here")) {
             const auto before = capture_beat_snapshot();
-            sess.song_end_sec = std::clamp(beat_ctx_time_s_, std::min(src_dur, sess.song_start_sec + 0.5), src_dur);
+            sess.song_end_sec = std::clamp(snap_time_to_grid(beat_ctx_time_s_, grid, src_dur, io.KeyAlt),
+                                           std::min(src_dur, sess.song_start_sec + 0.5), src_dur);
             notify_grid_edited();
             record_beat_edit("Set END Marker", before);
         }
         ImGui::EndPopup();
     }
 
+    // Pure delta-based drag with 3px deadzone — single clicking NEVER moves a marker!
     if (beat_drag_target_ != BeatDragTarget::None && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        const double target_t = std::clamp(x_to_time(mp.x), 0.0, src_dur);
-        if (beat_drag_target_ == BeatDragTarget::StartMarker) {
-            sess.song_start_sec = std::clamp(target_t, 0.0, std::max(0.0, sess.song_end_sec - 0.5));
-            notify_grid_edited();
-        } else if (beat_drag_target_ == BeatDragTarget::EndMarker) {
-            sess.song_end_sec = std::clamp(target_t, std::min(src_dur, sess.song_start_sec + 0.5), src_dur);
-            notify_grid_edited();
-        } else if (beat_drag_target_ == BeatDragTarget::PivotMarker) {
-            move_bar_pivot(grid, beat_drag_index_, target_t, src_dur, sess.dynamic_tempo);
-            notify_grid_edited();
-        } else if (beat_drag_target_ == BeatDragTarget::ShadowMarker) {
-            adjust_pivot_bpm_from_shadow(grid, beat_drag_index_, shadow_drag_bar_offset_, target_t, src_dur, sess.dynamic_tempo);
-            notify_grid_edited();
+        const float dx_px = mp.x - beat_drag_start_mx_;
+        if (!beat_drag_moved_ && std::abs(dx_px) >= 3.0f) {
+            beat_drag_moved_ = true;
+        }
+        if (beat_drag_moved_) {
+            const double raw_t = std::clamp(beat_drag_orig_time_ + static_cast<double>(dx_px) / px_per_s, 0.0, src_dur);
+            if (beat_drag_target_ == BeatDragTarget::StartMarker) {
+                const double st = snap_time_to_grid(raw_t, grid, src_dur, io.KeyAlt);
+                sess.song_start_sec = std::clamp(st, 0.0, std::max(0.0, sess.song_end_sec - 0.5));
+                notify_grid_edited();
+                char cb[24]; format_short_clock(sess.song_start_sec, cb, sizeof(cb));
+                ImGui::SetTooltip("START: %s", cb);
+            } else if (beat_drag_target_ == BeatDragTarget::EndMarker) {
+                const double et = snap_time_to_grid(raw_t, grid, src_dur, io.KeyAlt);
+                sess.song_end_sec = std::clamp(et, std::min(src_dur, sess.song_start_sec + 0.5), src_dur);
+                notify_grid_edited();
+                char cb[24]; format_short_clock(sess.song_end_sec, cb, sizeof(cb));
+                ImGui::SetTooltip("END: %s", cb);
+            } else if (beat_drag_target_ == BeatDragTarget::PivotMarker) {
+                move_bar_pivot(grid, beat_drag_index_, raw_t, src_dur, sess.dynamic_tempo);
+                notify_grid_edited();
+                char cb[24]; format_short_clock(raw_t, cb, sizeof(cb));
+                ImGui::SetTooltip("Pivot P%zu: %s (%+.3fs)", beat_drag_index_ + 1, cb, raw_t - beat_drag_orig_time_);
+            } else if (beat_drag_target_ == BeatDragTarget::ShadowMarker) {
+                adjust_pivot_bpm_from_shadow(grid, beat_drag_index_, shadow_drag_bar_offset_, raw_t, src_dur, sess.dynamic_tempo);
+                notify_grid_edited();
+                if (beat_drag_index_ < grid.bar_pivots.size()) {
+                    ImGui::SetTooltip("Pivot P%zu BPM: %.2f", beat_drag_index_ + 1, grid.bar_pivots[beat_drag_index_].bpm);
+                }
+            }
         }
     } else if (beat_drag_target_ != BeatDragTarget::None) {
-        record_beat_edit("Edit Beat Grid", beat_drag_before_);
+        if (beat_drag_moved_) {
+            record_beat_edit("Edit Beat Grid", beat_drag_before_);
+        }
         beat_drag_target_ = BeatDragTarget::None;
+        beat_drag_moved_  = false;
     }
 
     ImGui::SetCursorScreenPos(ImVec2(origin.x, w_max.y + 4.0f));
@@ -1698,13 +2619,17 @@ void WorkstationUI::render_studio_stage() {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_panel);
     ImGui::BeginChild("##StudioTools", ImVec2(0.0f, 38.0f), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
+    ImGui::BeginDisabled(!history_.can_undo());
     if (ui_icons::icon_button("##st_undo", Icon::Undo, "Undo (Ctrl+Z)", false, th.accent, ImVec2(24.0f, 24.0f))) {
         if (history_.undo(sess)) apply_undo_redo_sync();
     }
+    ImGui::EndDisabled();
     ImGui::SameLine(0.0f, 2.0f);
+    ImGui::BeginDisabled(!history_.can_redo());
     if (ui_icons::icon_button("##st_redo", Icon::Redo, "Redo (Ctrl+Shift+Z)", false, th.accent, ImVec2(24.0f, 24.0f))) {
         if (history_.redo(sess)) apply_undo_redo_sync();
     }
+    ImGui::EndDisabled();
 
     ImGui::SameLine(0.0f, 10.0f);
     const bool is_seek = (timeline_tool_ == TimelineTool::Seek);
@@ -1755,23 +2680,15 @@ void WorkstationUI::render_studio_stage() {
         }
     }
 
-    // Right-aligned Zoom, Show Silent Stems, Bottom Rack toggle
-    const float rx = ImGui::GetWindowWidth() - 210.0f;
+    // Right-aligned Show Silent Stems & Bottom Rack toggle (Zoom, Fit, Follow & Snap live in shared Top Bar)
+    const float rx = ImGui::GetWindowWidth() - 148.0f;
     if (rx > ImGui::GetCursorPosX() + 6.0f) ImGui::SameLine(rx);
     else ImGui::SameLine(0.0f, 8.0f);
 
     ImGui::Checkbox("All", &project_.ui.show_silent_stems);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show silent/inactive stems");
-    ImGui::SameLine(0.0f, 6.0f);
-    if (ui_icons::icon_button("##st_zout", Icon::ZoomOut, "Zoom Out", false, th.accent, ImVec2(24.0f, 24.0f))) {
-        project_.ui.timeline_px_per_sec = std::clamp(project_.ui.timeline_px_per_sec / 1.3f, 18.0f, 600.0f);
-    }
-    ImGui::SameLine(0.0f, 2.0f);
-    if (ui_icons::icon_button("##st_zin", Icon::ZoomIn, "Zoom In", false, th.accent, ImVec2(24.0f, 24.0f))) {
-        project_.ui.timeline_px_per_sec = std::clamp(project_.ui.timeline_px_per_sec * 1.3f, 18.0f, 600.0f);
-    }
-    ImGui::SameLine(0.0f, 6.0f);
-    if (ImGui::Button(project_.ui.show_bottom_rack ? "Hide Lab" : "Show Lab", ImVec2(72.0f, 24.0f))) {
+    ImGui::SameLine(0.0f, 8.0f);
+    if (ImGui::Button(project_.ui.show_bottom_rack ? "Hide Lab" : "Show Lab", ImVec2(76.0f, 24.0f))) {
         project_.ui.show_bottom_rack = !project_.ui.show_bottom_rack;
     }
 
@@ -1782,7 +2699,7 @@ void WorkstationUI::render_studio_stage() {
     const float total_h = ImGui::GetContentRegionAvail().y;
     float rack_h = 0.0f;
     if (project_.ui.show_bottom_rack) {
-        project_.ui.bottom_rack_height = std::clamp(project_.ui.bottom_rack_height, 160.0f, std::max(180.0f, total_h - 140.0f));
+        project_.ui.bottom_rack_height = std::clamp(project_.ui.bottom_rack_height, 180.0f, std::max(200.0f, total_h - 140.0f));
         rack_h = project_.ui.bottom_rack_height;
     }
     const float tracks_h = std::max(120.0f, total_h - (project_.ui.show_bottom_rack ? (rack_h + 7.0f) : 0.0f));
@@ -1790,7 +2707,7 @@ void WorkstationUI::render_studio_stage() {
     // 2. Stem Tracks Timeline & Mixer Strip
     ImGui::BeginChild("##StemTracksArea", ImVec2(0.0f, tracks_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
 
-    const float header_w   = 320.0f;
+    const float header_w   = kStudioHeaderW;
     const float avail_w    = ImGui::GetContentRegionAvail().x;
     const float wave_w     = std::max(160.0f, avail_w - header_w - 6.0f);
     const float min_fit_px = std::clamp(wave_w / static_cast<float>(dur), 18.0f, 200.0f);
@@ -1803,12 +2720,13 @@ void WorkstationUI::render_studio_stage() {
 
     const float px_per_s   = std::clamp(project_.ui.timeline_px_per_sec, 18.0f, 600.0f);
     const double play_s    = audio_.position_seconds();
+    // Freeze Follow Playhead while any interactive drag is active so timeline never jumps under mouse!
     if (snap_scroll_to_playhead_) {
         const float px = static_cast<float>(play_s - timeline_scroll_s_) * px_per_s;
         if (px < wave_w * 0.05f || px > wave_w * 0.92f) {
             timeline_scroll_s_ = static_cast<float>(std::max(0.0, play_s - (wave_w * 0.20f) / px_per_s));
         }
-    } else if (follow_playhead_ && audio_.is_playing()) {
+    } else if (follow_playhead_ && audio_.is_playing() && !is_any_timeline_drag_active()) {
         const float px = static_cast<float>(play_s - timeline_scroll_s_) * px_per_s;
         if (px > wave_w * 0.80f || px < wave_w * 0.04f) {
             timeline_scroll_s_ = static_cast<float>(std::max(0.0, play_s - (wave_w * 0.16f) / px_per_s));
@@ -1824,16 +2742,40 @@ void WorkstationUI::render_studio_stage() {
     const float ruler_h    = 28.0f;
     const ImVec2 r_min(area_p0.x + header_w, area_p0.y);
     const ImVec2 r_max(r_min.x + wave_w, r_min.y + ruler_h);
+    // Record exact horizontal timeline bounds so bottom Pitch Editor & Spectrogram align pixel-for-pixel!
+    studio_timeline_x0_    = r_min.x;
+    studio_timeline_w_     = wave_w;
+
     auto time_to_x = [&](double t) -> float { return r_min.x + static_cast<float>(t - view_t0) * px_per_s; };
     auto x_to_time = [&](float x) -> double { return view_t0 + static_cast<double>(x - r_min.x) / px_per_s; };
 
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 mp   = io.MousePos;
+    const bool no_pop = !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+
+    const float lx0 = time_to_x(project_.ui.loop_start_sec);
+    const float lx1 = time_to_x(project_.ui.loop_end_sec);
+    const bool in_ruler_pre = no_pop && mp.x >= r_min.x && mp.x <= r_max.x && mp.y >= r_min.y && mp.y <= r_max.y;
+    const bool hov_l_start  = (loop_drag_target_ == LoopDragTarget::LoopStart) ||
+                              (in_ruler_pre && loop_drag_target_ == LoopDragTarget::None && std::abs(mp.x - lx0) <= 9.0f);
+    const bool hov_l_end    = (loop_drag_target_ == LoopDragTarget::LoopEnd) ||
+                              (in_ruler_pre && loop_drag_target_ == LoopDragTarget::None && !hov_l_start && std::abs(mp.x - lx1) <= 9.0f);
+    const bool hov_l_bar    = (loop_drag_target_ == LoopDragTarget::LoopMove) ||
+                              (in_ruler_pre && loop_drag_target_ == LoopDragTarget::None && !hov_l_start && !hov_l_end &&
+                               mp.y <= r_min.y + 12.0f && mp.x > lx0 + 9.0f && mp.x < lx1 - 9.0f);
+
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(area_p0, ImVec2(r_min.x, r_max.y), detail::to_u32(th.bg_ruler));
-    dl->AddText(ImVec2(area_p0.x + 10.0f, area_p0.y + 6.0f), detail::to_u32(th.text_secondary), "STEM MIXER (M/S  Gain  Pan  EQ)");
+    dl->AddRectFilled(area_p0, ImVec2(r_min.x - 2.0f, r_max.y), detail::to_u32(th.bg_ruler));
+    dl->AddText(ImVec2(area_p0.x + 8.0f, area_p0.y + 6.0f), detail::to_u32(th.text_secondary), "STEM MIXER (M/S  Gain  Pan  EQ)");
     dl->AddRectFilled(r_min, r_max, detail::to_u32(th.bg_ruler));
     dl->PushClipRect(r_min, r_max, true);
 
     const auto& bg = sess.active_beat_grid();
+    for (double bt : bg.beats_sec) {
+        if (bt < view_t0 - 0.1 || bt > view_t1 + 0.1) continue;
+        const float x = time_to_x(bt);
+        dl->AddLine(ImVec2(x, r_max.y - 5.0f), ImVec2(x, r_max.y), detail::to_u32(th.grid_beat, 0.70f), 1.0f);
+    }
     for (size_t bi = 0; bi < bg.downbeats_sec.size(); ++bi) {
         const double bt = bg.downbeats_sec[bi];
         if (bt < view_t0 - 0.5 || bt > view_t1 + 0.5) continue;
@@ -1844,49 +2786,104 @@ void WorkstationUI::render_studio_stage() {
         dl->AddText(ImVec2(x + 4.0f, r_min.y + 6.0f), detail::to_u32(th.text_secondary), bl);
     }
 
-    // Loop bar highlight + Loop Start / End draggable handles
-    const float lx0 = time_to_x(project_.ui.loop_start_sec);
-    const float lx1 = time_to_x(project_.ui.loop_end_sec);
-    if (project_.ui.loop_enabled) {
-        dl->AddRectFilled(ImVec2(lx0, r_min.y), ImVec2(lx1, r_max.y), detail::to_u32(th.accent, 0.28f));
+    // Loop bar highlight + Loop Start / End draggable handles with clear hover highlights
+    if (project_.ui.loop_enabled || hov_l_bar || hov_l_start || hov_l_end) {
+        const float alpha = hov_l_bar ? 0.42f : (project_.ui.loop_enabled ? 0.28f : 0.14f);
+        dl->AddRectFilled(ImVec2(lx0, r_min.y), ImVec2(lx1, r_max.y), detail::to_u32(th.accent, alpha));
+        dl->AddLine(ImVec2(lx0, r_min.y + 1.0f), ImVec2(lx1, r_min.y + 1.0f),
+                    detail::to_u32(hov_l_bar ? th.text_primary : th.accent, 0.90f), hov_l_bar ? 2.5f : 1.5f);
     }
-    dl->AddTriangleFilled(ImVec2(lx0, r_min.y), ImVec2(lx0 + 8.0f, r_min.y), ImVec2(lx0, r_min.y + 10.0f),
-                          detail::to_u32(project_.ui.loop_enabled ? th.accent : th.text_disabled));
-    dl->AddTriangleFilled(ImVec2(lx1, r_min.y), ImVec2(lx1 - 8.0f, r_min.y), ImVec2(lx1, r_min.y + 10.0f),
-                          detail::to_u32(project_.ui.loop_enabled ? th.accent : th.text_disabled));
+    {
+        const ImVec4 c0 = hov_l_start ? detail::lift(th.accent, 0.20f) : (project_.ui.loop_enabled ? th.accent : th.text_disabled);
+        const ImVec4 c1 = hov_l_end   ? detail::lift(th.accent, 0.20f) : (project_.ui.loop_enabled ? th.accent : th.text_disabled);
+        const float sz0 = hov_l_start ? 11.0f : 8.5f;
+        const float sz1 = hov_l_end   ? 11.0f : 8.5f;
+        dl->AddLine(ImVec2(lx0, r_min.y), ImVec2(lx0, r_max.y), detail::to_u32(c0, hov_l_start ? 1.0f : 0.85f), hov_l_start ? 2.6f : 1.6f);
+        dl->AddTriangleFilled(ImVec2(lx0, r_min.y), ImVec2(lx0 + sz0, r_min.y), ImVec2(lx0, r_min.y + sz0 + 1.5f), detail::to_u32(c0));
+        dl->AddLine(ImVec2(lx1, r_min.y), ImVec2(lx1, r_max.y), detail::to_u32(c1, hov_l_end ? 1.0f : 0.85f), hov_l_end ? 2.6f : 1.6f);
+        dl->AddTriangleFilled(ImVec2(lx1, r_min.y), ImVec2(lx1 - sz1, r_min.y), ImVec2(lx1, r_min.y + sz1 + 1.5f), detail::to_u32(c1));
+    }
 
     const float px_play = time_to_x(play_s);
     dl->AddTriangleFilled(ImVec2(px_play - 5.0f, r_max.y - 8.0f), ImVec2(px_play + 5.0f, r_max.y - 8.0f),
                           ImVec2(px_play, r_max.y), detail::to_u32(th.playhead));
     dl->PopClipRect();
 
-    // Ruler interaction (seek + drag loop markers)
+    // Ruler interaction (zoom, seek, delta-drag & beat-snap loop start/end/bar)
     ImGui::SetCursorScreenPos(r_min);
     ImGui::InvisibleButton("##studio_ruler_hit", ImVec2(wave_w, ruler_h),
-                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
-    const ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 mp   = io.MousePos;
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
     if (ImGui::IsItemHovered()) {
+        if (std::abs(io.MouseWheel) > 0.0f) {
+            const double anchor_t = x_to_time(mp.x);
+            const float new_px = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 18.0f, 600.0f);
+            project_.ui.timeline_px_per_sec = new_px;
+            const float nm = std::max(0.0f, static_cast<float>(dur) - (wave_w / new_px) * 0.98f);
+            timeline_scroll_s_ = std::clamp(static_cast<float>(anchor_t - static_cast<double>(mp.x - r_min.x) / new_px), 0.0f, nm);
+        }
+        if (std::abs(io.MouseWheelH) > 0.0f) {
+            timeline_scroll_s_ = std::clamp(timeline_scroll_s_ + io.MouseWheelH * (95.0f / px_per_s), 0.0f, max_scroll);
+        }
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+            timeline_scroll_s_ = std::clamp(timeline_scroll_s_ - io.MouseDelta.x / px_per_s, 0.0f, max_scroll);
+        }
+
+        if (hov_l_start) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            ImGui::SetTooltip("Loop Start — drag to adjust (Alt bypasses Snap)");
+        } else if (hov_l_end) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            ImGui::SetTooltip("Loop End — drag to adjust (Alt bypasses Snap)");
+        } else if (hov_l_bar) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Loop Region — drag to slide whole loop (Alt bypasses Snap)");
+        }
+
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            if (std::abs(mp.x - lx0) <= 9.0f) loop_drag_target_ = LoopDragTarget::LoopStart;
-            else if (std::abs(mp.x - lx1) <= 9.0f) loop_drag_target_ = LoopDragTarget::LoopEnd;
-            else audio_.seek_seconds(std::clamp(x_to_time(mp.x), 0.0, dur));
+            if (hov_l_start || hov_l_end || hov_l_bar) {
+                loop_drag_target_   = hov_l_start ? LoopDragTarget::LoopStart
+                                                  : (hov_l_end ? LoopDragTarget::LoopEnd : LoopDragTarget::LoopMove);
+                loop_drag_start_mx_ = mp.x;
+                loop_drag_orig_t0_  = project_.ui.loop_start_sec;
+                loop_drag_orig_t1_  = project_.ui.loop_end_sec;
+                loop_drag_moved_    = false;
+            } else {
+                audio_.seek_seconds(std::clamp(x_to_time(mp.x), 0.0, dur));
+            }
         }
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-            loop_ctx_time_s_ = std::clamp(x_to_time(mp.x), 0.0, dur);
+            loop_ctx_time_s_ = snap_time_to_grid(std::clamp(x_to_time(mp.x), 0.0, dur), bg, dur, io.KeyAlt);
             ImGui::OpenPopup("##LoopRulerCtx");
         }
     }
     if (loop_drag_target_ != LoopDragTarget::None && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        const double t = std::clamp(x_to_time(mp.x), 0.0, dur);
-        if (loop_drag_target_ == LoopDragTarget::LoopStart) {
-            project_.ui.loop_start_sec = std::clamp(t, 0.0, std::max(0.0, project_.ui.loop_end_sec - 0.1));
-        } else {
-            project_.ui.loop_end_sec = std::clamp(t, std::min(dur, project_.ui.loop_start_sec + 0.1), dur);
+        ImGui::SetMouseCursor(loop_drag_target_ == LoopDragTarget::LoopMove ? ImGuiMouseCursor_Hand : ImGuiMouseCursor_ResizeEW);
+        const float dx_px = mp.x - loop_drag_start_mx_;
+        if (!loop_drag_moved_ && std::abs(dx_px) >= 3.0f) loop_drag_moved_ = true;
+        if (loop_drag_moved_) {
+            const double dt = static_cast<double>(dx_px) / px_per_s;
+            if (loop_drag_target_ == LoopDragTarget::LoopStart) {
+                const double t = snap_time_to_grid(loop_drag_orig_t0_ + dt, bg, dur, io.KeyAlt);
+                project_.ui.loop_start_sec = std::clamp(t, 0.0, std::max(0.0, project_.ui.loop_end_sec - 0.1));
+            } else if (loop_drag_target_ == LoopDragTarget::LoopEnd) {
+                const double t = snap_time_to_grid(loop_drag_orig_t1_ + dt, bg, dur, io.KeyAlt);
+                project_.ui.loop_end_sec = std::clamp(t, std::min(dur, project_.ui.loop_start_sec + 0.1), dur);
+            } else {
+                const double span = std::max(0.1, loop_drag_orig_t1_ - loop_drag_orig_t0_);
+                double nt0 = snap_time_to_grid(loop_drag_orig_t0_ + dt, bg, std::max(0.0, dur - span), io.KeyAlt);
+                nt0        = std::clamp(nt0, 0.0, std::max(0.0, dur - span));
+                project_.ui.loop_start_sec = nt0;
+                project_.ui.loop_end_sec   = std::min(dur, nt0 + span);
+            }
+            audio_.set_loop(project_.ui.loop_enabled, project_.ui.loop_start_sec, project_.ui.loop_end_sec);
+            char b0[24], b1[24];
+            format_short_clock(project_.ui.loop_start_sec, b0, sizeof(b0));
+            format_short_clock(project_.ui.loop_end_sec, b1, sizeof(b1));
+            ImGui::SetTooltip("Loop: %s – %s", b0, b1);
         }
-        audio_.set_loop(project_.ui.loop_enabled, project_.ui.loop_start_sec, project_.ui.loop_end_sec);
     } else if (loop_drag_target_ != LoopDragTarget::None) {
         loop_drag_target_ = LoopDragTarget::None;
+        loop_drag_moved_  = false;
     }
 
     if (ImGui::BeginPopup("##LoopRulerCtx")) {
@@ -1903,81 +2900,361 @@ void WorkstationUI::render_studio_stage() {
         ImGui::EndPopup();
     }
 
-    // Section Banner + Timeline Chord Lane directly below bar ruler!
+    // Section Banner + Timeline Chord Label Lane + Guitar Chords Diagram Lane directly below bar ruler!
     float lanes_h = 0.0f;
     const int transpose_i = static_cast<int>(std::lround(sess.master.transpose_semitones));
+    project_.ui.guitar_capo_fret = std::clamp(project_.ui.guitar_capo_fret, 0, 11);
+    project_.ui.guitar_tuning    = std::clamp(project_.ui.guitar_tuning, 0, kNumGuitarTunings - 1);
+    const int capo_fret          = project_.ui.guitar_capo_fret;
+    const auto gtr_tuning        = static_cast<GuitarTuning>(project_.ui.guitar_tuning);
+    const auto& tuning_spec      = guitar_tuning_spec(gtr_tuning);
+    const int guitar_tr          = transpose_i - capo_fret;
+    const int shape_lbl_tr       = guitar_tr + tuning_spec.shape_offset;
+
+    // Keep whole-song Capo Suggestion cached (recomputed only on harmony/transpose/tuning change)
+    if (sess.harmony.analyzed && !sess.harmony.chords.empty()) {
+        if (capo_sugg_dirty_ ||
+            cached_capo_tr_ != transpose_i ||
+            cached_capo_chords_n_ != sess.harmony.chords.size() ||
+            cached_capo_key_pc_ != sess.harmony.key.tonic_pc ||
+            cached_capo_key_mode_ != static_cast<int>(sess.harmony.key.mode) ||
+            cached_capo_tuning_ != project_.ui.guitar_tuning) {
+            cached_capo_sugg_     = suggest_guitar_capo(sess.harmony, transpose_i, 7, gtr_tuning);
+            cached_capo_tr_       = transpose_i;
+            cached_capo_chords_n_ = sess.harmony.chords.size();
+            cached_capo_key_pc_   = sess.harmony.key.tonic_pc;
+            cached_capo_key_mode_ = static_cast<int>(sess.harmony.key.mode);
+            cached_capo_tuning_   = project_.ui.guitar_tuning;
+            capo_sugg_dirty_      = false;
+        }
+    }
+
     if (sess.harmony.analyzed && (!sess.harmony.sections.empty() || !sess.harmony.chords.empty())) {
         const float sec_h = sess.harmony.sections.empty() ? 0.0f : 20.0f;
         const float ch_h  = sess.harmony.chords.empty() ? 0.0f : 22.0f;
-        lanes_h = sec_h + ch_h;
+        const float gtr_h = (!sess.harmony.chords.empty() && project_.ui.show_guitar_chords_track) ? 68.0f : 0.0f;
+        lanes_h = sec_h + ch_h + gtr_h;
 
         const ImVec2 l0(r_min.x, r_max.y);
         const ImVec2 l1(r_max.x, r_max.y + lanes_h);
 
-        // Left labels for Section & Chord lanes
-        dl->AddRectFilled(ImVec2(area_p0.x, r_max.y), ImVec2(r_min.x, l1.y), detail::to_u32(th.bg_panel));
+        // Left lane header panel (Sections + Chords + Guitar Capo controls)
+        dl->AddRectFilled(ImVec2(area_p0.x, r_max.y), ImVec2(r_min.x - 2.0f, l1.y), detail::to_u32(th.bg_panel));
         if (sec_h > 0.0f) {
             dl->AddText(ImVec2(area_p0.x + 10.0f, r_max.y + 3.0f), detail::to_u32(th.text_disabled), "SECTIONS (dbl-click = loop)");
         }
         if (ch_h > 0.0f) {
-            dl->AddText(ImVec2(area_p0.x + 10.0f, r_max.y + sec_h + 3.0f), detail::to_u32(th.accent),
+            const float ch_hdr_y = r_max.y + sec_h;
+            dl->AddText(ImVec2(area_p0.x + 10.0f, ch_hdr_y + 3.0f), detail::to_u32(th.accent),
                         ("CHORDS  (" + sess.harmony.key.label(transpose_i) + ")").c_str());
+            // Compact Guitar Track show/hide toggle on right edge of CHORDS header
+            ImGui::SetCursorScreenPos(ImVec2(r_min.x - 42.0f, ch_hdr_y + 2.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, project_.ui.show_guitar_chords_track ? th.cta_green : th.bg_button);
+            ImGui::PushStyleColor(ImGuiCol_Text, project_.ui.show_guitar_chords_track ? detail::contrast_ink(th.cta_green) : th.text_secondary);
+            if (ImGui::Button("Gtr##tog_gtr_lane", ImVec2(34.0f, 18.0f))) {
+                project_.ui.show_guitar_chords_track = !project_.ui.show_guitar_chords_track;
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show / hide Guitar Chords & Capo track below Chords lane");
+            ImGui::PopStyleColor(2);
+            ImGui::PopStyleVar();
+        }
+        if (gtr_h > 0.0f) {
+            const float g_hdr_y = r_max.y + sec_h + ch_h;
+            dl->AddLine(ImVec2(area_p0.x + 4.0f, g_hdr_y), ImVec2(r_min.x - 6.0f, g_hdr_y), detail::to_u32(th.border_subtle, 0.8f), 1.0f);
+            dl->AddText(ImVec2(area_p0.x + 10.0f, g_hdr_y + 6.0f), detail::to_u32(th.cta_green), "GUITAR");
+
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 2.0f));
+
+            // Row 1: Tuning selector + Capo selector side by side
+            ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 60.0f, g_hdr_y + 3.0f));
+            ImGui::SetNextItemWidth(104.0f);
+            const bool alt_tuning = (gtr_tuning != GuitarTuning::Standard);
+            if (alt_tuning) ImGui::PushStyleColor(ImGuiCol_FrameBg, detail::mix_col(th.bg_input, th.cta_green, 0.24f));
+            if (ImGui::BeginCombo("##gtr_tuning_top", tuning_spec.short_name)) {
+                for (int ti = 0; ti < kNumGuitarTunings; ++ti) {
+                    const auto& ts  = guitar_tuning_spec(static_cast<GuitarTuning>(ti));
+                    const bool is_s = (project_.ui.guitar_tuning == ti);
+                    if (ImGui::Selectable(ts.display_name, is_s)) {
+                        project_.ui.guitar_tuning = ti;
+                        capo_sugg_dirty_          = true;
+                    }
+                    if (is_s) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+            if (alt_tuning) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Guitar Tuning: %s\nAdjusts chord diagrams, string labels & capo suggestions",
+                                  tuning_spec.display_name);
+            }
+
+            static const char* kCapoLabels[12] = {
+                "Capo Off", "Capo 1", "Capo 2", "Capo 3", "Capo 4", "Capo 5",
+                "Capo 6", "Capo 7", "Capo 8", "Capo 9", "Capo 10", "Capo 11"};
+            ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 168.0f, g_hdr_y + 3.0f));
+            ImGui::SetNextItemWidth(86.0f);
+            if (capo_fret > 0) ImGui::PushStyleColor(ImGuiCol_FrameBg, detail::mix_col(th.bg_input, th.warning_gold, 0.25f));
+            if (ImGui::Combo("##gtr_capo_top", &project_.ui.guitar_capo_fret, kCapoLabels, 12)) {
+                project_.ui.guitar_capo_fret = std::clamp(project_.ui.guitar_capo_fret, 0, 11);
+            }
+            if (capo_fret > 0) ImGui::PopStyleColor();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Guitar Capo fret (0..11) — adjusts all guitar chord shapes & diagrams below");
+            }
+
+            auto compact_key_str = [&](int shift_semi) -> std::string {
+                const int pc = ((sess.harmony.key.tonic_pc + shift_semi) % 12 + 12) % 12;
+                const char* m = "Maj";
+                switch (sess.harmony.key.mode) {
+                    case ScaleMode::Ionian:        m = " Maj";   break;
+                    case ScaleMode::Aeolian:       m = "m";      break;
+                    case ScaleMode::Dorian:        m = " Dor";   break;
+                    case ScaleMode::Mixolydian:    m = " Mix";   break;
+                    case ScaleMode::Phrygian:      m = " Phr";   break;
+                    case ScaleMode::Lydian:        m = " Lyd";   break;
+                    case ScaleMode::HarmonicMinor: m = " H.Min"; break;
+                    case ScaleMode::Chromatic:     m = " Chr";   break;
+                }
+                return std::string(pitch_class_name(pc)) + m;
+            };
+
+            // Row 2: Played key readout + quick Off button OR one-click Capo Suggestion pill!
+            ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 10.0f, g_hdr_y + 27.0f));
+            if (capo_fret > 0) {
+                ImGui::TextColored(th.warning_gold, "Plays in %s (-%dst)",
+                                   compact_key_str(shape_lbl_tr).c_str(), capo_fret);
+                ImGui::SetCursorScreenPos(ImVec2(r_min.x - 42.0f, g_hdr_y + 26.0f));
+                if (ImGui::Button("Off##clr_capo_top", ImVec2(34.0f, 18.0f))) {
+                    project_.ui.guitar_capo_fret = 0;
+                }
+            } else if (cached_capo_sugg_.recommended) {
+                char sbtn[96];
+                const std::string skey = compact_key_str(transpose_i - cached_capo_sugg_.capo_fret + tuning_spec.shape_offset);
+                std::snprintf(sbtn, sizeof(sbtn), "Try Capo %d (%s, %d%% open)##apply_capo_sugg",
+                              cached_capo_sugg_.capo_fret, skey.c_str(),
+                              cached_capo_sugg_.open_pct_at_capo);
+                const ImVec4 pill_bg  = detail::mix_col(th.bg_button, th.warning_gold, th.is_light ? 0.36f : 0.28f);
+                const ImVec4 pill_hov = detail::mix_col(th.bg_button_hover, th.warning_gold, th.is_light ? 0.50f : 0.44f);
+                const ImVec4 pill_fg  = th.is_light ? detail::contrast_ink(pill_bg) : th.warning_gold;
+                ImGui::PushStyleColor(ImGuiCol_Button, pill_bg);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pill_hov);
+                ImGui::PushStyleColor(ImGuiCol_Text, pill_fg);
+                if (ImGui::Button(sbtn, ImVec2(header_w - 22.0f, 19.0f))) {
+                    project_.ui.guitar_capo_fret = cached_capo_sugg_.capo_fret;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Suggested for %s: plays in %s, raising open/easy chords from %d%% to %d%%!\nClick to apply Capo %d.",
+                                      tuning_spec.short_name,
+                                      cached_capo_sugg_.played_key_label.c_str(),
+                                      cached_capo_sugg_.open_pct_at_0, cached_capo_sugg_.open_pct_at_capo,
+                                      cached_capo_sugg_.capo_fret);
+                }
+                ImGui::PopStyleColor(3);
+            } else {
+                ImGui::TextDisabled("No capo needed (%d%% open)", cached_capo_sugg_.open_pct_at_0);
+            }
+
+            // Row 3: Secondary suggestion shortcut OR active tuning open-string readout
+            ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 10.0f, g_hdr_y + 48.0f));
+            if (capo_fret > 0 && cached_capo_sugg_.recommended && capo_fret != cached_capo_sugg_.capo_fret) {
+                char alt_btn[64];
+                const std::string skey = compact_key_str(transpose_i - cached_capo_sugg_.capo_fret + tuning_spec.shape_offset);
+                std::snprintf(alt_btn, sizeof(alt_btn), "Suggested: Capo %d (%s)##apply_capo_alt",
+                              cached_capo_sugg_.capo_fret, skey.c_str());
+                if (ImGui::SmallButton(alt_btn)) {
+                    project_.ui.guitar_capo_fret = cached_capo_sugg_.capo_fret;
+                }
+            } else if (alt_tuning) {
+                ImGui::TextColored(th.cta_green, "%s", tuning_spec.notes_label);
+                if (capo_fret > 0) {
+                    ImGui::SameLine(0.0f, 8.0f);
+                    ImGui::TextDisabled("| Capo %d", capo_fret);
+                }
+            } else if (capo_fret > 0) {
+                ImGui::TextDisabled("%s  |  Capo %d", tuning_spec.notes_label, capo_fret);
+            } else {
+                ImGui::TextDisabled("%s  |  Dbl-click=loop", tuning_spec.notes_label);
+            }
+            ImGui::PopStyleVar();
         }
 
         dl->AddRectFilled(l0, l1, detail::to_u32(th.bg_canvas));
         dl->PushClipRect(l0, l1, true);
 
-        // Draw Song Sections
+        // Draw Song Sections with hover highlights
+        const bool in_lanes_pre = no_pop && mp.x >= l0.x && mp.x <= l1.x && mp.y >= l0.y && mp.y <= l1.y;
+        const double hov_lane_t = in_lanes_pre ? std::clamp(x_to_time(mp.x), 0.0, dur) : -1.0;
         static const ImVec4 kSecCols[6] = {
             detail::rgb(86, 148, 224), detail::rgb(78, 186, 142), detail::rgb(232, 134, 72),
             detail::rgb(176, 118, 232), detail::rgb(224, 178, 66), detail::rgb(122, 136, 158)
         };
         if (sec_h > 0.0f) {
+            const bool in_sec_row = in_lanes_pre && mp.y < l0.y + sec_h;
             for (const auto& sec : sess.harmony.sections) {
                 const float x0 = std::max(l0.x, time_to_x(sec.start_sec));
                 const float x1 = std::min(l1.x, time_to_x(sec.end_sec));
                 if (x1 <= x0 + 2.0f) continue;
+                const bool hov = in_sec_row && hov_lane_t >= sec.start_sec && hov_lane_t < sec.end_sec;
                 const ImVec4 c = kSecCols[static_cast<size_t>(std::abs(sec.color_idx) % 6)];
-                dl->AddRectFilled(ImVec2(x0 + 1.0f, l0.y + 1.0f), ImVec2(x1 - 1.0f, l0.y + sec_h - 1.0f), detail::to_u32(c, 0.32f), 3.0f);
-                dl->AddRect(ImVec2(x0 + 1.0f, l0.y + 1.0f), ImVec2(x1 - 1.0f, l0.y + sec_h - 1.0f), detail::to_u32(c, 0.78f), 3.0f);
+                dl->AddRectFilled(ImVec2(x0 + 1.0f, l0.y + 1.0f), ImVec2(x1 - 1.0f, l0.y + sec_h - 1.0f),
+                                  detail::to_u32(hov ? detail::lift(c, 0.12f) : c, hov ? 0.56f : 0.32f), 3.0f);
+                dl->AddRect(ImVec2(x0 + 1.0f, l0.y + 1.0f), ImVec2(x1 - 1.0f, l0.y + sec_h - 1.0f),
+                            detail::to_u32(hov ? th.text_primary : c, hov ? 0.95f : 0.78f), 3.0f, hov ? 1.6f : 1.0f);
                 if (x1 - x0 > 32.0f) {
                     dl->AddText(ImVec2(x0 + 6.0f, l0.y + 3.0f), detail::to_u32(th.text_primary), sec.label.c_str());
                 }
             }
         }
 
-        // Draw Beat-Synced Chords
+        // Draw Beat-Synced Chords label lane + Guitar Chord Diagrams lane directly below!
         if (ch_h > 0.0f) {
             const float cy0 = l0.y + sec_h;
             const float cy1 = cy0 + ch_h;
+            const float gy0 = cy1;
+            const float gy1 = gy0 + gtr_h;
+            const bool in_ch_or_gtr = in_lanes_pre && mp.y >= cy0 && mp.y <= gy1;
+            const int key_t         = sess.harmony.key.tonic_pc;
+            auto top_roman = [&](const ChordEvent& ch) -> std::string {
+                if (ch.root_pc < 0) return "";
+                static const char* kMajDeg[12] = {"I","bII","II","bIII","III","IV","#IV","V","bVI","VI","bVII","VII"};
+                static const char* kMinDeg[12] = {"i","bii","ii","biii","iii","iv","#iv","v","bvi","vi","bvii","vii"};
+                const int rel = ((ch.root_pc - key_t) % 12 + 12) % 12;
+                const bool is_min = (!ch.quality.empty() && (ch.quality[0] == 'm' && ch.quality.rfind("maj", 0) != 0)) ||
+                                    ch.quality == "dim";
+                return std::string(is_min ? kMinDeg[rel] : kMajDeg[rel]) + (ch.quality == "dim" ? "o" : "");
+            };
+            auto top_tint = [&](const ChordEvent& ch) -> ImVec4 {
+                if (ch.root_pc < 0) return th.bg_panel;
+                const int rel = ((ch.root_pc - key_t) % 12 + 12) % 12;
+                if (rel == 0) return detail::mix_col(th.bg_header, th.accent, 0.24f);
+                if (rel == 5 || rel == 2) return detail::mix_col(th.bg_header, th.cta_green, 0.20f);
+                if (rel == 7 || rel == 11) return detail::mix_col(th.bg_header, th.warning_gold, 0.20f);
+                if (rel == 9 || rel == 4) return detail::mix_col(th.bg_header, detail::rgb(168, 124, 224), 0.18f);
+                return detail::mix_col(th.bg_header, detail::rgb(220, 126, 98), 0.16f);
+            };
+
+            // Subtle bar grid separators inside Guitar track
+            if (gtr_h > 0.0f) {
+                for (double bt : bg.downbeats_sec) {
+                    if (bt < view_t0 - 0.5 || bt > view_t1 + 0.5) continue;
+                    const float bx = time_to_x(bt);
+                    dl->AddLine(ImVec2(bx, gy0), ImVec2(bx, gy1), detail::to_u32(th.grid_bar, 0.35f), 1.0f);
+                }
+            }
+
             for (const auto& ch : sess.harmony.chords) {
                 const float x0 = std::max(l0.x, time_to_x(ch.start_sec));
                 const float x1 = std::min(l1.x, time_to_x(ch.end_sec));
                 if (x1 <= x0 + 2.0f) continue;
-                const bool cur = (play_s >= ch.start_sec && play_s < ch.end_sec);
-                const ImVec4 bgc = cur ? th.accent : (ch.root_pc < 0 ? th.bg_panel : th.bg_header);
-                dl->AddRectFilled(ImVec2(x0 + 1.0f, cy0 + 1.0f), ImVec2(x1 - 1.0f, cy1 - 1.0f),
-                                  detail::to_u32(bgc, cur ? 0.85f : 0.90f), 3.0f);
-                dl->AddRect(ImVec2(x0 + 1.0f, cy0 + 1.0f), ImVec2(x1 - 1.0f, cy1 - 1.0f),
-                            detail::to_u32(cur ? th.warning_gold : th.border, 0.85f), 3.0f);
-                if (x1 - x0 > 20.0f) {
+                const float cw  = x1 - x0;
+                const bool cur  = (play_s >= ch.start_sec && play_s < ch.end_sec);
+                const bool hov  = in_ch_or_gtr && hov_lane_t >= ch.start_sec && hov_lane_t < ch.end_sec;
+                const ImVec4 base_c = cur ? th.accent : top_tint(ch);
+                const ImVec4 bgc    = hov ? detail::lift(base_c, 0.12f) : base_c;
+                const ImVec2 p0(x0 + 1.0f, cy0 + 1.0f);
+                const ImVec2 p1(x1 - 1.0f, cy1 - 1.0f);
+                dl->AddRectFilled(p0, p1, detail::to_u32(bgc, (cur || hov) ? 0.96f : 0.92f), 3.0f);
+                dl->AddRect(p0, p1,
+                            detail::to_u32(hov ? th.text_primary : (cur ? th.warning_gold : th.border), 0.92f),
+                            3.0f, (cur || hov) ? 1.6f : 1.0f);
+                if (cw >= 14.0f) {
                     const std::string lbl = ch.label(transpose_i);
-                    dl->AddText(ImVec2(x0 + 5.0f, cy0 + 3.0f),
-                                detail::to_u32(cur ? detail::contrast_ink(th.accent) : th.text_primary), lbl.c_str());
+                    const ImU32 txt_col   = detail::to_u32(cur ? detail::contrast_ink(th.accent) : th.text_primary);
+                    dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y), ImVec2(p1.x - 2.0f, p1.y), true);
+                    dl->AddText(ImVec2(x0 + 5.0f, cy0 + 3.0f), txt_col, lbl.c_str());
+                    if (cw >= 68.0f && ch.root_pc >= 0) {
+                        const std::string rn = top_roman(ch);
+                        const float rw = ImGui::CalcTextSize(rn.c_str()).x;
+                        if (ImGui::CalcTextSize(lbl.c_str()).x + rw + 14.0f < cw) {
+                            dl->AddText(ImVec2(p1.x - rw - 5.0f, cy0 + 3.0f),
+                                        detail::to_u32(cur ? detail::contrast_ink(th.accent) : th.text_secondary, 0.85f),
+                                        rn.c_str());
+                        }
+                    }
+                    dl->PopClipRect();
+                }
+
+                // Guitar Chord Diagram directly beneath this chord label!
+                if (gtr_h > 0.0f) {
+                    const ImVec2 gp0(x0 + 1.0f, gy0 + 1.5f);
+                    const ImVec2 gp1(x1 - 1.0f, gy1 - 1.5f);
+                    const ImVec4 gbg = cur ? detail::mix_col(th.bg_header, th.accent, 0.24f)
+                                           : (hov ? detail::lift(th.bg_header, 0.08f) : th.bg_header);
+                    dl->AddRectFilled(gp0, gp1, detail::to_u32(gbg, 0.94f), 3.0f);
+                    dl->AddRect(gp0, gp1,
+                                detail::to_u32(hov ? th.text_primary : (cur ? th.warning_gold : th.border_subtle), (cur || hov) ? 0.96f : 0.78f),
+                                3.0f, (cur || hov) ? 1.5f : 1.0f);
+
+                    dl->PushClipRect(ImVec2(gp0.x + 1.5f, gp0.y + 1.0f), ImVec2(gp1.x - 1.5f, gp1.y - 1.0f), true);
+                    const float in_w = gp1.x - gp0.x;
+                    if (ch.root_pc < 0) {
+                        if (in_w >= 18.0f) {
+                            dl->AddText(ImVec2(gp0.x + (in_w - 8.0f) * 0.5f, gy0 + 25.0f), detail::to_u32(th.text_disabled), "N");
+                        }
+                    } else {
+                        const auto frets = guitar_voicing_for_chord(ch, guitar_tr, gtr_tuning);
+                        const std::string played_lbl = ch.label(shape_lbl_tr);
+                        const bool show_shape_lbl    = (capo_fret > 0 || tuning_spec.shape_offset != 0);
+                        if (in_w >= 44.0f) {
+                            if (show_shape_lbl && in_w >= 88.0f) {
+                                // Show capo/detuned played shape name on left + crisp diagram right beside it
+                                const float lw = std::min(in_w * 0.42f, ImGui::CalcTextSize(played_lbl.c_str()).x + 8.0f);
+                                dl->AddText(ImVec2(gp0.x + 5.0f, gy0 + 24.0f), detail::to_u32(th.warning_gold), played_lbl.c_str());
+                                const float avail_dw = in_w - lw - 14.0f;
+                                const float fw       = std::clamp(avail_dw, 32.0f, 56.0f);
+                                const float fh       = 44.0f;
+                                const float fx       = gp0.x + lw + std::max(2.0f, (avail_dw - fw) * 0.5f);
+                                draw_guitar_chord_diagram(dl, ImVec2(fx, gy0 + 13.0f), fw, fh, frets, th, true, capo_fret > 0, &tuning_spec.string_names);
+                            } else if (show_shape_lbl) {
+                                // Compact stacked shape label + fretboard
+                                dl->AddText(ImVec2(gp0.x + 4.0f, gy0 + 2.0f), detail::to_u32(th.warning_gold), played_lbl.c_str());
+                                const float fw = std::clamp(in_w - 14.0f, 30.0f, 48.0f);
+                                const float fh = 34.0f;
+                                const float fx = gp0.x + (in_w - fw) * 0.5f - 2.0f;
+                                draw_guitar_chord_diagram(dl, ImVec2(fx, gy0 + 26.0f), fw, fh, frets, th, true, capo_fret > 0, &tuning_spec.string_names);
+                            } else {
+                                // Concert/native tuning (capo 0): center roomy guitar diagram directly under chord label
+                                const float fw = std::clamp(in_w - 16.0f, 34.0f, 62.0f);
+                                const float fh = 46.0f;
+                                const float fx = gp0.x + (in_w - fw) * 0.5f - 2.0f;
+                                draw_guitar_chord_diagram(dl, ImVec2(fx, gy0 + 12.0f), fw, fh, frets, th, true, false, &tuning_spec.string_names);
+                            }
+                        } else if (in_w >= 14.0f) {
+                            dl->AddText(ImVec2(gp0.x + 3.0f, gy0 + 25.0f),
+                                        detail::to_u32(show_shape_lbl ? th.warning_gold : th.text_secondary),
+                                        played_lbl.c_str());
+                        }
+                    }
+                    dl->PopClipRect();
                 }
             }
         }
         dl->AddLine(ImVec2(px_play, l0.y), ImVec2(px_play, l1.y), detail::to_u32(th.playhead), 1.6f);
         dl->PopClipRect();
 
-        // Click / double-click interaction on Section & Chord lanes
-        static int s_edit_chord_idx = -1;
+        // Click / double-click / zoom interaction on Section, Chord & Guitar lanes
         ImGui::SetCursorScreenPos(l0);
         ImGui::InvisibleButton("##harmony_lanes_hit", ImVec2(wave_w, lanes_h),
-                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
         if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (std::abs(io.MouseWheel) > 0.0f) {
+                const double anchor_t = x_to_time(mp.x);
+                const float new_px = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 18.0f, 600.0f);
+                project_.ui.timeline_px_per_sec = new_px;
+                const float nm = std::max(0.0f, static_cast<float>(dur) - (wave_w / new_px) * 0.98f);
+                timeline_scroll_s_ = std::clamp(static_cast<float>(anchor_t - static_cast<double>(mp.x - r_min.x) / new_px), 0.0f, nm);
+            }
+            if (std::abs(io.MouseWheelH) > 0.0f) {
+                timeline_scroll_s_ = std::clamp(timeline_scroll_s_ + io.MouseWheelH * (95.0f / px_per_s), 0.0f, max_scroll);
+            }
+            if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+                timeline_scroll_s_ = std::clamp(timeline_scroll_s_ - io.MouseDelta.x / px_per_s, 0.0f, max_scroll);
+            }
             const double ct = std::clamp(x_to_time(mp.x), 0.0, dur);
             const bool in_sec = (sec_h > 0.0f && mp.y < l0.y + sec_h);
+            const bool in_gtr = (gtr_h > 0.0f && mp.y >= l0.y + sec_h + ch_h);
             if (in_sec) {
                 for (const auto& sec : sess.harmony.sections) {
                     if (ct >= sec.start_sec && ct < sec.end_sec) {
@@ -1998,11 +3275,25 @@ void WorkstationUI::render_studio_stage() {
                 for (size_t ci = 0; ci < sess.harmony.chords.size(); ++ci) {
                     const auto& ch = sess.harmony.chords[ci];
                     if (ct >= ch.start_sec && ct < ch.end_sec) {
-                        ImGui::SetTooltip("Chord: %s (click to seek, right-click to edit)", ch.label(transpose_i).c_str());
-                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        if (in_gtr && (capo_fret > 0 || tuning_spec.shape_offset != 0)) {
+                            ImGui::SetTooltip("Guitar [%s]: %s shape (Capo %d -> sounds %s)\nClick = seek | Double-click = loop | Right-click = edit",
+                                              tuning_spec.short_name, ch.label(shape_lbl_tr).c_str(), capo_fret, ch.label(transpose_i).c_str());
+                        } else if (in_gtr && gtr_tuning != GuitarTuning::Standard) {
+                            ImGui::SetTooltip("Guitar [%s (%s)]: %s\nClick = seek | Double-click = loop | Right-click = edit",
+                                              tuning_spec.short_name, tuning_spec.notes_label, ch.label(transpose_i).c_str());
+                        } else {
+                            ImGui::SetTooltip("Chord: %s (click = seek, dbl-click = loop, right-click = edit)", ch.label(transpose_i).c_str());
+                        }
+                        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                            project_.ui.loop_start_sec = ch.start_sec;
+                            project_.ui.loop_end_sec   = ch.end_sec;
+                            project_.ui.loop_enabled   = true;
+                            audio_.set_loop(true, ch.start_sec, ch.end_sec);
+                            audio_.seek_seconds(ch.start_sec);
+                        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                             audio_.seek_seconds(ch.start_sec);
                         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                            s_edit_chord_idx = static_cast<int>(ci);
+                            chord_edit_idx_ = static_cast<int>(ci);
                             ImGui::OpenPopup("##ChordEditPop");
                         }
                         break;
@@ -2011,8 +3302,8 @@ void WorkstationUI::render_studio_stage() {
             }
         }
         if (ImGui::BeginPopup("##ChordEditPop")) {
-            if (s_edit_chord_idx >= 0 && s_edit_chord_idx < static_cast<int>(sess.harmony.chords.size())) {
-                auto& ch = sess.harmony.chords[static_cast<size_t>(s_edit_chord_idx)];
+            if (chord_edit_idx_ >= 0 && chord_edit_idx_ < static_cast<int>(sess.harmony.chords.size())) {
+                auto& ch = sess.harmony.chords[static_cast<size_t>(chord_edit_idx_)];
                 ImGui::TextColored(th.accent, "Edit Chord (%s)", ch.label(0).c_str());
                 ImGui::Separator();
                 static const char* kRoots[13] = {"N","C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
@@ -2020,6 +3311,7 @@ void WorkstationUI::render_studio_stage() {
                 if (ImGui::Combo("Root", &r_idx, kRoots, 13)) {
                     const auto before = sess.harmony;
                     ch.root_pc = r_idx - 1; ch.bass_pc = ch.root_pc; ch.user_edited = true;
+                    capo_sugg_dirty_ = true;
                     history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Edit Chord Root", before, sess.harmony));
                 }
                 static const char* kQuals[10] = {"", "m", "7", "maj7", "m7", "sus4", "sus2", "dim", "aug", "5"};
@@ -2028,6 +3320,7 @@ void WorkstationUI::render_studio_stage() {
                         if (ImGui::Selectable(q[0] ? q : "Major", ch.quality == q)) {
                             const auto before = sess.harmony;
                             ch.quality = q; ch.user_edited = true;
+                            capo_sugg_dirty_ = true;
                             history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Edit Chord Quality", before, sess.harmony));
                         }
                     }
@@ -2061,76 +3354,83 @@ void WorkstationUI::render_studio_stage() {
         const ImVec2 row_p1(row_p0.x + avail_w - 4.0f, row_p0.y + kRowH);
         ImDrawList* rdl     = ImGui::GetWindowDrawList();
 
-        // Row header card
+        // Compact full-width Row Header Card (260px — zero wasted right space!)
         const ImVec2 hdr_max(row_p0.x + header_w - 4.0f, row_p1.y - 2.0f);
-        rdl->AddRectFilled(row_p0, hdr_max, detail::to_u32(selected ? th.bg_header_sel : th.bg_header), 4.0f);
-        rdl->AddRectFilled(row_p0, ImVec2(row_p0.x + 4.5f, hdr_max.y), detail::to_u32(scol), 2.0f);
-        if (selected) rdl->AddRect(row_p0, hdr_max, detail::to_u32(scol, 0.90f), 4.0f, 1.6f);
+        const bool hdr_hov = no_pop && mp.x >= row_p0.x && mp.x <= hdr_max.x && mp.y >= row_p0.y && mp.y <= hdr_max.y;
+        const ImVec4 hdr_bg = selected ? th.bg_header_sel : (hdr_hov ? detail::lift(th.bg_header, 0.05f) : th.bg_header);
+        rdl->AddRectFilled(row_p0, hdr_max, detail::to_u32(hdr_bg), 4.0f);
+        rdl->AddRectFilled(row_p0, ImVec2(row_p0.x + (hdr_hov ? 5.5f : 4.5f), hdr_max.y), detail::to_u32(scol), 2.0f);
+        if (selected || hdr_hov) {
+            rdl->AddRect(row_p0, hdr_max, detail::to_u32(scol, selected ? 0.92f : 0.45f), 4.0f, selected ? 1.6f : 1.0f);
+        }
 
-        // Top line inside header: Stem name (clickable to select) + live 8-LED meter
-        ImGui::SetCursorScreenPos(ImVec2(row_p0.x + 10.0f, row_p0.y + 4.0f));
+        // Top line inside header (spans full 260px cleanly): Stem name + expanded 10-LED VU meter + live dB readout
+        ImGui::SetCursorScreenPos(ImVec2(row_p0.x + 8.0f, row_p0.y + 4.0f));
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::with_alpha(scol, 0.18f));
-        if (ImGui::Button(kStemRouting[idx].display_name, ImVec2(142.0f, 20.0f))) {
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::with_alpha(scol, 0.20f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
+        if (ImGui::Button(kStemRouting[idx].display_name, ImVec2(114.0f, 20.0f))) {
             select_stem(sk);
         }
+        ImGui::PopStyleVar();
         ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select %s for Pitch Editor & Spectrogram", kStemRouting[idx].display_name);
 
-        // 8-LED segmented live meter (reflects real-time playback peak when playing, or stem RMS when paused)
+        // 10-LED segmented live meter + dB numeric readout filling right side of row 1
         const float live_lvl = audio_.is_playing()
                                    ? std::clamp(audio_.stem_meter_level(s) * 1.4f, 0.0f, 1.0f)
                                    : std::clamp((sess.stem_rms_db[idx] + 54.0f) / 48.0f, 0.0f, 1.0f);
-        const float led_x0 = row_p0.x + 162.0f;
+        const float led_x0 = row_p0.x + 126.0f;
         const float led_y0 = row_p0.y + 8.0f;
-        for (int b = 0; b < 8; ++b) {
-            const float thr = static_cast<float>(b + 1) / 8.5f;
+        for (int b = 0; b < 10; ++b) {
+            const float thr = static_cast<float>(b + 1) / 10.5f;
             const bool lit  = !mx.mute && (live_lvl >= thr);
-            const ImVec4 c  = (b >= 6) ? th.danger : (b >= 4 ? th.warning_gold : th.cta_green);
-            rdl->AddRectFilled(ImVec2(led_x0 + b * 10.0f, led_y0), ImVec2(led_x0 + b * 10.0f + 7.5f, led_y0 + 10.0f),
-                               detail::to_u32(lit ? c : th.bg_canvas, lit ? 0.95f : 0.70f), 1.5f);
+            const ImVec4 c  = (b >= 8) ? th.danger : (b >= 6 ? th.warning_gold : th.cta_green);
+            rdl->AddRectFilled(ImVec2(led_x0 + b * 9.0f, led_y0), ImVec2(led_x0 + b * 9.0f + 6.8f, led_y0 + 10.0f),
+                               detail::to_u32(lit ? c : th.bg_canvas, lit ? 0.95f : 0.72f), 1.5f);
         }
+        char db_lbl[16];
+        if (mx.mute) std::snprintf(db_lbl, sizeof(db_lbl), "MUTE");
+        else if (sess.stem_rms_db[idx] < -60.0f) std::snprintf(db_lbl, sizeof(db_lbl), "-inf");
+        else std::snprintf(db_lbl, sizeof(db_lbl), "%.0fdB", sess.stem_rms_db[idx]);
+        rdl->AddText(ImVec2(row_p0.x + 220.0f, row_p0.y + 6.0f),
+                     detail::to_u32(mx.mute ? th.danger : th.text_disabled), db_lbl);
 
-        // Bottom line inside header: M, S, Gain fader, Pan drag, EQ popover
-        ImGui::SetCursorScreenPos(ImVec2(row_p0.x + 10.0f, row_p0.y + 26.0f));
+        // Bottom line inside header (spans full 260px cleanly): M, S, Gain fader, Bipolar Pan slider, EQ button
+        ImGui::SetCursorScreenPos(ImVec2(row_p0.x + 8.0f, row_p0.y + 26.0f));
         ImGui::PushStyleColor(ImGuiCol_Button, mx.mute ? th.danger : th.bg_button);
         ImGui::PushStyleColor(ImGuiCol_Text, mx.mute ? detail::contrast_ink(th.danger) : th.text_primary);
-        if (ImGui::Button("M", ImVec2(22.0f, 20.0f))) { mx.mute = !mx.mute; audio_.sync_track_mixers(sess.track_mixer); }
+        if (ImGui::Button("M", ImVec2(20.0f, 20.0f))) { mx.mute = !mx.mute; audio_.sync_track_mixers(sess.track_mixer); }
         ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mute %s", kStemRouting[idx].display_name);
 
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, mx.solo ? th.warning_gold : th.bg_button);
         ImGui::PushStyleColor(ImGuiCol_Text, mx.solo ? detail::contrast_ink(th.warning_gold) : th.text_primary);
-        if (ImGui::Button("S", ImVec2(22.0f, 20.0f))) { mx.solo = !mx.solo; audio_.sync_track_mixers(sess.track_mixer); }
+        if (ImGui::Button("S", ImVec2(20.0f, 20.0f))) { mx.solo = !mx.solo; audio_.sync_track_mixers(sess.track_mixer); }
         ImGui::PopStyleColor(2);
-
-        ImGui::SameLine(0.0f, 5.0f);
-        char g_lbl[16];
-        std::snprintf(g_lbl, sizeof(g_lbl), "%.0f%%", mx.gain * 100.0f);
-        if (daw_widgets::daw_fader("##g", &mx.gain, 0.0f, 2.0f, 1.0f, ImVec2(88.0f, 20.0f), scol, g_lbl, mx.mute)) {
-            audio_.sync_track_mixers(sess.track_mixer);
-        }
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-            mx.gain = 1.0f; audio_.sync_track_mixers(sess.track_mixer);
-        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Solo %s", kStemRouting[idx].display_name);
 
         ImGui::SameLine(0.0f, 4.0f);
-        char pan_fmt[16];
-        if (std::abs(mx.pan) < 0.03f) std::snprintf(pan_fmt, sizeof(pan_fmt), "C");
-        else if (mx.pan < 0.0f) std::snprintf(pan_fmt, sizeof(pan_fmt), "L%.0f", -mx.pan * 100.0f);
-        else std::snprintf(pan_fmt, sizeof(pan_fmt), "R%.0f", mx.pan * 100.0f);
-        ImGui::SetNextItemWidth(42.0f);
-        if (ImGui::DragFloat("##pan", &mx.pan, 0.02f, -1.0f, 1.0f, pan_fmt)) {
+        char g_lbl[16];
+        std::snprintf(g_lbl, sizeof(g_lbl), "%.0f%%", mx.gain * 100.0f);
+        if (daw_widgets::daw_fader("##g", &mx.gain, 0.0f, 2.0f, 1.0f, ImVec2(84.0f, 20.0f), scol, g_lbl, mx.mute)) {
             audio_.sync_track_mixers(sess.track_mixer);
         }
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-            mx.pan = 0.0f; audio_.sync_track_mixers(sess.track_mixer);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Gain 0..200%% (double-click to reset 100%%)");
+
+        ImGui::SameLine(0.0f, 4.0f);
+        if (daw_widgets::daw_pan_slider("##pan", &mx.pan, ImVec2(80.0f, 20.0f), th.accent, mx.mute)) {
+            audio_.sync_track_mixers(sess.track_mixer);
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Stereo Pan L..C..R (double-click to center)");
 
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::PushStyleColor(ImGuiCol_Button, mx.eq.enabled ? th.accent_secondary : th.bg_button);
         ImGui::PushStyleColor(ImGuiCol_Text, mx.eq.enabled ? detail::contrast_ink(th.accent_secondary) : th.text_primary);
         if (ImGui::Button("EQ", ImVec2(28.0f, 20.0f))) ImGui::OpenPopup("##EqPop");
         ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("3-Band Studio EQ");
         if (ImGui::BeginPopup("##EqPop")) {
             ImGui::TextColored(scol, "%s — 3-Band EQ", kStemRouting[idx].display_name);
             bool chg = ImGui::Checkbox("Enable EQ", &mx.eq.enabled);
@@ -2145,49 +3445,74 @@ void WorkstationUI::render_studio_stage() {
         // Waveform lane canvas
         const ImVec2 w0(row_p0.x + header_w, row_p0.y);
         const ImVec2 w1(w0.x + wave_w, row_p1.y - 2.0f);
-        rdl->AddRectFilled(w0, w1, detail::to_u32(selected ? detail::lift(th.bg_canvas, 0.025f) : th.bg_canvas), 3.0f);
+        const bool wf_hov_pre = no_pop && mp.x >= w0.x && mp.x <= w1.x && mp.y >= w0.y && mp.y <= w1.y;
+        rdl->AddRectFilled(w0, w1, detail::to_u32(selected ? detail::lift(th.bg_canvas, 0.025f)
+                                                           : (wf_hov_pre ? detail::lift(th.bg_canvas, 0.014f) : th.bg_canvas)), 3.0f);
         rdl->PushClipRect(w0, w1, true);
 
+        for (double bt : bg.beats_sec) {
+            if (bt < view_t0 - 0.1 || bt > view_t1 + 0.1) continue;
+            const float bx = time_to_x(bt);
+            rdl->AddLine(ImVec2(bx, w0.y), ImVec2(bx, w1.y), detail::to_u32(th.grid_beat, 0.22f), 1.0f);
+        }
         for (double bt : bg.downbeats_sec) {
             if (bt < view_t0 - 0.5 || bt > view_t1 + 0.5) continue;
             const float bx = time_to_x(bt);
-            rdl->AddLine(ImVec2(bx, w0.y), ImVec2(bx, w1.y), detail::to_u32(th.grid_bar, 0.45f), 1.0f);
+            rdl->AddLine(ImVec2(bx, w0.y), ImVec2(bx, w1.y), detail::to_u32(th.grid_bar, 0.50f), 1.0f);
         }
 
         draw_waveform_envelope(rdl, waveforms_[idx], w0, w1, view_t0, px_per_s,
                                detail::to_u32(scol, mx.mute ? 0.28f : 0.90f));
 
-        // Draw Duck/Fade regions
+        // Draw Duck/Fade regions with crisp hover highlight
         auto draw_ducks = sess.stem_duck_regions[idx];
         if (sess.tempo_warp.enabled && !sess.warp_map.empty()) {
             draw_ducks = warp_duck_regions(draw_ducks, sess.warp_map, true);
         }
+        const DuckRegion* hov_duck = nullptr;
         for (const auto& dr : draw_ducks) {
             const float dx0 = std::max(w0.x, time_to_x(dr.start_sec));
             const float dx1 = std::min(w1.x, time_to_x(dr.end_sec));
             if (dx1 <= dx0) continue;
+            const bool dhov = wf_hov_pre && mp.x >= dx0 && mp.x <= dx1;
+            if (dhov) hov_duck = &dr;
             const ImVec4 dcol = (dr.gain_db <= -90.0f) ? th.danger : th.warning_gold;
-            rdl->AddRectFilled(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(dcol, 0.30f));
-            draw_diagonal_hatch(rdl, ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(dcol, 0.55f), 10.0f);
-            rdl->AddRect(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(dcol, 0.85f));
+            rdl->AddRectFilled(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(dcol, dhov ? 0.45f : 0.30f));
+            draw_diagonal_hatch(rdl, ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(dcol, dhov ? 0.78f : 0.55f), 10.0f);
+            rdl->AddRect(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y),
+                         detail::to_u32(dhov ? th.text_primary : dcol, 0.92f), 0.0f, dhov ? 1.8f : 1.0f);
         }
 
-        // Active live Duck paint preview
+        // Active live Duck paint preview + snapped guide cursor when Duck tool active
         if (duck_dragging_ && duck_drag_stem_ == s) {
             const float dx0 = time_to_x(std::min(duck_drag_t0_, duck_drag_t1_));
             const float dx1 = time_to_x(std::max(duck_drag_t0_, duck_drag_t1_));
-            rdl->AddRectFilled(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(th.danger, 0.38f));
+            rdl->AddRectFilled(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(th.danger, 0.40f));
+            rdl->AddRect(ImVec2(dx0, w0.y), ImVec2(dx1, w1.y), detail::to_u32(th.text_primary, 0.90f), 0.0f, 1.5f);
+        } else if (wf_hov_pre && timeline_tool_ == TimelineTool::Duck) {
+            const double st = snap_time_to_grid(x_to_time(mp.x), bg, dur, io.KeyAlt);
+            const float gx  = time_to_x(st);
+            rdl->AddLine(ImVec2(gx, w0.y), ImVec2(gx, w1.y), detail::to_u32(th.danger, 0.75f), 1.4f);
         }
 
         // Playhead line
         rdl->AddLine(ImVec2(px_play, w0.y), ImVec2(px_play, w1.y), detail::to_u32(th.playhead, 0.92f), 1.6f);
         rdl->PopClipRect();
 
-        // Waveform hitbox (zoom at cursor, inverted horizontal scroll, seek, duck paint, right-click clear)
+        // Waveform hitbox (zoom at cursor, horizontal scroll, middle-drag pan, seek, beat-snapped duck paint, right-click clear)
         ImGui::SetCursorScreenPos(w0);
         ImGui::InvisibleButton("##wf_hit", ImVec2(wave_w, kRowH - 2.0f),
-                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+                               ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
         if (ImGui::IsItemHovered()) {
+            if (hov_duck && !duck_dragging_) {
+                ImGui::SetTooltip("Duck Region (%s, %.0fms fade) — Right-click to remove",
+                                  hov_duck->gain_db <= -90.0f ? "Muted" : "Ducked", hov_duck->fade_ms);
+            } else if (timeline_tool_ == TimelineTool::Duck) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            }
+            if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+                timeline_scroll_s_ = std::clamp(timeline_scroll_s_ - io.MouseDelta.x / px_per_s, 0.0f, max_scroll);
+            }
             if (std::abs(io.MouseWheel) > 0.0f && !io.KeyShift) {
                 const double anchor_t = x_to_time(mp.x);
                 const float new_px = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 18.0f, 600.0f);
@@ -2200,14 +3525,15 @@ void WorkstationUI::render_studio_stage() {
             }
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
                 select_stem(sk);
-                const double ct = std::clamp(x_to_time(mp.x), 0.0, dur);
+                const double raw_t = std::clamp(x_to_time(mp.x), 0.0, dur);
                 if (timeline_tool_ == TimelineTool::Duck) {
+                    const double st = snap_time_to_grid(raw_t, bg, dur, io.KeyAlt);
                     duck_dragging_  = true;
                     duck_drag_stem_ = s;
-                    duck_drag_t0_   = ct;
-                    duck_drag_t1_   = ct;
+                    duck_drag_t0_   = st;
+                    duck_drag_t1_   = st;
                 } else {
-                    audio_.seek_seconds(ct);
+                    audio_.seek_seconds(raw_t);
                 }
             }
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) && !sess.stem_duck_regions[idx].empty()) {
@@ -2226,7 +3552,7 @@ void WorkstationUI::render_studio_stage() {
         }
         if (duck_dragging_ && duck_drag_stem_ == s) {
             if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                duck_drag_t1_ = std::clamp(x_to_time(mp.x), 0.0, dur);
+                duck_drag_t1_ = snap_time_to_grid(std::clamp(x_to_time(mp.x), 0.0, dur), bg, dur, io.KeyAlt);
             } else {
                 const double a = std::min(duck_drag_t0_, duck_drag_t1_);
                 const double b = std::max(duck_drag_t0_, duck_drag_t1_);
@@ -2324,83 +3650,64 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
     const auto sk   = project_.ui.selected_stem;
     const size_t si = static_cast<size_t>(sk);
     auto& pt        = sess.pitch_tracks[si];
+    const auto& bg  = sess.active_beat_grid();
     const double dur = std::max(0.5, sess.active_duration_sec());
     const int tr    = static_cast<int>(std::lround(sess.master.transpose_semitones));
 
-    auto apply_pitch_change = [&]() {
-        sess.rerender_pitch_stem(sk);
-        audio_.update_pitch_edited_stems(sess.pitch_edited_stems);
-        rebuild_waveform_envelopes();
+    bool global_changed = false;
+    bool global_immed   = false;
+    bool local_changed  = false;
+    double local_d0     = 1e9;
+    double local_d1     = -1e9;
+    auto mark_local_span = [&](double t0, double t1) {
+        local_changed = true;
+        local_d0      = std::min(local_d0, std::max(0.0, t0));
+        local_d1      = std::max(local_d1, std::min(dur, t1));
     };
 
     // Lazy auto-analyze monophonic stems the first time user opens Pitch Editor on them
     if (!pt.analyzed && !sess.active_stems()[si].empty() && sess.stem_rms_db[si] > -55.0f && stem_spec(sk).is_monophonic_hint) {
         sess.analyze_pitch_for_stem(sk);
+        pitch_curve_dirty_ = true;
     }
 
-    // 1. Compact Melodyne + Auto-Tune Control Bar
-    bool at_changed = false;
-    if (ImGui::Button(pt.analyzed ? "Re-Scan F0" : "Analyze Pitch", ImVec2(88.0f, 22.0f))) {
+    // Compute exact horizontal alignment matching the top track list's timeline X0 and Width!
+    const ImVec2 tab_p0    = ImGui::GetCursorScreenPos();
+    const float canvas_h   = std::max(100.0f, height - 6.0f);
+    const float aligned_x0 = (studio_timeline_x0_ > tab_p0.x + 80.0f) ? studio_timeline_x0_ : (tab_p0.x + kStudioHeaderW);
+    const float key_w      = 46.0f;
+    const float sidebar_w  = std::max(80.0f, aligned_x0 - tab_p0.x - key_w - 4.0f);
+    const float canvas_w   = (studio_timeline_w_ > 120.0f)
+                                 ? studio_timeline_w_
+                                 : std::max(160.0f, ImGui::GetContentRegionAvail().x - (aligned_x0 - tab_p0.x) - 4.0f);
+
+    // 1. Left Pitch Inspector Sidebar (aligned cleanly beneath the Stem Mixer column!)
+    auto& at = pt.autotune;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_header);
+    ImGui::BeginChild("##PitchSidebar", ImVec2(sidebar_w, canvas_h), ImGuiChildFlags_Borders);
+
+    // Row 1: Re-Scan + Harmonies popover
+    if (ImGui::Button(pt.analyzed ? "Re-Scan" : "Analyze", ImVec2(64.0f, 22.0f))) {
         sess.analyze_pitch_for_stem(sk);
+        pitch_curve_dirty_ = true;
+        if (state_persistence_enabled_ && !audio_cache_id_.empty()) {
+            wait_for_audio_cache_writer();
+            try {
+                save_pitch_frames_cache(state_dir_, audio_cache_id_, sk, pt);
+            } catch (...) {
+            }
+        }
         pitch_last_fitted_stem_ = -1;
         selected_blob_id_       = -1;
+        selected_blob_ids_.clear();
         status_msg_ = std::string("Tracked ") + std::to_string(pt.blobs.size()) + " pitch blobs on " + stem_spec(sk).display_name;
     }
-
-    ImGui::SameLine(0.0f, 8.0f);
-    auto& at = pt.autotune;
-    if (ImGui::Checkbox("Auto-Tune", &at.enabled)) at_changed = true;
-
-    if (at.enabled) {
-        ImGui::SameLine(0.0f, 5.0f);
-        static const char* kLockModes[4] = {"Key", "Chord", "Chrom", "Custom"};
-        int lm = static_cast<int>(at.scale_lock_mode);
-        ImGui::SetNextItemWidth(68.0f);
-        if (ImGui::Combo("##at_lock", &lm, kLockModes, 4)) {
-            at.scale_lock_mode = static_cast<ScaleLockMode>(lm);
-            at_changed = true;
-        }
-        ImGui::SameLine(0.0f, 4.0f);
-        ImGui::SetNextItemWidth(76.0f);
-        if (ImGui::SliderFloat("##at_spd", &at.retune_speed_ms, 0.0f, 150.0f, "%.0fms")) at_changed = true;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Retune Speed (0ms = hard T-Pain snap, 35-70ms = natural vocal polish)");
-        ImGui::SameLine(0.0f, 4.0f);
-        float amt_pct = at.amount * 100.0f;
-        ImGui::SetNextItemWidth(74.0f);
-        if (ImGui::SliderFloat("##at_amt", &amt_pct, 0.0f, 100.0f, "Amt %.0f%%")) {
-            at.amount = std::clamp(amt_pct * 0.01f, 0.0f, 1.0f);
-            at_changed = true;
-        }
-        ImGui::SameLine(0.0f, 4.0f);
-        float vib_pct = at.vibrato_preserve * 100.0f;
-        ImGui::SetNextItemWidth(74.0f);
-        if (ImGui::SliderFloat("##at_vib", &vib_pct, 0.0f, 100.0f, "Vib %.0f%%")) {
-            at.vibrato_preserve = std::clamp(vib_pct * 0.01f, 0.0f, 1.0f);
-            at_changed = true;
-        }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vibrato Preservation (keeps natural vocal vibrato around locked pitch)");
-    }
-
-    ImGui::SameLine(0.0f, 8.0f);
-    if (ImGui::Checkbox("Formant", &at.preserve_formants)) at_changed = true;
     ImGui::SameLine(0.0f, 4.0f);
-    ImGui::SetNextItemWidth(68.0f);
-    if (ImGui::DragFloat("##at_fsh", &at.formant_shift_semi, 0.05f, -4.0f, 4.0f, "Fmt%+.1f")) at_changed = true;
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { at.formant_shift_semi = 0.0f; at_changed = true; }
-
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(66.0f);
-    if (ImGui::DragFloat("##stem_sh", &at.whole_stem_shift_semi, 0.1f, -12.0f, 12.0f, "%+.1fst")) at_changed = true;
-    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { at.whole_stem_shift_semi = 0.0f; at_changed = true; }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Whole-stem pitch shift (works on polyphonic stems too!)");
-
-    // Harmony Generator Popover (+3rd, -3rd, +5th diatonic backing vocals!)
-    ImGui::SameLine(0.0f, 6.0f);
     bool any_harm = false;
     for (const auto& h : pt.harmonies) if (h.enabled) any_harm = true;
     ImGui::PushStyleColor(ImGuiCol_Button, any_harm ? th.accent_secondary : th.bg_button);
     ImGui::PushStyleColor(ImGuiCol_Text, any_harm ? detail::contrast_ink(th.accent_secondary) : th.text_primary);
-    if (ImGui::Button("Harmonies", ImVec2(76.0f, 22.0f))) ImGui::OpenPopup("##HarmoniesPop");
+    if (ImGui::Button("Harmonies", ImVec2(sidebar_w - 86.0f, 22.0f))) ImGui::OpenPopup("##HarmoniesPop");
     ImGui::PopStyleColor(2);
     if (ImGui::BeginPopup("##HarmoniesPop")) {
         ImGui::TextColored(th.accent, "Instant Diatonic Backing Harmonies (%s)",
@@ -2412,96 +3719,261 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
         static const char* kHNames[3] = {"+3rd Above (Diatonic)", "-3rd Below (Diatonic)", "+5th Above (Diatonic)"};
         for (size_t hi = 0; hi < pt.harmonies.size() && hi < 3; ++hi) {
             ImGui::PushID(static_cast<int>(hi));
-            if (ImGui::Checkbox(kHNames[hi], &pt.harmonies[hi].enabled)) at_changed = true;
+            if (ImGui::Checkbox(kHNames[hi], &pt.harmonies[hi].enabled)) { global_changed = true; global_immed = true; }
             if (pt.harmonies[hi].enabled) {
                 ImGui::SameLine();
                 float hg_pct = pt.harmonies[hi].gain * 100.0f;
                 ImGui::SetNextItemWidth(74.0f);
                 if (ImGui::SliderFloat("Lvl", &hg_pct, 0.0f, 120.0f, "%.0f%%")) {
                     pt.harmonies[hi].gain = std::clamp(hg_pct * 0.01f, 0.0f, 1.2f);
-                    at_changed = true;
+                    global_changed = true;
                 }
+                if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
                 ImGui::SameLine();
                 ImGui::SetNextItemWidth(65.0f);
-                if (ImGui::SliderFloat("Pan", &pt.harmonies[hi].pan, -1.0f, 1.0f, "%+.1f")) at_changed = true;
+                if (ImGui::SliderFloat("Pan", &pt.harmonies[hi].pan, -1.0f, 1.0f, "%+.1f")) global_changed = true;
+                if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
             }
             ImGui::PopID();
         }
         ImGui::EndPopup();
     }
 
-    // Melodyne Tools: Select vs Split Blade, Snap All to Scale, Reset
-    ImGui::SameLine(0.0f, 8.0f);
-    if (ImGui::RadioButton("Move", pitch_tool_ == PitchEditorTool::Select)) pitch_tool_ = PitchEditorTool::Select;
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::RadioButton("Split", pitch_tool_ == PitchEditorTool::Split)) pitch_tool_ = PitchEditorTool::Split;
-
-    ImGui::SameLine(0.0f, 6.0f);
-    if (ImGui::SmallButton("Snap All")) {
+    // Row 2: Compact Tools (Move / Split / Snap / Reset — proportional fit with zero edge clipping)
+    const float row2_w = ImGui::GetContentRegionAvail().x;
+    const float btn_sp = 3.0f;
+    const float bw4    = std::max(34.0f, (row2_w - 3.0f * btn_sp) * 0.25f);
+    auto mode_btn = [&](const char* lbl, bool act, ImVec4 col) -> bool {
+        ImGui::PushStyleColor(ImGuiCol_Button, act ? col : th.bg_button);
+        ImGui::PushStyleColor(ImGuiCol_Text, act ? detail::contrast_ink(col) : th.text_primary);
+        const bool c = ImGui::Button(lbl, ImVec2(bw4, 21.0f));
+        ImGui::PopStyleColor(2);
+        return c;
+    };
+    if (mode_btn("Move", pitch_tool_ == PitchEditorTool::Select, th.accent)) pitch_tool_ = PitchEditorTool::Select;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select, pitch-shift & time-stretch notes");
+    ImGui::SameLine(0.0f, btn_sp);
+    if (mode_btn("Split", pitch_tool_ == PitchEditorTool::Split, th.accent)) pitch_tool_ = PitchEditorTool::Split;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click a note blob to split it into two");
+    ImGui::SameLine(0.0f, btn_sp);
+    if (ImGui::Button("Snap", ImVec2(bw4, 21.0f))) {
         const auto before = pt;
         const uint16_t mask = sess.harmony.analyzed ? scale_mode_pitch_mask(sess.harmony.key.tonic_pc, sess.harmony.key.mode) : 0x0FFFu;
+        const bool only_sel = !selected_blob_ids_.empty();
         for (auto& b : pt.blobs) {
+            if (only_sel && !selected_blob_ids_.count(b.id)) continue;
             b.target_semi      = snap_midi_to_scale_mask(b.detected_semi, mask);
             b.pitch_center_pct = 85.0f;
             b.user_edited      = true;
+            if (only_sel) mark_local_span(b.start_sec + b.time_offset_start, b.end_sec + b.time_offset_end);
         }
-        history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Snap All Pitch Blobs", before, pt));
-        at_changed = true;
+        history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, only_sel ? "Snap Selected Blobs" : "Snap All Pitch Blobs", before, pt));
+        if (!only_sel) { global_changed = true; global_immed = true; }
     }
-    ImGui::SameLine(0.0f, 4.0f);
-    if (ImGui::SmallButton("Reset")) {
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Snap selected notes (or all notes) to scale");
+    ImGui::SameLine(0.0f, btn_sp);
+    if (ImGui::Button("Rst", ImVec2(std::max(30.0f, ImGui::GetContentRegionAvail().x), 21.0f))) {
         const auto before = pt;
+        const bool only_sel = !selected_blob_ids_.empty();
         for (auto& b : pt.blobs) {
+            if (only_sel && !selected_blob_ids_.count(b.id)) continue;
+            if (only_sel) {
+                mark_local_span(std::min(b.start_sec, b.start_sec + b.time_offset_start),
+                                std::max(b.end_sec, b.end_sec + b.time_offset_end));
+            }
             b.target_semi = b.detected_semi; b.pitch_center_pct = 0.0f; b.vibrato_scale = 1.0f;
             b.gain_db = 0.0f; b.formant_semi = 0.0f; b.time_offset_start = b.time_offset_end = 0.0; b.user_edited = false;
         }
-        at = AutoTuneConfig{};
-        for (auto& h : pt.harmonies) h.enabled = false;
+        if (!only_sel) {
+            at = AutoTuneConfig{};
+            for (auto& h : pt.harmonies) h.enabled = false;
+            global_changed = true; global_immed = true;
+        }
         history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Reset Pitch Edits", before, pt));
-        at_changed = true;
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset selected notes (or all edits)");
+
+    ImGui::Separator();
+
+    // Row 3: Auto-Tune toggle + Mode + Sliders (debounced non-blocking background multi-threaded render!)
+    if (ImGui::Checkbox("Auto-Tune", &at.enabled)) { global_changed = true; global_immed = true; }
+    if (at.enabled) {
+        ImGui::SameLine(0.0f, 6.0f);
+        static const char* kLockModes[4] = {"Key", "Chord", "Chrom", "Custom"};
+        int lm = static_cast<int>(at.scale_lock_mode);
+        ImGui::SetNextItemWidth(std::max(54.0f, sidebar_w - 114.0f));
+        if (ImGui::Combo("##at_lock", &lm, kLockModes, 4)) {
+            at.scale_lock_mode = static_cast<ScaleLockMode>(lm);
+            global_changed = true; global_immed = true;
+        }
+        const float sw = std::max(46.0f, (sidebar_w - 26.0f) / 3.0f);
+        ImGui::SetNextItemWidth(sw);
+        if (ImGui::SliderFloat("##at_spd", &at.retune_speed_ms, 0.0f, 150.0f, "%.0fms")) global_changed = true;
+        if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Retune Speed (0ms = hard snap, 35-70ms = natural)");
+        ImGui::SameLine(0.0f, 3.0f);
+        float amt_pct = at.amount * 100.0f;
+        ImGui::SetNextItemWidth(sw);
+        if (ImGui::SliderFloat("##at_amt", &amt_pct, 0.0f, 100.0f, "A%.0f%%")) {
+            at.amount = std::clamp(amt_pct * 0.01f, 0.0f, 1.0f);
+            global_changed = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Auto-Tune Amount (%%)");
+        ImGui::SameLine(0.0f, 3.0f);
+        float vib_pct = at.vibrato_preserve * 100.0f;
+        ImGui::SetNextItemWidth(sw);
+        if (ImGui::SliderFloat("##at_vib", &vib_pct, 0.0f, 100.0f, "V%.0f%%")) {
+            at.vibrato_preserve = std::clamp(vib_pct * 0.01f, 0.0f, 1.0f);
+            global_changed = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Vibrato Preservation (%%)");
     }
 
-    // Selected Blob micro-controls (Center %, Vibrato %, Gain dB, Glue Next)
-    PitchBlob* sel_blob = nullptr;
-    size_t sel_blob_idx = 0;
-    for (size_t bi = 0; bi < pt.blobs.size(); ++bi) {
-        if (pt.blobs[bi].id == selected_blob_id_) { sel_blob = &pt.blobs[bi]; sel_blob_idx = bi; break; }
+    // Row 4: Formant & Whole-Stem Shift
+    if (ImGui::Checkbox("Fmt", &at.preserve_formants)) { global_changed = true; global_immed = true; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Preserve natural vocal formants");
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::SetNextItemWidth(64.0f);
+    if (ImGui::DragFloat("##at_fsh", &at.formant_shift_semi, 0.05f, -4.0f, 4.0f, "F%+.1f")) global_changed = true;
+    if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { at.formant_shift_semi = 0.0f; global_changed = true; global_immed = true; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Formant Shift semitones (dbl-click reset)");
+    ImGui::SameLine(0.0f, 4.0f);
+    ImGui::SetNextItemWidth(std::max(54.0f, sidebar_w - 138.0f));
+    if (ImGui::DragFloat("##stem_sh", &at.whole_stem_shift_semi, 0.1f, -12.0f, 12.0f, "%+.1fst")) global_changed = true;
+    if (ImGui::IsItemDeactivatedAfterEdit()) { global_changed = true; global_immed = true; }
+    if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) { at.whole_stem_shift_semi = 0.0f; global_changed = true; global_immed = true; }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Whole-stem transpose semitones (dbl-click reset)");
+
+    // Row 5: Selected Single / Multi-Select Group Inspector (instant <5ms incremental patch on release!)
+    std::vector<PitchBlob*> sel_blobs;
+    for (auto& b : pt.blobs) {
+        if (selected_blob_ids_.count(b.id) || (selected_blob_ids_.empty() && b.id == selected_blob_id_)) {
+            sel_blobs.push_back(&b);
+        }
     }
-    if (sel_blob) {
-        ImGui::SameLine(0.0f, 10.0f);
-        ImGui::TextColored(th.warning_gold, "%s", midi_pitch_display_name(static_cast<int>(std::lround(sel_blob->target_semi))).c_str());
+    if (!sel_blobs.empty()) {
+        ImGui::Separator();
+        PitchBlob* primary = sel_blobs.front();
+        if (sel_blobs.size() == 1) {
+            ImGui::TextColored(th.warning_gold, "Note %s (%+.0fc)",
+                               midi_pitch_display_name(static_cast<int>(std::lround(primary->target_semi))).c_str(),
+                               (primary->target_semi - std::round(primary->target_semi)) * 100.0f);
+        } else {
+            ImGui::TextColored(th.warning_gold, "%zu Notes Selected", sel_blobs.size());
+        }
+        auto mark_sel_dirty = [&]() {
+            pitch_curve_dirty_ = true;
+            for (const auto* bp : sel_blobs) {
+                mark_local_span(bp->start_sec + bp->time_offset_start, bp->end_sec + bp->time_offset_end);
+            }
+        };
+        const float half_sw = std::max(56.0f, (sidebar_w - 22.0f) * 0.5f);
+        float ctr_v = primary->pitch_center_pct;
+        ImGui::SetNextItemWidth(half_sw);
+        if (ImGui::SliderFloat("##b_ctr", &ctr_v, 0.0f, 100.0f, "Ctr %.0f%%")) {
+            for (auto* bp : sel_blobs) { bp->pitch_center_pct = ctr_v; bp->sync_edited_state(); }
+            pitch_curve_dirty_ = true;
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) mark_sel_dirty();
         ImGui::SameLine(0.0f, 4.0f);
-        ImGui::SetNextItemWidth(64.0f);
-        if (ImGui::SliderFloat("##b_ctr", &sel_blob->pitch_center_pct, 0.0f, 100.0f, "C%.0f%%")) {
-            sel_blob->user_edited = true; at_changed = true;
+        float vib_v = primary->vibrato_scale;
+        ImGui::SetNextItemWidth(half_sw);
+        if (ImGui::SliderFloat("##b_vib", &vib_v, 0.0f, 2.0f, "Vib %.1fx")) {
+            for (auto* bp : sel_blobs) { bp->vibrato_scale = vib_v; bp->sync_edited_state(); }
+            pitch_curve_dirty_ = true;
         }
-        ImGui::SameLine(0.0f, 3.0f);
-        ImGui::SetNextItemWidth(62.0f);
-        if (ImGui::SliderFloat("##b_vib", &sel_blob->vibrato_scale, 0.0f, 2.0f, "V%.1fx")) {
-            sel_blob->user_edited = true; at_changed = true;
+        if (ImGui::IsItemDeactivatedAfterEdit()) mark_sel_dirty();
+        float gn_v = primary->gain_db;
+        ImGui::SetNextItemWidth(half_sw);
+        if (ImGui::SliderFloat("##b_gn", &gn_v, -12.0f, 12.0f, "%+.1fdB")) {
+            for (auto* bp : sel_blobs) { bp->gain_db = gn_v; bp->sync_edited_state(); }
+            pitch_curve_dirty_ = true;
         }
-        if (sel_blob_idx + 1 < pt.blobs.size()) {
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton("Glue+")) {
-                const auto before = pt;
-                glue_pitch_blobs(pt, sel_blob->id, pt.blobs[sel_blob_idx + 1].id);
+        if (ImGui::IsItemDeactivatedAfterEdit()) mark_sel_dirty();
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("Glue", ImVec2(half_sw, 20.0f))) {
+            const auto before = pt;
+            bool glued = false;
+            double gt0 = 1e9, gt1 = -1e9;
+            if (sel_blobs.size() >= 2) {
+                for (const auto* bp : sel_blobs) {
+                    gt0 = std::min(gt0, bp->start_sec + bp->time_offset_start);
+                    gt1 = std::max(gt1, bp->end_sec + bp->time_offset_end);
+                }
+                int keep_id = sel_blobs.front()->id;
+                for (size_t k = 1; k < sel_blobs.size(); ++k) {
+                    const int res = glue_pitch_blobs(pt, keep_id, sel_blobs[k]->id);
+                    if (res >= 0) { keep_id = res; glued = true; }
+                }
+                if (glued) {
+                    selected_blob_ids_.clear();
+                    selected_blob_ids_.insert(keep_id);
+                    selected_blob_id_ = keep_id;
+                }
+            } else {
+                for (size_t bi = 0; bi + 1 < pt.blobs.size(); ++bi) {
+                    if (pt.blobs[bi].id == primary->id) {
+                        gt0 = std::min(pt.blobs[bi].start_sec, pt.blobs[bi + 1].start_sec);
+                        gt1 = std::max(pt.blobs[bi].end_sec, pt.blobs[bi + 1].end_sec);
+                        const int res = glue_pitch_blobs(pt, primary->id, pt.blobs[bi + 1].id);
+                        if (res >= 0) {
+                            selected_blob_ids_.clear();
+                            selected_blob_ids_.insert(res);
+                            selected_blob_id_ = res;
+                            glued = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (glued) {
                 history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Glue Pitch Blobs", before, pt));
-                at_changed = true;
+                mark_local_span(gt0, gt1);
             }
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Glue selected notes (or glue with next note)");
+    } else {
+        ImGui::Separator();
+        ImGui::PushStyleColor(ImGuiCol_Text, th.text_disabled);
+        ImGui::TextWrapped("Drag box to multiselect.\nDrag body = pitch (live preview), edges = stretch.\nShift+Wheel = scroll pitch.");
+        ImGui::PopStyleColor();
     }
 
-    if (at_changed) apply_pitch_change();
+    if (pitch_render_busy_.load(std::memory_order_acquire)) {
+        ImGui::TextColored(th.accent, "Rendering pitch...");
+    }
+
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    if (global_changed) {
+        schedule_async_pitch_render(sk, global_immed);
+    } else if (local_changed && local_d1 > local_d0) {
+        apply_pitch_dirty_region(sk, local_d0, local_d1);
+    }
+
+    // Right Aligned Piano Key Strip + Interactive Melodyne Pitch-Blob Canvas (EXACT X0 & Width match!)
+    const ImVec2 k_min(aligned_x0 - key_w - 2.0f, tab_p0.y);
+    const ImVec2 k_max(aligned_x0 - 2.0f, tab_p0.y + canvas_h);
+    const ImVec2 g_min(aligned_x0, tab_p0.y);
+    const ImVec2 g_max(aligned_x0 + canvas_w, tab_p0.y + canvas_h);
 
     if (!pt.analyzed) {
-        ImGui::Spacing();
-        ImGui::TextDisabled("Click 'Analyze Pitch' above to track monophonic pitch blobs for %s (or use Stem Shift above for polyphonic tuning).",
-                            stem_spec(sk).display_name);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(g_min, g_max, detail::to_u32(th.bg_canvas), 3.0f);
+        dl->AddRect(g_min, g_max, detail::to_u32(th.border), 3.0f);
+        dl->AddText(ImVec2(g_min.x + 16.0f, g_min.y + 18.0f), detail::to_u32(th.text_disabled),
+                    "Click 'Analyze' on the left to track pitch blobs for this stem (or use whole-stem transpose).");
         return;
     }
 
-    // Auto-center pitch grid vertically on this stem's median pitch on first display
+    // Auto-center pitch grid vertically on this stem's median pitch on first display & clear stale selection
     if (pitch_last_fitted_stem_ != static_cast<int>(si)) {
+        selected_blob_ids_.clear();
+        selected_blob_id_ = -1;
         if (!pt.blobs.empty()) {
             std::vector<float> mids;
             mids.reserve(pt.blobs.size());
@@ -2514,15 +3986,6 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
         pitch_last_fitted_stem_ = static_cast<int>(si);
     }
 
-    // 2. Interactive Melodyne Pitch-Blob Canvas
-    const float key_w    = 46.0f;
-    const float canvas_w = std::max(160.0f, ImGui::GetContentRegionAvail().x - key_w - 6.0f);
-    const float canvas_h = std::max(90.0f, height - 38.0f);
-    const ImVec2 p0      = ImGui::GetCursorScreenPos();
-    const ImVec2 k_max(p0.x + key_w, p0.y + canvas_h);
-    const ImVec2 g_min(k_max.x + 2.0f, p0.y);
-    const ImVec2 g_max(g_min.x + canvas_w, p0.y + canvas_h);
-
     const float px_per_s  = std::clamp(project_.ui.timeline_px_per_sec, 18.0f, 600.0f);
     const double view_t0  = timeline_scroll_s_;
     const double view_t1  = view_t0 + canvas_w / px_per_s;
@@ -2534,17 +3997,44 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
     auto time_to_x = [&](double t) -> float { return g_min.x + static_cast<float>(t - view_t0) * px_per_s; };
     auto x_to_time = [&](float x) -> double { return view_t0 + static_cast<double>(x - g_min.x) / px_per_s; };
     auto midi_to_y = [&](float m) -> float { return g_min.y + (top_midi - m) * row_h; };
-    auto y_to_midi = [&](float y) -> float { return top_midi - (y - g_min.y) / row_h; };
 
     const uint16_t scale_mask = sess.harmony.analyzed
                                     ? scale_mode_pitch_mask(sess.harmony.key.tonic_pc, sess.harmony.key.mode)
                                     : 0x0FFFu;
 
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 mp   = io.MousePos;
+    const bool no_pop = !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+    const bool in_canvas_pre = no_pop && mp.x >= g_min.x && mp.x <= g_max.x && mp.y >= g_min.y && mp.y <= g_max.y;
+
+    // Pre-compute hover hit-test so blob bodies AND edge resize handles glow crisply on hover!
+    int          hov_id   = -1;
+    BlobDragMode hov_edge = BlobDragMode::None;
+    if (in_canvas_pre && blob_drag_mode_ == BlobDragMode::None && !blob_box_selecting_) {
+        for (const auto& b : pt.blobs) {
+            const float x0 = time_to_x(b.start_sec + b.time_offset_start);
+            const float x1 = time_to_x(b.end_sec + b.time_offset_end);
+            const float cy = midi_to_y(b.target_semi);
+            const float bh = std::max(10.0f, row_h * 0.95f);
+            if (mp.x >= x0 - 4.0f && mp.x <= x1 + 4.0f && std::abs(mp.y - cy) <= bh * 0.62f) {
+                hov_id = b.id;
+                if (pitch_tool_ == PitchEditorTool::Select && (x1 - x0) > 16.0f) {
+                    if (std::abs(mp.x - x0) <= 6.5f) hov_edge = BlobDragMode::ResizeLeft;
+                    else if (std::abs(mp.x - x1) <= 6.5f) hov_edge = BlobDragMode::ResizeRight;
+                    else hov_edge = BlobDragMode::MovePitch;
+                } else {
+                    hov_edge = BlobDragMode::MovePitch;
+                }
+                break;
+            }
+        }
+    }
+
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->PushClipRect(p0, g_max, true);
+    dl->PushClipRect(k_min, g_max, true);
     dl->AddRectFilled(g_min, g_max, detail::to_u32(th.bg_canvas));
 
-    // Horizontal Piano Lanes with Scale Highlighting!
+    // Horizontal Piano Lanes with Scale Highlighting
     const int m_lo = std::max(21, static_cast<int>(std::floor(bot_midi)) - 1);
     const int m_hi = std::min(108, static_cast<int>(std::ceil(top_midi)) + 1);
     for (int m = m_lo; m <= m_hi; ++m) {
@@ -2554,15 +4044,13 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
         const bool is_blk = (pc == 1 || pc == 3 || pc == 6 || pc == 8 || pc == 10);
         const bool in_sc  = (scale_mask & (1u << pc)) != 0;
 
-        // Left piano key
-        dl->AddRectFilled(ImVec2(p0.x, y0), ImVec2(k_max.x, y1), detail::to_u32(is_blk ? th.key_black : th.key_white));
-        dl->AddLine(ImVec2(p0.x, y1), ImVec2(k_max.x, y1), detail::to_u32(th.border_subtle));
-        if ((pc == 0 || row_h >= 13.0f) && y0 >= p0.y - 1.0f && y0 + 12.0f <= g_max.y) {
-            dl->AddText(ImVec2(p0.x + 5.0f, y0 + 1.0f), detail::to_u32(is_blk ? th.key_black_text : th.key_white_text),
+        dl->AddRectFilled(ImVec2(k_min.x, y0), ImVec2(k_max.x, y1), detail::to_u32(is_blk ? th.key_black : th.key_white));
+        dl->AddLine(ImVec2(k_min.x, y1), ImVec2(k_max.x, y1), detail::to_u32(th.border_subtle));
+        if ((pc == 0 || row_h >= 13.0f) && y0 >= k_min.y - 1.0f && y0 + 12.0f <= g_max.y) {
+            dl->AddText(ImVec2(k_min.x + 5.0f, y0 + 1.0f), detail::to_u32(is_blk ? th.key_black_text : th.key_white_text),
                         midi_pitch_display_name(m).c_str());
         }
 
-        // Pitch grid row tint (subtly highlights detected scale notes!)
         if (in_sc && sess.harmony.analyzed) {
             dl->AddRectFilled(ImVec2(g_min.x, y0), ImVec2(g_max.x, y1), detail::to_u32(th.accent, th.is_light ? 0.08f : 0.06f));
         } else if (is_blk) {
@@ -2572,42 +4060,83 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
                     detail::to_u32(pc == 0 ? th.grid_octave : th.grid_row, pc == 0 ? 0.65f : 0.35f));
     }
 
-    // Vertical Bar Grid lines
-    for (double bt : sess.active_beat_grid().downbeats_sec) {
+    // Vertical Beat & Bar Grid lines (aligned 1:1 with top timeline!)
+    for (double bt : bg.beats_sec) {
+        if (bt < view_t0 - 0.1 || bt > view_t1 + 0.1) continue;
+        const float bx = time_to_x(bt);
+        dl->AddLine(ImVec2(bx, g_min.y), ImVec2(bx, g_max.y), detail::to_u32(th.grid_beat, 0.22f), 1.0f);
+    }
+    for (double bt : bg.downbeats_sec) {
         if (bt < view_t0 - 0.5 || bt > view_t1 + 0.5) continue;
         const float bx = time_to_x(bt);
-        dl->AddLine(ImVec2(bx, g_min.y), ImVec2(bx, g_max.y), detail::to_u32(th.grid_bar, 0.50f));
+        dl->AddLine(ImVec2(bx, g_min.y), ImVec2(bx, g_max.y), detail::to_u32(th.grid_bar, 0.52f), 1.0f);
     }
 
-    // Evaluate live corrected pitch curve for visual feedback!
-    const auto curve   = evaluate_pitch_edit_curve(pt, sess.harmony, 0);
-    const ImVec4 scol  = stem_color_vec4(sk, 1.0f);
+    // Loop vertical bounds synced with top ruler
+    if (project_.ui.loop_enabled) {
+        const float lx0 = time_to_x(project_.ui.loop_start_sec);
+        const float lx1 = time_to_x(project_.ui.loop_end_sec);
+        dl->AddLine(ImVec2(lx0, g_min.y), ImVec2(lx0, g_max.y), detail::to_u32(th.accent, 0.55f), 1.2f);
+        dl->AddLine(ImVec2(lx1, g_min.y), ImVec2(lx1, g_max.y), detail::to_u32(th.accent, 0.55f), 1.2f);
+    }
 
-    // Draw Pitch Blobs
+    // Cached O(N+B) pitch edit curve (re-evaluated ONLY when pitch track or selected stem changes!)
+    if (pitch_curve_dirty_ || cached_pitch_curve_stem_ != static_cast<int>(si) ||
+        cached_pitch_curve_.target_midi.size() != pt.frames.size()) {
+        cached_pitch_curve_      = evaluate_pitch_edit_curve(pt, sess.harmony, 0);
+        cached_pitch_curve_stem_ = static_cast<int>(si);
+        pitch_curve_dirty_       = false;
+    }
+    const auto& curve = cached_pitch_curve_;
+    const ImVec4 scol = stem_color_vec4(sk, 1.0f);
+
+    // Marquee preview bounds (if box selecting)
+    const float bx_lo = std::min(blob_box_start_.x, blob_box_end_.x);
+    const float bx_hi = std::max(blob_box_start_.x, blob_box_end_.x);
+    const float by_lo = std::min(blob_box_start_.y, blob_box_end_.y);
+    const float by_hi = std::max(blob_box_start_.y, blob_box_end_.y);
+
+    // Draw Pitch Blobs with crisp selection, marquee preview, hover glow, and edge resize grips!
     for (const auto& b : pt.blobs) {
         const double bs = b.start_sec + b.time_offset_start;
         const double be = b.end_sec + b.time_offset_end;
         if (be < view_t0 - 0.2 || bs > view_t1 + 0.2) continue;
-        const float x0 = std::max(g_min.x, time_to_x(bs));
-        const float x1 = std::min(g_max.x, time_to_x(be));
+        const float raw_x0 = time_to_x(bs);
+        const float raw_x1 = time_to_x(be);
+        const float x0 = std::max(g_min.x, raw_x0);
+        const float x1 = std::min(g_max.x, raw_x1);
         if (x1 <= x0 + 2.0f) continue;
 
         const float cy = midi_to_y(b.target_semi);
-        const float bh = std::max(8.0f, row_h * 0.88f);
-        const bool sel = (b.id == selected_blob_id_);
+        const float bh = std::max(8.5f, row_h * 0.88f);
+        const bool in_box = blob_box_selecting_ && blob_box_moved_ &&
+                            raw_x1 >= bx_lo && raw_x0 <= bx_hi &&
+                            (cy + bh * 0.5f) >= by_lo && (cy - bh * 0.5f) <= by_hi;
+        const bool sel = (selected_blob_ids_.count(b.id) > 0) || (b.id == selected_blob_id_) || in_box;
+        const bool hov = (b.id == hov_id) || (blob_drag_mode_ != BlobDragMode::None && b.id == blob_drag_id_);
 
-        // Faint ghost capsule at original detected pitch when moved
         if (std::abs(b.target_semi - b.detected_semi) > 0.08f) {
             const float gy = midi_to_y(b.detected_semi);
             dl->AddRect(ImVec2(x0, gy - bh * 0.42f), ImVec2(x1, gy + bh * 0.42f),
                         detail::to_u32(th.text_disabled, 0.45f), bh * 0.40f, 1.0f);
         }
 
-        const ImVec4 fill = sel ? th.warning_gold : (b.user_edited ? th.accent : scol);
+        const ImVec4 base_fill = sel ? th.warning_gold : (b.user_edited ? th.accent : scol);
+        const ImVec4 fill      = hov ? detail::lift(base_fill, 0.16f) : base_fill;
         dl->AddRectFilled(ImVec2(x0, cy - bh * 0.5f), ImVec2(x1, cy + bh * 0.5f),
-                          detail::to_u32(fill, sel ? 0.58f : 0.42f), bh * 0.46f);
+                          detail::to_u32(fill, sel ? 0.62f : (hov ? 0.58f : 0.42f)), bh * 0.46f);
         dl->AddRect(ImVec2(x0, cy - bh * 0.5f), ImVec2(x1, cy + bh * 0.5f),
-                    detail::to_u32(fill, 0.96f), bh * 0.46f, sel ? 2.0f : 1.3f);
+                    detail::to_u32(hov ? th.text_primary : fill, 0.98f), bh * 0.46f,
+                    (sel || hov) ? 2.0f : 1.3f);
+
+        // Bright edge grip pill when hovering ResizeLeft or ResizeRight!
+        if (hov && hov_edge == BlobDragMode::ResizeLeft && raw_x0 >= g_min.x) {
+            dl->AddRectFilled(ImVec2(raw_x0 - 1.5f, cy - bh * 0.5f), ImVec2(raw_x0 + 2.5f, cy + bh * 0.5f),
+                              detail::to_u32(th.text_primary, 0.95f), 1.5f);
+        } else if (hov && hov_edge == BlobDragMode::ResizeRight && raw_x1 <= g_max.x) {
+            dl->AddRectFilled(ImVec2(raw_x1 - 2.5f, cy - bh * 0.5f), ImVec2(raw_x1 + 1.5f, cy + bh * 0.5f),
+                              detail::to_u32(th.text_primary, 0.95f), 1.5f);
+        }
 
         if (x1 - x0 > 26.0f) {
             dl->AddText(ImVec2(x0 + 6.0f, cy - 7.0f), detail::to_u32(th.text_primary),
@@ -2615,28 +4144,80 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
         }
     }
 
-    // Draw continuous F0 pitch & vibrato curve (ghost original + bright corrected!)
-    for (size_t t = 1; t < pt.frames.size(); ++t) {
-        const auto& f0 = pt.frames[t - 1];
-        const auto& f1 = pt.frames[t];
-        if (!f0.voiced || !f1.voiced) continue;
-        if (f1.time_sec < view_t0 - 0.1 || f0.time_sec > view_t1 + 0.1) continue;
-        const float x0 = time_to_x(f0.time_sec);
-        const float x1 = time_to_x(f1.time_sec);
-        if (std::abs(f1.midi_semi - f0.midi_semi) > 3.0f) continue;
+    // Draw continuous F0 pitch & vibrato curve ONLY across visible [view_t0, view_t1] in O(visible) with advancing blob sweep!
+    if (!pt.frames.empty()) {
+        const double safe_hop = std::max(0.002, pt.hop_sec);
+        const size_t nf       = pt.frames.size();
+        const size_t t_lo     = static_cast<size_t>(std::max<int64_t>(1, static_cast<int64_t>(std::floor((view_t0 - 0.65) / safe_hop))));
+        const size_t t_hi     = std::min(nf, static_cast<size_t>(std::max<int64_t>(1, static_cast<int64_t>(std::ceil((view_t1 + 0.65) / safe_hop)) + 1)));
 
-        // Ghost original F0 line
-        dl->AddLine(ImVec2(x0, midi_to_y(f0.midi_semi)), ImVec2(x1, midi_to_y(f1.midi_semi)),
-                    detail::to_u32(th.text_disabled, 0.35f), 1.0f);
-        // Active edited/auto-tuned F0 pitch ribbon
-        if (t < curve.target_midi.size()) {
-            dl->AddLine(ImVec2(x0, midi_to_y(curve.target_midi[t - 1])),
-                        ImVec2(x1, midi_to_y(curve.target_midi[t])),
-                        detail::to_u32(th.warning_gold, 0.95f), 2.0f);
+        size_t b_sweep = 0;
+        auto warp_fast = [&](double ft) -> double {
+            while (b_sweep < pt.blobs.size() && pt.blobs[b_sweep].end_sec < ft) ++b_sweep;
+            if (b_sweep < pt.blobs.size()) {
+                const auto& b = pt.blobs[b_sweep];
+                if (ft >= b.start_sec && ft <= b.end_sec && b.end_sec > b.start_sec + 1e-4) {
+                    const double u  = (ft - b.start_sec) / (b.end_sec - b.start_sec);
+                    const double os = b.start_sec + b.time_offset_start;
+                    const double oe = b.end_sec + b.time_offset_end;
+                    return os + u * (oe - os);
+                }
+            }
+            return ft;
+        };
+
+        for (size_t t = t_lo; t < t_hi; ++t) {
+            const auto& f0 = pt.frames[t - 1];
+            const auto& f1 = pt.frames[t];
+            if (!f0.voiced || !f1.voiced) continue;
+            const double wt0 = warp_fast(f0.time_sec);
+            const double wt1 = warp_fast(f1.time_sec);
+            if (wt1 < view_t0 - 0.1 || wt0 > view_t1 + 0.1) continue;
+            if (std::abs(f1.midi_semi - f0.midi_semi) > 3.0f || std::abs(wt1 - wt0) > 0.15) continue;
+            const float x0 = time_to_x(wt0);
+            const float x1 = time_to_x(wt1);
+
+            dl->AddLine(ImVec2(x0, midi_to_y(f0.midi_semi)), ImVec2(x1, midi_to_y(f1.midi_semi)),
+                        detail::to_u32(th.text_disabled, 0.35f), 1.0f);
+            if (t < curve.target_midi.size()) {
+                dl->AddLine(ImVec2(x0, midi_to_y(curve.target_midi[t - 1])),
+                            ImVec2(x1, midi_to_y(curve.target_midi[t])),
+                            detail::to_u32(th.warning_gold, 0.95f), 2.0f);
+            }
         }
     }
 
-    // Playhead
+    // Marquee selection box overlay
+    if (blob_box_selecting_ && blob_box_moved_) {
+        dl->AddRectFilled(ImVec2(bx_lo, by_lo), ImVec2(bx_hi, by_hi), detail::to_u32(th.accent, 0.18f), 2.0f);
+        dl->AddRect(ImVec2(bx_lo, by_lo), ImVec2(bx_hi, by_hi), detail::to_u32(th.accent, 0.92f), 2.0f, 1.5f);
+    } else if (selected_blob_ids_.size() > 1) {
+        // Subtle bounding bracket around multiselected pitch group showing outer stretch bounds
+        float gx0 = 1e9f, gx1 = -1e9f, gy0 = 1e9f, gy1 = -1e9f;
+        const float bh = std::max(8.5f, row_h * 0.88f);
+        for (const auto& b : pt.blobs) {
+            if (!selected_blob_ids_.count(b.id)) continue;
+            gx0 = std::min(gx0, time_to_x(b.start_sec + b.time_offset_start));
+            gx1 = std::max(gx1, time_to_x(b.end_sec + b.time_offset_end));
+            const float cy = midi_to_y(b.target_semi);
+            gy0 = std::min(gy0, cy - bh * 0.65f);
+            gy1 = std::max(gy1, cy + bh * 0.65f);
+        }
+        if (gx1 > gx0 && gx1 >= g_min.x && gx0 <= g_max.x) {
+            const float cx0 = std::max(g_min.x, gx0 - 3.0f);
+            const float cx1 = std::min(g_max.x, gx1 + 3.0f);
+            const float cy0 = std::max(g_min.y + 1.0f, gy0 - 3.0f);
+            const float cy1 = std::min(g_max.y - 1.0f, gy1 + 3.0f);
+            dl->AddRectFilled(ImVec2(cx0, cy0), ImVec2(cx1, cy1), detail::to_u32(th.warning_gold, 0.06f), 4.0f);
+            dl->AddRect(ImVec2(cx0, cy0), ImVec2(cx1, cy1), detail::to_u32(th.warning_gold, 0.65f), 4.0f, 1.2f);
+            dl->AddRectFilled(ImVec2(cx0 - 1.0f, 0.5f * (cy0 + cy1) - 8.0f), ImVec2(cx0 + 2.5f, 0.5f * (cy0 + cy1) + 8.0f),
+                              detail::to_u32(th.warning_gold, 0.90f), 1.5f);
+            dl->AddRectFilled(ImVec2(cx1 - 2.5f, 0.5f * (cy0 + cy1) - 8.0f), ImVec2(cx1 + 1.0f, 0.5f * (cy0 + cy1) + 8.0f),
+                              detail::to_u32(th.warning_gold, 0.90f), 1.5f);
+        }
+    }
+
+    // Playhead (aligned pixel-for-pixel with top track list!)
     const float px = time_to_x(audio_.position_seconds());
     dl->AddLine(ImVec2(px, g_min.y), ImVec2(px, g_max.y), detail::to_u32(th.playhead), 1.8f);
     dl->PopClipRect();
@@ -2646,11 +4227,8 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
     ImGui::SetCursorScreenPos(g_min);
     ImGui::InvisibleButton("##melodyne_canvas_hit", ImVec2(canvas_w, canvas_h),
                            ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
-    const ImGuiIO& io = ImGui::GetIO();
-    const ImVec2 mp   = io.MousePos;
 
     if (ImGui::IsItemHovered()) {
-        // Middle-mouse drag pans BOTH horizontally and vertically!
         if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
             pitch_view_center_midi_ = std::clamp(pitch_view_center_midi_ + io.MouseDelta.y / row_h, 24.0f, 96.0f);
             const float max_s = std::max(0.0f, static_cast<float>(dur) - (canvas_w / px_per_s) * 0.98f);
@@ -2659,8 +4237,15 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
         if (std::abs(io.MouseWheel) > 0.0f) {
             if (io.KeyCtrl) {
                 pitch_row_height_px_ = std::clamp(pitch_row_height_px_ + io.MouseWheel * 1.5f, 9.0f, 28.0f);
-            } else {
+            } else if (io.KeyShift) {
                 pitch_view_center_midi_ = std::clamp(pitch_view_center_midi_ + io.MouseWheel * 1.5f, 24.0f, 96.0f);
+            } else {
+                // Consistent MouseWheel horizontal zoom at cursor, synced with top timeline!
+                const double anchor_t = x_to_time(mp.x);
+                const float new_px    = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 18.0f, 600.0f);
+                project_.ui.timeline_px_per_sec = new_px;
+                const float nm = std::max(0.0f, static_cast<float>(dur) - (canvas_w / new_px) * 0.98f);
+                timeline_scroll_s_ = std::clamp(static_cast<float>(anchor_t - static_cast<double>(mp.x - g_min.x) / new_px), 0.0f, nm);
             }
         }
         if (std::abs(io.MouseWheelH) > 0.0f) {
@@ -2668,108 +4253,433 @@ void WorkstationUI::render_tab_pitch_editor(float height) {
             timeline_scroll_s_ = std::clamp(timeline_scroll_s_ + io.MouseWheelH * (95.0f / px_per_s), 0.0f, max_s);
         }
 
-        // Hit-test PitchBlobs
-        int hit_id = -1;
-        BlobDragMode hit_edge = BlobDragMode::None;
-        for (const auto& b : pt.blobs) {
-            const float x0 = time_to_x(b.start_sec + b.time_offset_start);
-            const float x1 = time_to_x(b.end_sec + b.time_offset_end);
-            const float cy = midi_to_y(b.target_semi);
-            const float bh = std::max(10.0f, row_h * 0.95f);
-            if (mp.x >= x0 - 4.0f && mp.x <= x1 + 4.0f && std::abs(mp.y - cy) <= bh * 0.6f) {
-                hit_id = b.id;
-                if (pitch_tool_ == PitchEditorTool::Select && (x1 - x0) > 18.0f) {
-                    if (std::abs(mp.x - x0) <= 6.0f) hit_edge = BlobDragMode::ResizeLeft;
-                    else if (std::abs(mp.x - x1) <= 6.0f) hit_edge = BlobDragMode::ResizeRight;
-                    else hit_edge = BlobDragMode::MovePitch;
-                } else {
-                    hit_edge = BlobDragMode::MovePitch;
-                }
-                break;
+        if (blob_drag_mode_ == BlobDragMode::None && !blob_box_selecting_) {
+            if (hov_edge == BlobDragMode::ResizeLeft || hov_edge == BlobDragMode::ResizeRight) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+            } else if (hov_id >= 0 && pitch_tool_ == PitchEditorTool::Select) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
             }
-        }
-
-        if (hit_edge == BlobDragMode::ResizeLeft || hit_edge == BlobDragMode::ResizeRight) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        } else if (hit_id >= 0 && pitch_tool_ == PitchEditorTool::Select) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-        }
-
-        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && hit_id >= 0) {
-            // Double-click snaps blob cleanly to nearest scale note with 100% pitch center!
-            const auto before = pt;
-            for (auto& b : pt.blobs) {
-                if (b.id == hit_id) {
-                    b.target_semi      = snap_midi_to_scale_mask(b.detected_semi, scale_mask);
-                    b.pitch_center_pct = 100.0f;
-                    b.user_edited      = true;
-                    break;
-                }
-            }
-            history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Snap Pitch Blob", before, pt));
-            apply_pitch_change();
-        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-            if (hit_id >= 0 && pitch_tool_ == PitchEditorTool::Split) {
-                const auto before = pt;
-                const int new_id  = split_pitch_blob(pt, hit_id, x_to_time(mp.x));
-                if (new_id >= 0) {
-                    selected_blob_id_ = new_id;
-                    history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Split Pitch Blob", before, pt));
-                    apply_pitch_change();
-                }
-            } else if (hit_id >= 0) {
-                selected_blob_id_       = hit_id;
-                blob_drag_mode_         = hit_edge;
-                blob_drag_id_           = hit_id;
-                blob_drag_start_y_      = mp.y;
-                blob_drag_before_track_ = pt;
+            if (hov_id >= 0) {
                 for (const auto& b : pt.blobs) {
-                    if (b.id == hit_id) {
-                        blob_drag_orig_semi_ = b.target_semi;
-                        blob_drag_orig_edge_ = (hit_edge == BlobDragMode::ResizeLeft) ? b.time_offset_start : b.time_offset_end;
+                    if (b.id == hov_id) {
+                        const char* hint = (hov_edge == BlobDragMode::ResizeLeft || hov_edge == BlobDragMode::ResizeRight)
+                                               ? "Drag edge to stretch timing (Group stretch if multiselected)"
+                                               : "Drag up/down to shift pitch | Double-click to snap | Shift+Click multiselect";
+                        ImGui::SetTooltip("%s (%+.0fc, shift %+.2fst, %.2fs)\n%s",
+                                          midi_pitch_display_name(static_cast<int>(std::lround(b.target_semi))).c_str(),
+                                          (b.target_semi - std::round(b.target_semi)) * 100.0f,
+                                          b.target_semi - b.detected_semi,
+                                          (b.end_sec + b.time_offset_end) - (b.start_sec + b.time_offset_start),
+                                          hint);
                         break;
                     }
                 }
+            }
+        }
+
+        if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && hov_id >= 0) {
+            audio_.stop_note_audition();
+            blob_audition_started_     = false;
+            blob_audition_uses_edited_ = false;
+            const auto before = pt;
+            double d0 = 1e9, d1 = -1e9;
+            for (auto& b : pt.blobs) {
+                if (b.id == hov_id || selected_blob_ids_.count(b.id)) {
+                    b.target_semi      = snap_midi_to_scale_mask(b.detected_semi, scale_mask);
+                    b.pitch_center_pct = 100.0f;
+                    b.sync_edited_state();
+                    d0 = std::min(d0, b.start_sec + b.time_offset_start);
+                    d1 = std::max(d1, b.end_sec + b.time_offset_end);
+                }
+            }
+            history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Snap Pitch Blob", before, pt));
+            if (d1 > d0) apply_pitch_dirty_region(sk, d0, d1);
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            if (hov_id >= 0 && pitch_tool_ == PitchEditorTool::Split) {
+                const auto before = pt;
+                double d0 = 1e9, d1 = -1e9;
+                for (const auto& b : pt.blobs) {
+                    if (b.id == hov_id) { d0 = b.start_sec + b.time_offset_start; d1 = b.end_sec + b.time_offset_end; break; }
+                }
+                const int new_id  = split_pitch_blob(pt, hov_id, x_to_time(mp.x));
+                if (new_id >= 0) {
+                    selected_blob_ids_.clear();
+                    selected_blob_ids_.insert(new_id);
+                    selected_blob_id_ = new_id;
+                    history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Split Pitch Blob", before, pt));
+                    if (d1 > d0) apply_pitch_dirty_region(sk, d0, d1);
+                }
+            } else if (hov_id >= 0) {
+                if (io.KeyShift) {
+                    if (selected_blob_ids_.count(hov_id)) {
+                        selected_blob_ids_.erase(hov_id);
+                        selected_blob_id_ = selected_blob_ids_.empty() ? -1 : *selected_blob_ids_.begin();
+                    } else {
+                        selected_blob_ids_.insert(hov_id);
+                        selected_blob_id_ = hov_id;
+                    }
+                } else {
+                    if (!selected_blob_ids_.count(hov_id)) {
+                        selected_blob_ids_.clear();
+                        selected_blob_ids_.insert(hov_id);
+                    }
+                    selected_blob_id_          = hov_id;
+                    blob_drag_mode_            = hov_edge;
+                    blob_drag_id_              = hov_id;
+                    blob_drag_start_x_         = mp.x;
+                    blob_drag_start_y_         = mp.y;
+                    blob_drag_moved_           = false;
+                    blob_audition_started_     = false;
+                    blob_audition_uses_edited_ = false;
+                    blob_drag_before_track_    = pt;
+
+                    // Compute anchor blob values AND group bounding time span [grp_t0, grp_t1] & raw source span!
+                    double gt0 = 1e9, gt1 = -1e9;
+                    double st0 = 1e9, st1 = -1e9;
+                    for (const auto& b : pt.blobs) {
+                        if (selected_blob_ids_.count(b.id)) {
+                            gt0 = std::min(gt0, b.start_sec + b.time_offset_start);
+                            gt1 = std::max(gt1, b.end_sec + b.time_offset_end);
+                            st0 = std::min(st0, b.start_sec);
+                            st1 = std::max(st1, b.end_sec);
+                        }
+                        if (b.id == hov_id) {
+                            blob_drag_orig_semi_      = b.target_semi;
+                            blob_drag_anchor_det_     = b.detected_semi;
+                            blob_drag_anchor_fmt_     = b.formant_semi;
+                            blob_drag_anchor_gain_db_ = b.gain_db;
+                            blob_drag_orig_edge_      = (hov_edge == BlobDragMode::ResizeLeft)
+                                                            ? (b.start_sec + b.time_offset_start)
+                                                            : (b.end_sec + b.time_offset_end);
+                            if (selected_blob_ids_.size() <= 1) {
+                                st0 = b.start_sec;
+                                st1 = b.end_sec;
+                            }
+                        }
+                    }
+                    blob_drag_grp_t0_      = gt0;
+                    blob_drag_grp_t1_      = gt1;
+                    blob_drag_orig_src_t0_ = st0;
+                    blob_drag_orig_src_t1_ = st1;
+
+                    // Immediately start click-and-hold preview!
+                    // - Multiselected notes: ALWAYS loop the entire selected phrase (`LoopWholeNote`).
+                    // - Single note body: sustain seamlessly in the middle (`SustainMiddle`).
+                    // - Single note edge: loop the whole note (`LoopWholeNote`).
+                    const bool is_group    = (selected_blob_ids_.size() > 1);
+                    const float master_tr  = sess.master.transpose_semitones + sess.master.fine_cents * 0.01f;
+                    const float global_tr  = at.whole_stem_shift_semi + at.whole_stem_fine_cents * 0.01f + master_tr;
+                    const float aud_f0     = 440.0f * std::pow(2.0f, (blob_drag_anchor_det_ - 69.0f) / 12.0f);
+                    const float base_gain  = std::max(0.75f, sess.track_mixer[si].gain);
+                    const auto& src_stem   = sess.active_stems()[si];
+
+                    if (is_group) {
+                        const bool use_baked = !sess.pitch_edited_stems[si].empty() &&
+                                               !pitch_render_busy_.load(std::memory_order_acquire) &&
+                                               gt1 > gt0 + 0.02;
+                        if (use_baked) {
+                            const auto clip = slice_stereo_buffer(sess.pitch_edited_stems[si], gt0, gt1);
+                            audio_.start_note_audition(NoteAuditionMode::LoopWholeNote, clip, aud_f0,
+                                                       master_tr, 0.0f, at.preserve_formants, 1.0f, base_gain);
+                            blob_audition_started_     = true;
+                            blob_audition_uses_edited_ = true;
+                        } else if (!src_stem.empty() && st1 > st0 + 0.02) {
+                            const auto clip = slice_stereo_buffer(src_stem, st0, st1);
+                            const float init_sh  = (blob_drag_orig_semi_ - blob_drag_anchor_det_) + global_tr;
+                            const float init_fmt = at.formant_shift_semi + blob_drag_anchor_fmt_;
+                            const float init_str = static_cast<float>(std::clamp((gt1 - gt0) / std::max(0.03, st1 - st0), 0.35, 2.80));
+                            audio_.start_note_audition(NoteAuditionMode::LoopWholeNote, clip, aud_f0,
+                                                       init_sh, init_fmt, at.preserve_formants, init_str, base_gain);
+                            blob_audition_started_     = true;
+                            blob_audition_uses_edited_ = false;
+                        }
+                    } else if (!src_stem.empty() && st1 > st0 + 0.02) {
+                        const auto clip = slice_stereo_buffer(src_stem, st0, st1);
+                        const float init_sh  = (blob_drag_orig_semi_ - blob_drag_anchor_det_) + global_tr;
+                        const float init_fmt = at.formant_shift_semi + blob_drag_anchor_fmt_;
+                        const float aud_gain = base_gain * std::pow(10.0f, std::clamp(blob_drag_anchor_gain_db_, -18.0f, 12.0f) / 20.0f);
+                        const float init_str = static_cast<float>(std::clamp((gt1 - gt0) / std::max(0.03, st1 - st0), 0.35, 2.80));
+                        const auto mode      = (hov_edge == BlobDragMode::MovePitch)
+                                                   ? NoteAuditionMode::SustainMiddle
+                                                   : NoteAuditionMode::LoopWholeNote;
+                        audio_.start_note_audition(mode, clip, aud_f0, init_sh, init_fmt, at.preserve_formants,
+                                                   (mode == NoteAuditionMode::LoopWholeNote) ? init_str : 1.0f, aud_gain);
+                        blob_audition_started_     = true;
+                        blob_audition_uses_edited_ = false;
+                    }
+                }
             } else {
-                selected_blob_id_ = -1;
-                audio_.seek_seconds(std::clamp(x_to_time(mp.x), 0.0, dur));
+                // Start marquee box multiselect (if released without dragging >= 4px, acts as click-to-seek!)
+                blob_box_selecting_ = true;
+                blob_box_moved_     = false;
+                blob_box_start_     = mp;
+                blob_box_end_       = mp;
             }
         }
     }
 
-    if (blob_drag_mode_ != BlobDragMode::None && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        for (auto& b : pt.blobs) {
-            if (b.id != blob_drag_id_) continue;
-            if (blob_drag_mode_ == BlobDragMode::MovePitch) {
-                const float raw_m = std::clamp(y_to_midi(mp.y), 24.0f, 104.0f);
-                b.target_semi     = io.KeyShift ? raw_m : snap_midi_to_scale_mask(raw_m, io.KeyAlt ? 0x0FFFu : scale_mask);
-                b.user_edited     = true;
-                ImGui::SetTooltip("Target: %s (%+.2f st)",
-                                  midi_pitch_display_name(static_cast<int>(std::lround(b.target_semi))).c_str(),
-                                  b.target_semi - b.detected_semi);
-            } else if (blob_drag_mode_ == BlobDragMode::ResizeLeft) {
-                const double nt = std::clamp(x_to_time(mp.x), b.start_sec - 0.25, b.end_sec + b.time_offset_end - 0.04);
-                b.time_offset_start = nt - b.start_sec;
-                b.user_edited       = true;
-            } else if (blob_drag_mode_ == BlobDragMode::ResizeRight) {
-                const double nt = std::clamp(x_to_time(mp.x), b.start_sec + b.time_offset_start + 0.04, b.end_sec + 0.25);
-                b.time_offset_end = nt - b.end_sec;
-                b.user_edited     = true;
+    // Marquee Box Selection Update & Commit
+    if (blob_box_selecting_) {
+        if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            blob_box_end_ = mp;
+            if (!blob_box_moved_ &&
+                (std::abs(mp.x - blob_box_start_.x) >= 4.0f || std::abs(mp.y - blob_box_start_.y) >= 4.0f)) {
+                blob_box_moved_ = true;
             }
-            break;
+        } else {
+            if (blob_box_moved_) {
+                if (!io.KeyShift) selected_blob_ids_.clear();
+                const float xlo = std::min(blob_box_start_.x, blob_box_end_.x);
+                const float xhi = std::max(blob_box_start_.x, blob_box_end_.x);
+                const float ylo = std::min(blob_box_start_.y, blob_box_end_.y);
+                const float yhi = std::max(blob_box_start_.y, blob_box_end_.y);
+                for (const auto& b : pt.blobs) {
+                    const float x0 = time_to_x(b.start_sec + b.time_offset_start);
+                    const float x1 = time_to_x(b.end_sec + b.time_offset_end);
+                    const float cy = midi_to_y(b.target_semi);
+                    const float bh = std::max(8.5f, row_h * 0.88f);
+                    if (x1 >= xlo && x0 <= xhi && (cy + bh * 0.5f) >= ylo && (cy - bh * 0.5f) <= yhi) {
+                        selected_blob_ids_.insert(b.id);
+                    }
+                }
+                selected_blob_id_ = selected_blob_ids_.empty() ? -1 : *selected_blob_ids_.begin();
+            } else {
+                if (!io.KeyShift) {
+                    selected_blob_ids_.clear();
+                    selected_blob_id_ = -1;
+                }
+                audio_.seek_seconds(std::clamp(x_to_time(mp.x), 0.0, dur));
+            }
+            blob_box_selecting_ = false;
+            blob_box_moved_     = false;
+        }
+    }
+
+    // Pure Delta-Based Single & Group Pitch Shift + Group Proportional Time-Stretch (3px deadzone)
+    // WITH Immediate Click-Hold Preview:
+    //   - Single note body -> continuous middle sustain loop (`SustainMiddle`)
+    //   - Single note edge OR any multiselected group -> whole-note / whole-phrase loop (`LoopWholeNote`)
+    //   - Magnetic snap back to exact original pitch/timing restores untouched state (`user_edited = false`)!
+    if (blob_drag_mode_ != BlobDragMode::None && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const float dx_px = mp.x - blob_drag_start_x_;
+        const float dy_px = mp.y - blob_drag_start_y_;
+        if (!blob_drag_moved_ && (std::abs(dx_px) >= 3.0f || std::abs(dy_px) >= 3.0f)) {
+            blob_drag_moved_ = true;
+        }
+        if (blob_drag_moved_) {
+            const bool  is_group  = (selected_blob_ids_.size() > 1);
+            const float master_tr = sess.master.transpose_semitones + sess.master.fine_cents * 0.01f;
+            const float global_tr = at.whole_stem_shift_semi + at.whole_stem_fine_cents * 0.01f + master_tr;
+            const float base_gain = std::max(0.75f, sess.track_mixer[si].gain);
+            const float aud_fmt   = at.formant_shift_semi + blob_drag_anchor_fmt_;
+            const float aud_gain  = is_group
+                                        ? base_gain
+                                        : (base_gain * std::pow(10.0f, std::clamp(blob_drag_anchor_gain_db_, -18.0f, 12.0f) / 20.0f));
+            const bool  free_tune = (io.KeyAlt || io.KeyShift);
+
+            if (blob_drag_mode_ == BlobDragMode::MovePitch) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+                const float raw_delta  = -(dy_px / row_h); // up = positive semitones
+                const float anchor_raw = std::clamp(blob_drag_orig_semi_ + raw_delta, 24.0f, 104.0f);
+                const float orig_det   = blob_drag_anchor_det_;
+                float anchor_tgt = 0.0f;
+                if (free_tune) {
+                    anchor_tgt = (std::abs(anchor_raw - orig_det) <= 0.14f) ? orig_det : anchor_raw;
+                } else {
+                    // Magnetically snap back onto original detected pitch when returning to the original row
+                    anchor_tgt = (std::abs(anchor_raw - orig_det) <= 0.45f)
+                                     ? orig_det
+                                     : snap_midi_to_scale_mask(anchor_raw, scale_mask);
+                }
+                const float eff_delta = anchor_tgt - blob_drag_orig_semi_;
+
+                bool anchor_unchanged = false;
+                for (size_t bi = 0; bi < pt.blobs.size() && bi < blob_drag_before_track_.blobs.size(); ++bi) {
+                    auto& b = pt.blobs[bi];
+                    const auto& orig_b = blob_drag_before_track_.blobs[bi];
+                    if (selected_blob_ids_.count(b.id) || b.id == blob_drag_id_) {
+                        float nt = std::clamp(orig_b.target_semi + eff_delta, 24.0f, 104.0f);
+                        if ((!free_tune && std::abs(nt - b.detected_semi) <= 0.08f) ||
+                            std::abs(nt - b.detected_semi) <= 0.015f) {
+                            nt = b.detected_semi;
+                        }
+                        if (std::abs(nt - b.target_semi) > 1e-4f) pitch_curve_dirty_ = true;
+                        b.target_semi = nt;
+                        b.sync_edited_state();
+                        if (b.id == blob_drag_id_) anchor_unchanged = !b.user_edited;
+                    }
+                }
+
+                // Live Pitch Preview update (SustainMiddle for single note, LoopWholeNote for multiselect group!)
+                if (blob_audition_started_) {
+                    if (is_group && blob_audition_uses_edited_) {
+                        audio_.update_note_audition(eff_delta + master_tr, 0.0f, 1.0f, base_gain);
+                    } else if (is_group) {
+                        const float init_str = static_cast<float>(std::clamp(
+                            (blob_drag_grp_t1_ - blob_drag_grp_t0_) / std::max(0.03, blob_drag_orig_src_t1_ - blob_drag_orig_src_t0_),
+                            0.35, 2.80));
+                        const float live_shift = (anchor_tgt - orig_det) + global_tr;
+                        audio_.update_note_audition(live_shift, aud_fmt, init_str, aud_gain);
+                    } else {
+                        const float live_shift = (anchor_tgt - orig_det) + global_tr;
+                        audio_.update_note_audition(live_shift, aud_fmt, 1.0f, aud_gain);
+                    }
+                }
+
+                if (is_group) {
+                    const float anchor_rel = anchor_tgt - orig_det;
+                    if (std::abs(anchor_rel) <= 0.015f) {
+                        ImGui::SetTooltip("Group (%zu notes): Original Pitch (Looping)", selected_blob_ids_.size());
+                    } else {
+                        ImGui::SetTooltip("Group (%zu notes): %+.2f st (Alt = free micro-tune)",
+                                          selected_blob_ids_.size(), anchor_rel);
+                    }
+                } else {
+                    const std::string nname = midi_pitch_display_name(static_cast<int>(std::lround(anchor_tgt)));
+                    if (anchor_unchanged || std::abs(anchor_tgt - orig_det) <= 0.015f) {
+                        ImGui::SetTooltip("Original: %s (unchanged)", nname.c_str());
+                    } else {
+                        ImGui::SetTooltip("Target: %s (%+.2f st)", nname.c_str(), anchor_tgt - orig_det);
+                    }
+                }
+            } else {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+                const double dx_s     = static_cast<double>(dx_px) / px_per_s;
+                const double orig_tol = std::max(0.025, 8.0 / static_cast<double>(px_per_s));
+                double live_stretch_ratio = 1.0;
+                double live_group_scale   = 1.0;
+
+                if (is_group && blob_drag_grp_t1_ > blob_drag_grp_t0_ + 0.05) {
+                    const double orig_span = blob_drag_grp_t1_ - blob_drag_grp_t0_;
+                    const double raw_t0    = std::clamp(blob_drag_grp_t0_ + dx_s, 0.0, dur);
+                    const double raw_t1    = std::clamp(blob_drag_grp_t1_ + dx_s, 0.0, dur);
+
+                    double new_t0 = blob_drag_grp_t0_;
+                    double new_t1 = blob_drag_grp_t1_;
+                    if (blob_drag_mode_ == BlobDragMode::ResizeLeft) {
+                        const double cand = (std::abs(raw_t0 - blob_drag_orig_src_t0_) <= orig_tol)
+                                                ? blob_drag_orig_src_t0_
+                                                : snap_time_to_grid(raw_t0, bg, dur, io.KeyAlt);
+                        new_t0 = std::clamp(cand, std::max(0.0, blob_drag_grp_t0_ - orig_span), blob_drag_grp_t1_ - 0.12);
+                    } else {
+                        const double cand = (std::abs(raw_t1 - blob_drag_orig_src_t1_) <= orig_tol)
+                                                ? blob_drag_orig_src_t1_
+                                                : snap_time_to_grid(raw_t1, bg, dur, io.KeyAlt);
+                        new_t1 = std::clamp(cand, blob_drag_grp_t0_ + 0.12, std::min(dur, blob_drag_grp_t1_ + orig_span));
+                    }
+
+                    const double new_span = std::max(0.10, new_t1 - new_t0);
+                    const double scale    = std::clamp(new_span / orig_span, 0.40, 2.50);
+                    const double src_span = std::max(0.05, blob_drag_orig_src_t1_ - blob_drag_orig_src_t0_);
+                    live_group_scale      = std::clamp(scale, 0.35, 2.80);
+                    live_stretch_ratio    = std::clamp(new_span / src_span, 0.35, 2.80);
+
+                    const bool back_to_orig_span =
+                        std::abs(new_t0 - blob_drag_orig_src_t0_) <= 0.004 &&
+                        std::abs(new_t1 - blob_drag_orig_src_t1_) <= 0.004;
+
+                    for (size_t bi = 0; bi < pt.blobs.size() && bi < blob_drag_before_track_.blobs.size(); ++bi) {
+                        auto& b = pt.blobs[bi];
+                        const auto& orig_b = blob_drag_before_track_.blobs[bi];
+                        if (!selected_blob_ids_.count(b.id)) continue;
+                        if (back_to_orig_span) {
+                            b.time_offset_start = 0.0;
+                            b.time_offset_end   = 0.0;
+                        } else {
+                            const double ob_s = orig_b.start_sec + orig_b.time_offset_start;
+                            const double ob_e = orig_b.end_sec + orig_b.time_offset_end;
+                            const double nb_s = new_t0 + (ob_s - blob_drag_grp_t0_) * scale;
+                            const double nb_e = std::max(nb_s + 0.03, new_t0 + (ob_e - blob_drag_grp_t0_) * scale);
+                            b.time_offset_start = (std::abs(nb_s - b.start_sec) <= 0.004) ? 0.0 : (nb_s - b.start_sec);
+                            b.time_offset_end   = (std::abs(nb_e - b.end_sec) <= 0.004) ? 0.0 : (nb_e - b.end_sec);
+                        }
+                        b.sync_edited_state();
+                    }
+                    if (back_to_orig_span) {
+                        ImGui::SetTooltip("Group (%zu notes): Original Timing (%.2fs)", selected_blob_ids_.size(), new_span);
+                    } else {
+                        ImGui::SetTooltip("Stretch Group (%zu notes): %.2fx (%.2fs -> %.2fs)",
+                                          selected_blob_ids_.size(), live_stretch_ratio, src_span, new_span);
+                    }
+                } else {
+                    const double raw_edge = std::clamp(blob_drag_orig_edge_ + dx_s, 0.0, dur);
+                    for (size_t bi = 0; bi < pt.blobs.size() && bi < blob_drag_before_track_.blobs.size(); ++bi) {
+                        auto& b = pt.blobs[bi];
+                        if (b.id != blob_drag_id_) continue;
+                        const double nat_edge = (blob_drag_mode_ == BlobDragMode::ResizeLeft) ? b.start_sec : b.end_sec;
+                        const bool hit_orig   = (std::abs(raw_edge - nat_edge) <= orig_tol);
+                        const double snp_edge = hit_orig ? nat_edge : snap_time_to_grid(raw_edge, bg, dur, io.KeyAlt);
+                        if (blob_drag_mode_ == BlobDragMode::ResizeLeft) {
+                            const double nt = std::clamp(snp_edge, std::max(0.0, b.start_sec - 0.50), b.end_sec + b.time_offset_end - 0.04);
+                            b.time_offset_start = (std::abs(nt - b.start_sec) <= 0.004) ? 0.0 : (nt - b.start_sec);
+                        } else {
+                            const double nt = std::clamp(snp_edge, b.start_sec + b.time_offset_start + 0.04, std::min(dur, b.end_sec + 0.50));
+                            b.time_offset_end = (std::abs(nt - b.end_sec) <= 0.004) ? 0.0 : (nt - b.end_sec);
+                        }
+                        b.sync_edited_state();
+                        const double cur_dur = std::max(0.03, (b.end_sec + b.time_offset_end) - (b.start_sec + b.time_offset_start));
+                        const double src_dur = std::max(0.03, b.end_sec - b.start_sec);
+                        live_stretch_ratio   = std::clamp(cur_dur / src_dur, 0.35, 2.80);
+                        if (std::abs(b.time_offset_start) <= 0.002 && std::abs(b.time_offset_end) <= 0.002) {
+                            ImGui::SetTooltip("Length: %.2fs (Original)", cur_dur);
+                        } else {
+                            ImGui::SetTooltip("Length: %.2fs (%.2fx)", cur_dur, live_stretch_ratio);
+                        }
+                        break;
+                    }
+                }
+
+                // Live Whole-Note / Whole-Group Looping Stretch Preview update!
+                if (blob_audition_started_) {
+                    if (is_group && blob_audition_uses_edited_) {
+                        audio_.update_note_audition(master_tr, 0.0f, static_cast<float>(live_group_scale), base_gain);
+                    } else {
+                        const float keep_shift = (blob_drag_orig_semi_ - blob_drag_anchor_det_) + global_tr;
+                        audio_.update_note_audition(keep_shift, aud_fmt, static_cast<float>(live_stretch_ratio), aud_gain);
+                    }
+                }
+            }
         }
     } else if (blob_drag_mode_ != BlobDragMode::None) {
-        history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(sk, "Edit Pitch Blob", blob_drag_before_track_, pt));
-        apply_pitch_change();
-        blob_drag_mode_ = BlobDragMode::None;
-        blob_drag_id_   = -1;
+        audio_.stop_note_audition();
+        blob_audition_started_     = false;
+        blob_audition_uses_edited_ = false;
+        if (blob_drag_moved_) {
+            bool any_changed = false;
+            double d0 = 1e9, d1 = -1e9;
+            for (size_t bi = 0; bi < pt.blobs.size() && bi < blob_drag_before_track_.blobs.size(); ++bi) {
+                const auto& b  = pt.blobs[bi];
+                const auto& ob = blob_drag_before_track_.blobs[bi];
+                if (selected_blob_ids_.count(b.id) || b.id == blob_drag_id_) {
+                    if (std::abs(b.target_semi - ob.target_semi) > 1e-4f ||
+                        std::abs(b.time_offset_start - ob.time_offset_start) > 1e-4 ||
+                        std::abs(b.time_offset_end - ob.time_offset_end) > 1e-4 ||
+                        b.user_edited != ob.user_edited) {
+                        any_changed = true;
+                    }
+                    d0 = std::min({d0, b.start_sec, ob.start_sec + ob.time_offset_start, b.start_sec + b.time_offset_start});
+                    d1 = std::max({d1, b.end_sec, ob.end_sec + ob.time_offset_end, b.end_sec + b.time_offset_end});
+                }
+            }
+            if (any_changed) {
+                history_.record_applied(std::make_unique<PitchTrackTransitionCommand>(
+                    sk, selected_blob_ids_.size() > 1 ? "Edit Pitch Group" : "Edit Pitch Blob",
+                    blob_drag_before_track_, pt));
+                if (d1 > d0) apply_pitch_dirty_region(sk, d0, d1);
+            }
+        }
+        blob_drag_mode_  = BlobDragMode::None;
+        blob_drag_id_    = -1;
+        blob_drag_moved_ = false;
     }
 }
 
 void WorkstationUI::render_tab_chords_scale(float height) {
-    auto& sess     = project_.session;
-    const auto& th = current_daw_theme();
-    const int tr   = static_cast<int>(std::lround(sess.master.transpose_semitones));
+    auto& sess       = project_.session;
+    const auto& th   = current_daw_theme();
+    const auto& bg   = sess.active_beat_grid();
+    const double dur = std::max(0.5, sess.active_duration_sec());
+    const int tr     = static_cast<int>(std::lround(sess.master.transpose_semitones));
 
     if (!sess.harmony.analyzed) {
         ImGui::TextDisabled("Harmonic analysis not run yet.");
@@ -2779,217 +4689,698 @@ void WorkstationUI::render_tab_chords_scale(float height) {
         return;
     }
 
-    const double play_s = audio_.position_seconds();
-    const ChordEvent* cur_ch  = find_chord_at(sess.harmony.chords, play_s);
-    const ChordEvent* next_ch = nullptr;
-    if (cur_ch) {
-        for (size_t i = 0; i + 1 < sess.harmony.chords.size(); ++i) {
-            if (&sess.harmony.chords[i] == cur_ch) { next_ch = &sess.harmony.chords[i + 1]; break; }
-        }
-    } else if (!sess.harmony.chords.empty()) {
-        next_ch = &sess.harmony.chords.front();
-    }
-
-    // Left Column: Live Chord & Next Chord OLED Card + Key/Mode Override + Chord Chart Export
-    const float left_w = 320.0f;
-    ImGui::BeginChild("##ChordsLeft", ImVec2(left_w, height - 8.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-
-    // Big live chord OLED card
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    const ImVec2 cp0 = ImGui::GetCursorScreenPos();
-    const ImVec2 cp1(cp0.x + left_w - 8.0f, cp0.y + 72.0f);
-    dl->AddRectFilled(cp0, cp1, detail::to_u32(th.bg_lcd), 6.0f);
-    dl->AddRect(cp0, cp1, detail::to_u32(th.accent, 0.65f), 6.0f);
-    dl->AddText(ImVec2(cp0.x + 12.0f, cp0.y + 7.0f), detail::to_u32(th.text_disabled), "CURRENT CHORD");
-    dl->AddText(ImVec2(cp0.x + 185.0f, cp0.y + 7.0f), detail::to_u32(th.text_disabled), "NEXT");
-
-    const std::string cur_lbl  = cur_ch ? cur_ch->label(tr) : "N";
-    const std::string next_lbl = next_ch ? next_ch->label(tr) : "-";
-    if (ui_fonts().title) ImGui::PushFont(ui_fonts().title);
-    dl->AddText(ImVec2(cp0.x + 12.0f, cp0.y + 28.0f), detail::to_u32(th.accent), cur_lbl.c_str());
-    dl->AddText(ImVec2(cp0.x + 185.0f, cp0.y + 28.0f), detail::to_u32(th.text_secondary), next_lbl.c_str());
-    if (ui_fonts().title) ImGui::PopFont();
-    ImGui::Dummy(ImVec2(left_w - 8.0f, 76.0f));
-
-    // Key & Scale/Mode override controls
-    static const char* kTonics[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
-    int tonic_disp = ((sess.harmony.key.tonic_pc + tr) % 12 + 12) % 12;
-    ImGui::TextDisabled("Key & Mode:");
-    ImGui::SameLine(0.0f, 6.0f);
-    ImGui::SetNextItemWidth(58.0f);
-    if (ImGui::Combo("##key_ton", &tonic_disp, kTonics, 12)) {
-        const auto before = sess.harmony;
-        sess.harmony.key.tonic_pc    = ((tonic_disp - tr) % 12 + 12) % 12;
-        sess.harmony.key.user_edited = true;
-        history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Override Key Tonic", before, sess.harmony));
-    }
-    ImGui::SameLine(0.0f, 4.0f);
-    int mode_i = static_cast<int>(sess.harmony.key.mode);
-    static const char* kModes[8] = {"Major","Minor","Dorian","Mixolydian","Phrygian","Lydian","Harmonic Minor","Chromatic"};
-    ImGui::SetNextItemWidth(134.0f);
-    if (ImGui::Combo("##key_mode", &mode_i, kModes, 8)) {
-        const auto before = sess.harmony;
-        sess.harmony.key.mode        = static_cast<ScaleMode>(mode_i);
-        sess.harmony.key.user_edited = true;
-        history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Override Scale Mode", before, sess.harmony));
-    }
-
-    const float ref_a4 = 440.0f * std::pow(2.0f, sess.harmony.key.tuning_cents / 1200.0f);
-    ImGui::TextDisabled("Tuning: A4 = %.1f Hz (%+.1fc)  |  %zu chords",
-                        ref_a4, sess.harmony.key.tuning_cents, sess.harmony.chords.size());
-
-    if (ImGui::Button("Re-Analyze", ImVec2(92.0f, 24.0f))) {
-        sess.analyze_harmony_and_sections();
-        status_msg_ = "Re-analyzed chords, key & sections -> " + sess.harmony.key.label(tr);
-    }
-    ImGui::SameLine(0.0f, 6.0f);
-    if (ImGui::Button("Export .md Chart", ImVec2(118.0f, 24.0f))) {
-        const auto dst = sess.source_path.empty()
-                             ? (std::filesystem::current_path() / "chords.md")
-                             : sess.source_path.parent_path() / (sess.source_path.stem().string() + "_chords.md");
-        export_chord_chart(dst, sess.harmony, sess.active_beat_grid(),
-                           sess.source_path.stem().string(), tr, false);
-        status_msg_ = "Exported chord chart -> " + dst.filename().string();
-    }
-    ImGui::EndChild();
-
-    // Right Area: Interactive 2-Octave Piano Keyboard + 6-String Guitar Fretboard!
-    ImGui::SameLine(0.0f, 10.0f);
-    const float right_w = std::max(240.0f, ImGui::GetContentRegionAvail().x);
-    ImGui::BeginChild("##ChordsRight", ImVec2(right_w, height - 8.0f), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
-
-    const uint16_t scale_mask = scale_mode_pitch_mask(sess.harmony.key.tonic_pc + tr, sess.harmony.key.mode);
-    const uint16_t chord_mask = cur_ch ? chord_pitch_mask(*cur_ch, tr) : 0;
-    const int chord_root_pc   = (cur_ch && cur_ch->root_pc >= 0) ? (((cur_ch->root_pc + tr) % 12 + 12) % 12) : -1;
-
-    // 1. Two-Octave Piano Keyboard (C3..B4)
-    ImGui::TextDisabled("Scale Notes (soft)  |  Active Chord Tones (bright)  |  Root (gold)");
-    const float kb_w = std::min(440.0f, right_w - 190.0f);
-    const float kb_h = std::min(115.0f, std::max(72.0f, height - 56.0f));
-    ImDrawList* rdl  = ImGui::GetWindowDrawList();
-    const ImVec2 k0  = ImGui::GetCursorScreenPos();
-
-    auto lerp_c = [](const ImVec4& a, const ImVec4& b, float t) -> ImVec4 {
-        return ImVec4(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t, 1.0f);
+    // Helpers for Roman numerals, chord notes/intervals, harmonic tinting, and reusable piano/guitar diagrams
+    const int key_tonic = sess.harmony.key.tonic_pc;
+    auto roman_for = [&](const ChordEvent& ch) -> std::string {
+        if (ch.root_pc < 0) return "";
+        static const char* kMajDeg[12] = {"I","bII","II","bIII","III","IV","#IV","V","bVI","VI","bVII","VII"};
+        static const char* kMinDeg[12] = {"i","bii","ii","biii","iii","iv","#iv","v","bvi","vi","bvii","vii"};
+        const int rel = ((ch.root_pc - key_tonic) % 12 + 12) % 12;
+        const bool is_min = (!ch.quality.empty() && ch.quality[0] == 'm' && ch.quality.rfind("maj", 0) != 0) ||
+                            ch.quality == "dim";
+        std::string r = is_min ? kMinDeg[rel] : kMajDeg[rel];
+        if (ch.quality == "dim") r += "o";
+        else if (ch.quality == "aug") r += "+";
+        else if (ch.quality == "7" || ch.quality == "m7") r += "7";
+        else if (ch.quality == "maj7") r += "maj7";
+        return r;
     };
 
-    static constexpr int kWhitePcs[7] = {0, 2, 4, 5, 7, 9, 11};
-    const float wk_w = kb_w / 14.0f;
-    // White keys
-    for (int oct = 0; oct < 2; ++oct) {
-        for (int wi = 0; wi < 7; ++wi) {
-            const int pc = kWhitePcs[wi];
-            const int idx = oct * 7 + wi;
-            const ImVec2 p0(k0.x + idx * wk_w, k0.y);
-            const ImVec2 p1(p0.x + wk_w - 1.0f, k0.y + kb_h);
-            const bool in_ch = (chord_mask & (1u << pc)) != 0;
-            const bool in_sc = (scale_mask & (1u << pc)) != 0;
-            const bool is_rt = (pc == chord_root_pc);
-            const ImVec4 white_base = th.is_light ? ImVec4(0.97f, 0.98f, 0.99f, 1.0f) : ImVec4(0.84f, 0.86f, 0.90f, 1.0f);
-            ImVec4 col = white_base;
-            if (is_rt) col = th.warning_gold;
-            else if (in_ch) col = th.accent;
-            else if (in_sc) col = lerp_c(white_base, th.accent, 0.16f);
-            rdl->AddRectFilled(p0, p1, detail::to_u32(col), 2.5f, ImDrawFlags_RoundCornersBottom);
-            rdl->AddRect(p0, p1, detail::to_u32(th.border), 2.5f, 1.0f, ImDrawFlags_RoundCornersBottom);
-            if (in_sc && !in_ch) {
-                rdl->AddCircleFilled(ImVec2(0.5f * (p0.x + p1.x), p1.y - 9.0f), 3.2f, detail::to_u32(th.accent, 0.88f));
+    auto notes_for = [&](const ChordEvent& ch, bool with_iv) -> std::string {
+        if (ch.root_pc < 0) return "No Chord";
+        static const char* kIv[12] = {"R","b2","2","m3","3","4","b5","5","#5","6","b7","7"};
+        const int root = ((ch.root_pc + tr) % 12 + 12) % 12;
+        const uint16_t cm = chord_pitch_mask(ch, tr);
+        std::string out;
+        for (int off = 0; off < 12; ++off) {
+            const int pc = (root + off) % 12;
+            if ((cm & (1u << pc)) == 0) continue;
+            if (!out.empty()) out += with_iv ? "  " : " ";
+            out += pitch_class_name(pc);
+            if (with_iv) {
+                out += "(";
+                out += kIv[off];
+                out += ")";
             }
-            rdl->AddText(ImVec2(p0.x + 5.0f, p1.y - 26.0f), detail::to_u32(detail::contrast_ink(col)), pitch_class_name(pc));
         }
+        return out;
+    };
+
+    auto chord_tint = [&](const ChordEvent& ch) -> ImVec4 {
+        if (ch.root_pc < 0) return th.bg_panel;
+        const int rel = ((ch.root_pc - key_tonic) % 12 + 12) % 12;
+        if (rel == 0) return detail::mix_col(th.bg_header, th.accent, 0.22f);
+        if (rel == 5 || rel == 2) return detail::mix_col(th.bg_header, th.cta_green, 0.19f);
+        if (rel == 7 || rel == 11) return detail::mix_col(th.bg_header, th.warning_gold, 0.19f);
+        if (rel == 9 || rel == 4) return detail::mix_col(th.bg_header, detail::rgb(168, 124, 224), 0.18f);
+        return detail::mix_col(th.bg_header, detail::rgb(220, 126, 98), 0.16f);
+    };
+
+    auto draw_piano_kb = [&](ImDrawList* dl, ImVec2 k0, float kb_w, float kb_h, int n_oct,
+                             uint16_t s_mask, uint16_t c_mask, int root_pc, bool show_lbls, bool show_scale_dots) {
+        if (kb_w < 24.0f || kb_h < 16.0f) return;
+        static constexpr int kWhitePcs[7]   = {0, 2, 4, 5, 7, 9, 11};
+        static constexpr int kBlackAfter[5] = {0, 1, 3, 4, 5};
+        static constexpr int kBlackPcs[5]   = {1, 3, 6, 8, 10};
+        const float wk_w = kb_w / static_cast<float>(n_oct * 7);
+        const ImVec4 white_base = th.is_light ? ImVec4(0.97f, 0.98f, 0.99f, 1.0f) : ImVec4(0.84f, 0.86f, 0.90f, 1.0f);
+        const ImVec4 black_base = ImVec4(0.11f, 0.12f, 0.15f, 1.0f);
+        const float rnd = (wk_w >= 14.0f) ? 2.5f : 1.0f;
+
+        for (int oct = 0; oct < n_oct; ++oct) {
+            for (int wi = 0; wi < 7; ++wi) {
+                const int pc  = kWhitePcs[wi];
+                const int idx = oct * 7 + wi;
+                const ImVec2 p0(k0.x + idx * wk_w, k0.y);
+                const ImVec2 p1(p0.x + std::max(1.5f, wk_w - (wk_w >= 8.0f ? 1.0f : 0.5f)), k0.y + kb_h);
+                const bool in_ch = (c_mask & (1u << pc)) != 0;
+                const bool in_sc = (s_mask & (1u << pc)) != 0;
+                const bool is_rt = (pc == root_pc);
+                ImVec4 col = white_base;
+                if (is_rt) col = th.warning_gold;
+                else if (in_ch) col = th.accent;
+                else if (in_sc && show_scale_dots) col = detail::mix_col(white_base, th.accent, 0.15f);
+                dl->AddRectFilled(p0, p1, detail::to_u32(col), rnd, ImDrawFlags_RoundCornersBottom);
+                dl->AddRect(p0, p1, detail::to_u32(th.border, 0.78f), rnd, 1.0f, ImDrawFlags_RoundCornersBottom);
+                if (show_scale_dots && in_sc && !in_ch && wk_w >= 10.0f) {
+                    const float dot_y = (show_lbls && kb_h >= 46.0f) ? (p1.y - 22.0f) : (p1.y - 7.5f);
+                    dl->AddCircleFilled(ImVec2(0.5f * (p0.x + p1.x), dot_y), std::min(3.0f, wk_w * 0.14f),
+                                        detail::to_u32(th.accent, 0.90f));
+                }
+                if (show_lbls && wk_w >= 14.0f && kb_h >= 42.0f) {
+                    const char* nn = pitch_class_name(pc);
+                    const float tw = ImGui::CalcTextSize(nn).x;
+                    dl->AddText(ImVec2(0.5f * (p0.x + p1.x) - tw * 0.5f, p1.y - 16.0f),
+                                detail::to_u32(detail::contrast_ink(col)), nn);
+                }
+            }
+        }
+        const float bk_w = wk_w * 0.62f;
+        const float bk_h = kb_h * 0.60f;
+        for (int oct = 0; oct < n_oct; ++oct) {
+            for (int bi = 0; bi < 5; ++bi) {
+                const int pc   = kBlackPcs[bi];
+                const float cx = k0.x + (oct * 7 + kBlackAfter[bi] + 1) * wk_w;
+                const ImVec2 p0(cx - bk_w * 0.5f, k0.y);
+                const ImVec2 p1(cx + bk_w * 0.5f, k0.y + bk_h);
+                const bool in_ch = (c_mask & (1u << pc)) != 0;
+                const bool in_sc = (s_mask & (1u << pc)) != 0;
+                const bool is_rt = (pc == root_pc);
+                ImVec4 col = black_base;
+                if (is_rt) col = th.warning_gold;
+                else if (in_ch) col = th.accent;
+                else if (in_sc && show_scale_dots) col = detail::mix_col(black_base, th.accent, 0.22f);
+                dl->AddRectFilled(p0, p1, detail::to_u32(col), rnd * 0.8f, ImDrawFlags_RoundCornersBottom);
+                dl->AddRect(p0, p1, detail::to_u32(th.border, 0.85f), rnd * 0.8f, 1.0f, ImDrawFlags_RoundCornersBottom);
+                if (show_scale_dots && in_sc && !in_ch && bk_w >= 9.0f) {
+                    dl->AddCircleFilled(ImVec2(cx, p1.y - 6.5f), std::min(2.8f, bk_w * 0.20f),
+                                        detail::to_u32(th.accent, 0.85f));
+                }
+            }
+        }
+    };
+
+    const int capo_fret     = std::clamp(project_.ui.guitar_capo_fret, 0, 11);
+    const auto gtr_tuning   = static_cast<GuitarTuning>(std::clamp(project_.ui.guitar_tuning, 0, kNumGuitarTunings - 1));
+    const auto& tuning_spec = guitar_tuning_spec(gtr_tuning);
+    const int gtr_tr        = tr - capo_fret;
+    const int shape_lbl_tr  = gtr_tr + tuning_spec.shape_offset;
+
+    // Pixel-exact horizontal alignment with top Track List, Pitch Editor & Spectrogram!
+    const ImVec2 tab_p0    = ImGui::GetCursorScreenPos();
+    const float panel_h    = std::max(115.0f, height - 6.0f);
+    const float aligned_x0 = (studio_timeline_x0_ > tab_p0.x + 120.0f) ? studio_timeline_x0_ : (tab_p0.x + kStudioHeaderW);
+    const float sidebar_w  = std::max(180.0f, aligned_x0 - tab_p0.x - 4.0f);
+    const float canvas_w   = (studio_timeline_w_ > 180.0f)
+                                 ? studio_timeline_w_
+                                 : std::max(240.0f, ImGui::GetContentRegionAvail().x - (aligned_x0 - tab_p0.x) - 4.0f);
+
+    const double play_s    = audio_.position_seconds();
+    const float px_per_s   = std::clamp(project_.ui.timeline_px_per_sec, 18.0f, 600.0f);
+    const float max_scroll = std::max(0.0f, static_cast<float>(dur) - (canvas_w / px_per_s) * 0.98f);
+    timeline_scroll_s_     = std::clamp(timeline_scroll_s_, 0.0f, max_scroll);
+    const double view_t0   = timeline_scroll_s_;
+    const double view_t1   = view_t0 + canvas_w / px_per_s;
+    auto time_to_x = [&](double t) -> float { return aligned_x0 + static_cast<float>(t - view_t0) * px_per_s; };
+    auto x_to_time = [&](float x) -> double { return view_t0 + static_cast<double>(x - aligned_x0) / px_per_s; };
+
+    const uint16_t scale_mask = scale_mode_pitch_mask(sess.harmony.key.tonic_pc + tr, sess.harmony.key.mode);
+
+    // Determine live playhead chord + next chord + hovered chord on the Chords Track
+    int cur_idx = -1, next_idx = -1;
+    for (size_t i = 0; i < sess.harmony.chords.size(); ++i) {
+        const auto& c = sess.harmony.chords[i];
+        if (play_s >= c.start_sec && play_s < c.end_sec) { cur_idx = static_cast<int>(i); break; }
     }
-    // Black keys
-    static constexpr int kBlackAfter[5] = {0, 1, 3, 4, 5};
-    static constexpr int kBlackPcs[5]   = {1, 3, 6, 8, 10};
-    const float bk_w = wk_w * 0.62f;
-    const float bk_h = kb_h * 0.60f;
-    for (int oct = 0; oct < 2; ++oct) {
-        for (int bi = 0; bi < 5; ++bi) {
-            const int pc   = kBlackPcs[bi];
-            const float cx = k0.x + (oct * 7 + kBlackAfter[bi] + 1) * wk_w;
-            const ImVec2 p0(cx - bk_w * 0.5f, k0.y);
-            const ImVec2 p1(cx + bk_w * 0.5f, k0.y + bk_h);
-            const bool in_ch = (chord_mask & (1u << pc)) != 0;
-            const bool in_sc = (scale_mask & (1u << pc)) != 0;
-            const bool is_rt = (pc == chord_root_pc);
-            const ImVec4 black_base = ImVec4(0.11f, 0.12f, 0.15f, 1.0f);
-            ImVec4 col = black_base;
-            if (is_rt) col = th.warning_gold;
-            else if (in_ch) col = th.accent;
-            else if (in_sc) col = lerp_c(black_base, th.accent, 0.22f);
-            rdl->AddRectFilled(p0, p1, detail::to_u32(col), 2.0f, ImDrawFlags_RoundCornersBottom);
-            rdl->AddRect(p0, p1, detail::to_u32(th.border), 2.0f, 1.0f, ImDrawFlags_RoundCornersBottom);
-            if (in_sc && !in_ch) {
-                rdl->AddCircleFilled(ImVec2(cx, p1.y - 8.0f), 3.0f, detail::to_u32(th.accent, 0.85f));
+    if (cur_idx >= 0 && cur_idx + 1 < static_cast<int>(sess.harmony.chords.size())) next_idx = cur_idx + 1;
+    else if (cur_idx < 0 && !sess.harmony.chords.empty()) next_idx = 0;
+
+    // Pre-compute track vertical split so hover detection works before drawing sidebar/detail panels
+    const float track_h  = std::clamp(panel_h * 0.50f, 60.0f, 162.0f);
+    const float detail_h = std::max(50.0f, panel_h - track_h - 6.0f);
+    const ImVec2 tr_min(aligned_x0, tab_p0.y);
+    const ImVec2 tr_max(aligned_x0 + canvas_w, tab_p0.y + track_h);
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 mp   = io.MousePos;
+    const bool no_pop = !ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId);
+    int hov_idx = -1;
+    if (no_pop && mp.x >= tr_min.x && mp.x <= tr_max.x && mp.y >= tr_min.y && mp.y <= tr_max.y) {
+        const double ht = std::clamp(x_to_time(mp.x), 0.0, dur);
+        for (size_t i = 0; i < sess.harmony.chords.size(); ++i) {
+            if (ht >= sess.harmony.chords[i].start_sec && ht < sess.harmony.chords[i].end_sec) {
+                hov_idx = static_cast<int>(i);
+                break;
             }
         }
     }
 
-    // 2. Guitar Chord Fretboard Diagram next to Piano Keyboard
-    const ImVec2 f0(k0.x + kb_w + 24.0f, k0.y + 4.0f);
-    const float fw = 128.0f;
-    const float fh = kb_h - 8.0f;
-    const auto frets = cur_ch ? guitar_voicing_for_chord(*cur_ch, tr) : std::array<int, 6>{-1, -1, -1, -1, -1, -1};
-    int min_f = 99, max_f = 0;
-    for (int f : frets) {
-        if (f > 0) { min_f = std::min(min_f, f); max_f = std::max(max_f, f); }
-    }
-    const int base_f = (max_f <= 4 || min_f == 99) ? 1 : min_f;
+    const int insp_idx          = (hov_idx >= 0) ? hov_idx : cur_idx;
+    const ChordEvent* cur_ch    = (cur_idx >= 0) ? &sess.harmony.chords[static_cast<size_t>(cur_idx)] : nullptr;
+    const ChordEvent* next_ch   = (next_idx >= 0) ? &sess.harmony.chords[static_cast<size_t>(next_idx)] : nullptr;
+    const ChordEvent* insp_ch   = (insp_idx >= 0) ? &sess.harmony.chords[static_cast<size_t>(insp_idx)] : nullptr;
+    const uint16_t chord_mask   = insp_ch ? chord_pitch_mask(*insp_ch, tr) : 0;
+    const int chord_root_pc     = (insp_ch && insp_ch->root_pc >= 0) ? (((insp_ch->root_pc + tr) % 12 + 12) % 12) : -1;
 
-    rdl->AddRectFilled(f0, ImVec2(f0.x + fw, f0.y + fh), detail::to_u32(th.bg_canvas), 4.0f);
-    rdl->AddLine(f0, ImVec2(f0.x + fw, f0.y), detail::to_u32(th.text_primary), base_f == 1 ? 3.0f : 1.2f);
-    for (int r = 1; r <= 4; ++r) {
-        const float y = f0.y + fh * (static_cast<float>(r) / 4.0f);
-        rdl->AddLine(ImVec2(f0.x, y), ImVec2(f0.x + fw, y), detail::to_u32(th.border), 1.0f);
-    }
-    static const char* kStrNames[6] = {"E","A","D","G","B","e"};
-    for (int s = 0; s < 6; ++s) {
-        const float x = f0.x + 12.0f + static_cast<float>(s) * ((fw - 24.0f) / 5.0f);
-        rdl->AddLine(ImVec2(x, f0.y), ImVec2(x, f0.y + fh), detail::to_u32(th.text_secondary, 0.75f), 1.0f);
-        const int f = frets[static_cast<size_t>(s)];
-        if (f < 0) {
-            rdl->AddText(ImVec2(x - 3.5f, f0.y - 14.0f), detail::to_u32(th.danger), "x");
-        } else if (f == 0) {
-            rdl->AddCircle(ImVec2(x, f0.y - 7.0f), 4.0f, detail::to_u32(th.cta_green), 12, 1.5f);
-        } else {
-            const float rel = static_cast<float>(f - base_f) + 0.5f;
-            if (rel >= 0.0f && rel <= 4.0f) {
-                const float y = f0.y + fh * (rel / 4.0f);
-                rdl->AddCircleFilled(ImVec2(x, y), 6.0f, detail::to_u32(th.accent), 14);
+    // ------------------------------------------------------------------------
+    // 1. Left Sidebar (260px — aligned cleanly under Stem Mixer column!)
+    // ------------------------------------------------------------------------
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_header);
+    ImGui::BeginChild("##ChordsSidebar", ImVec2(sidebar_w, panel_h), ImGuiChildFlags_Borders);
+    {
+        ImDrawList* sdl  = ImGui::GetWindowDrawList();
+        const float cw   = std::max(80.0f, ImGui::GetContentRegionAvail().x);
+        const ImVec2 cp0 = ImGui::GetCursorScreenPos();
+        const ImVec2 cp1(cp0.x + cw, cp0.y + 46.0f);
+        sdl->AddRectFilled(cp0, cp1, detail::to_u32(th.bg_lcd), 5.0f);
+        sdl->AddRect(cp0, cp1, detail::to_u32(th.accent, 0.60f), 5.0f);
+        const float split_x = cp0.x + cw * 0.56f;
+        sdl->AddLine(ImVec2(split_x, cp0.y + 6.0f), ImVec2(split_x, cp1.y - 6.0f), detail::to_u32(th.border, 0.65f), 1.0f);
+        sdl->AddText(ImVec2(cp0.x + 8.0f, cp0.y + 4.0f), detail::to_u32(th.text_disabled), "CURRENT");
+        sdl->AddText(ImVec2(split_x + 8.0f, cp0.y + 4.0f), detail::to_u32(th.text_disabled), "NEXT");
+
+        const std::string cur_lbl  = cur_ch ? cur_ch->label(tr) : "N";
+        const std::string cur_rn   = cur_ch ? roman_for(*cur_ch) : "";
+        const std::string next_lbl = next_ch ? next_ch->label(tr) : "-";
+        sdl->PushClipRect(cp0, ImVec2(split_x - 2.0f, cp1.y), true);
+        if (ui_fonts().title) ImGui::PushFont(ui_fonts().title);
+        sdl->AddText(ImVec2(cp0.x + 8.0f, cp0.y + 19.0f), detail::to_u32(th.accent), cur_lbl.c_str());
+        if (ui_fonts().title) ImGui::PopFont();
+        if (!cur_rn.empty()) {
+            const float rw = ImGui::CalcTextSize(cur_rn.c_str()).x;
+            sdl->AddText(ImVec2(split_x - rw - 6.0f, cp0.y + 5.0f), detail::to_u32(th.warning_gold), cur_rn.c_str());
+        }
+        sdl->PopClipRect();
+
+        sdl->PushClipRect(ImVec2(split_x + 2.0f, cp0.y), cp1, true);
+        if (ui_fonts().title) ImGui::PushFont(ui_fonts().title);
+        sdl->AddText(ImVec2(split_x + 8.0f, cp0.y + 19.0f), detail::to_u32(th.text_secondary), next_lbl.c_str());
+        if (ui_fonts().title) ImGui::PopFont();
+        sdl->PopClipRect();
+        ImGui::Dummy(ImVec2(cw, 48.0f));
+
+        // Key & Mode override controls
+        static const char* kTonics[12] = {"C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+        int tonic_disp = ((sess.harmony.key.tonic_pc + tr) % 12 + 12) % 12;
+        ImGui::SetNextItemWidth(52.0f);
+        if (ImGui::Combo("##key_ton", &tonic_disp, kTonics, 12)) {
+            const auto before = sess.harmony;
+            sess.harmony.key.tonic_pc    = ((tonic_disp - tr) % 12 + 12) % 12;
+            sess.harmony.key.user_edited = true;
+            history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Override Key Tonic", before, sess.harmony));
+            pitch_curve_dirty_ = true;
+            capo_sugg_dirty_   = true;
+            if (sess.pitch_tracks[static_cast<size_t>(project_.ui.selected_stem)].autotune.enabled) {
+                schedule_async_pitch_render(project_.ui.selected_stem, /*immediate=*/true);
             }
         }
-        rdl->AddText(ImVec2(x - 3.5f, f0.y + fh + 2.0f), detail::to_u32(th.text_disabled), kStrNames[s]);
-    }
-    if (base_f > 1) {
-        char bf[12];
-        std::snprintf(bf, sizeof(bf), "%dfr", base_f);
-        rdl->AddText(ImVec2(f0.x + fw + 5.0f, f0.y + 4.0f), detail::to_u32(th.warning_gold), bf);
-    }
+        ImGui::SameLine(0.0f, 4.0f);
+        int mode_i = static_cast<int>(sess.harmony.key.mode);
+        static const char* kModes[8] = {"Major","Minor","Dorian","Mixolydian","Phrygian","Lydian","Harmonic Minor","Chromatic"};
+        ImGui::SetNextItemWidth(std::max(72.0f, cw - 56.0f));
+        if (ImGui::Combo("##key_mode", &mode_i, kModes, 8)) {
+            const auto before = sess.harmony;
+            sess.harmony.key.mode        = static_cast<ScaleMode>(mode_i);
+            sess.harmony.key.user_edited = true;
+            history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Override Scale Mode", before, sess.harmony));
+            pitch_curve_dirty_ = true;
+            capo_sugg_dirty_   = true;
+            if (sess.pitch_tracks[static_cast<size_t>(project_.ui.selected_stem)].autotune.enabled) {
+                schedule_async_pitch_render(project_.ui.selected_stem, /*immediate=*/true);
+            }
+        }
 
-    ImGui::Dummy(ImVec2(kb_w + fw + 44.0f, kb_h + 18.0f));
+        // Active Scale Notes strip (compact color-coded pills across full sidebar width)
+        {
+            std::vector<int> sc_pcs;
+            const int base_t = ((sess.harmony.key.tonic_pc + tr) % 12 + 12) % 12;
+            for (int off = 0; off < 12; ++off) {
+                const int pc = (base_t + off) % 12;
+                if (scale_mask & (1u << pc)) sc_pcs.push_back(pc);
+            }
+            if (!sc_pcs.empty()) {
+                const ImVec2 sp0 = ImGui::GetCursorScreenPos();
+                const float pw   = cw / static_cast<float>(sc_pcs.size());
+                for (size_t i = 0; i < sc_pcs.size(); ++i) {
+                    const int pc     = sc_pcs[i];
+                    const bool is_rt = (pc == chord_root_pc);
+                    const bool in_ch = (chord_mask & (1u << pc)) != 0;
+                    const ImVec4 bgp = is_rt ? th.warning_gold : (in_ch ? th.accent : th.bg_canvas);
+                    const ImVec2 a(sp0.x + i * pw + 1.0f, sp0.y);
+                    const ImVec2 b(sp0.x + (i + 1) * pw - 1.0f, sp0.y + 18.0f);
+                    sdl->AddRectFilled(a, b, detail::to_u32(bgp, (is_rt || in_ch) ? 0.92f : 0.85f), 3.0f);
+                    const char* nn = pitch_class_name(pc);
+                    const float tw = ImGui::CalcTextSize(nn).x;
+                    sdl->AddText(ImVec2(0.5f * (a.x + b.x) - tw * 0.5f, a.y + 2.0f),
+                                 detail::to_u32((is_rt || in_ch) ? detail::contrast_ink(bgp) : th.text_secondary), nn);
+                }
+                ImGui::Dummy(ImVec2(cw, 20.0f));
+            }
+        }
+
+        // Chord Track inline voicing display toggle (Auto / Piano / Guitar / Text)
+        {
+            static const char* kModesLbl[4] = {"Auto", "Piano", "Guitar", "Text"};
+            const float bw = (cw - 9.0f) * 0.25f;
+            for (int m = 0; m < 4; ++m) {
+                if (m > 0) ImGui::SameLine(0.0f, 3.0f);
+                const bool on = (chord_voicing_mode_ == m);
+                ImGui::PushStyleColor(ImGuiCol_Button, on ? th.accent : th.bg_button);
+                ImGui::PushStyleColor(ImGuiCol_Text, on ? detail::contrast_ink(th.accent) : th.text_primary);
+                if (ImGui::Button(kModesLbl[m], ImVec2(bw, 20.0f))) chord_voicing_mode_ = m;
+                ImGui::PopStyleColor(2);
+            }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Choose voicing diagram shown inside each chord on the track");
+        }
+
+        // Tuning & Re-Analyze / Export buttons (export respects active guitar capo!)
+        const float ref_a4 = 440.0f * std::pow(2.0f, sess.harmony.key.tuning_cents / 1200.0f);
+        ImGui::TextDisabled("A4=%.1fHz (%+.1fc) | %zu ch", ref_a4, sess.harmony.key.tuning_cents, sess.harmony.chords.size());
+        const float half_b = (cw - 4.0f) * 0.5f;
+        if (ImGui::Button("Re-Analyze", ImVec2(half_b, 22.0f))) {
+            sess.analyze_harmony_and_sections();
+            pitch_curve_dirty_ = true;
+            capo_sugg_dirty_   = true;
+            if (sess.pitch_tracks[static_cast<size_t>(project_.ui.selected_stem)].autotune.enabled) {
+                schedule_async_pitch_render(project_.ui.selected_stem, /*immediate=*/true);
+            }
+            status_msg_ = "Re-analyzed chords, key & sections -> " + sess.harmony.key.label(tr);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::Button("Export .md", ImVec2(half_b, 22.0f))) {
+            const auto dst = sess.source_path.empty()
+                                 ? (std::filesystem::current_path() / "chords.md")
+                                 : sess.source_path.parent_path() / (sess.source_path.stem().string() + "_chords.md");
+            export_chord_chart(dst, sess.harmony, sess.active_beat_grid(),
+                               sess.source_path.stem().string(), tr, false, capo_fret, gtr_tuning);
+            status_msg_ = "Exported chord chart -> " + dst.filename().string();
+        }
+    }
     ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    // ------------------------------------------------------------------------
+    // 2. Right Upper Band: Timeline-Synced Interactive Chords Track (aligned 1:1 with top waveforms!)
+    // ------------------------------------------------------------------------
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(tr_min, tr_max, detail::to_u32(th.bg_canvas), 4.0f);
+    dl->PushClipRect(tr_min, tr_max, true);
+
+    // Vertical beat & bar grid lines synced with top timeline
+    for (double bt : bg.beats_sec) {
+        if (bt < view_t0 - 0.1 || bt > view_t1 + 0.1) continue;
+        const float bx = time_to_x(bt);
+        dl->AddLine(ImVec2(bx, tr_min.y), ImVec2(bx, tr_max.y), detail::to_u32(th.grid_beat, 0.20f), 1.0f);
+    }
+    for (double bt : bg.downbeats_sec) {
+        if (bt < view_t0 - 0.5 || bt > view_t1 + 0.5) continue;
+        const float bx = time_to_x(bt);
+        dl->AddLine(ImVec2(bx, tr_min.y), ImVec2(bx, tr_max.y), detail::to_u32(th.grid_bar, 0.48f), 1.0f);
+    }
+    if (project_.ui.loop_enabled) {
+        const float lx0 = time_to_x(project_.ui.loop_start_sec);
+        const float lx1 = time_to_x(project_.ui.loop_end_sec);
+        dl->AddRectFilled(ImVec2(std::max(tr_min.x, lx0), tr_min.y), ImVec2(std::min(tr_max.x, lx1), tr_max.y),
+                          detail::to_u32(th.accent, 0.08f));
+        dl->AddLine(ImVec2(lx0, tr_min.y), ImVec2(lx0, tr_max.y), detail::to_u32(th.accent, 0.72f), 1.4f);
+        dl->AddLine(ImVec2(lx1, tr_min.y), ImVec2(lx1, tr_max.y), detail::to_u32(th.accent, 0.72f), 1.4f);
+    }
+
+    // Draw rich per-chord cards with inline voicing diagrams right on the Chords Track!
+    for (size_t ci = 0; ci < sess.harmony.chords.size(); ++ci) {
+        const auto& ch = sess.harmony.chords[ci];
+        const float raw_x0 = time_to_x(ch.start_sec);
+        const float raw_x1 = time_to_x(ch.end_sec);
+        if (raw_x1 < tr_min.x || raw_x0 > tr_max.x) continue;
+
+        const float x0 = std::max(tr_min.x, raw_x0);
+        const float x1 = std::min(tr_max.x, raw_x1);
+        const float cw = x1 - x0;
+        if (cw <= 3.0f) continue;
+
+        const bool is_cur = (static_cast<int>(ci) == cur_idx);
+        const bool is_hov = (static_cast<int>(ci) == hov_idx);
+        const ImVec2 c0(x0 + 1.5f, tr_min.y + 3.0f);
+        const ImVec2 c1(x1 - 1.5f, tr_max.y - 3.0f);
+        const float ch_in_w = c1.x - c0.x;
+        const float ch_in_h = c1.y - c0.y;
+
+        const ImVec4 tint = chord_tint(ch);
+        const ImVec4 fill = is_cur ? detail::mix_col(tint, th.accent, 0.42f)
+                                   : (is_hov ? detail::lift(tint, 0.08f) : tint);
+        dl->AddRectFilled(c0, c1, detail::to_u32(fill, is_cur ? 0.96f : 0.88f), 4.0f);
+
+        // Top chord header bar inside card
+        const float hdr_h = std::min(22.0f, ch_in_h);
+        const ImVec4 hdr_bg = is_cur ? th.accent : detail::lift(fill, 0.06f);
+        dl->AddRectFilled(c0, ImVec2(c1.x, c0.y + hdr_h), detail::to_u32(hdr_bg, 0.95f), 4.0f, ImDrawFlags_RoundCornersTop);
+        dl->AddRect(c0, c1,
+                    detail::to_u32(is_hov ? th.text_primary : (is_cur ? th.warning_gold : th.border), (is_cur || is_hov) ? 0.98f : 0.78f),
+                    4.0f, (is_cur || is_hov) ? 1.8f : 1.0f);
+
+        dl->PushClipRect(ImVec2(c0.x + 2.0f, c0.y + 1.0f), ImVec2(c1.x - 2.0f, c1.y - 1.0f), true);
+        const std::string lbl = ch.label(tr);
+        const std::string rn  = roman_for(ch);
+        const ImU32 hdr_txt   = detail::to_u32(is_cur ? detail::contrast_ink(th.accent) : th.text_primary);
+        if (ch_in_w >= 14.0f) {
+            dl->AddText(ImVec2(c0.x + 5.0f, c0.y + 3.0f), hdr_txt, lbl.c_str());
+            if (ch_in_w >= 64.0f && !rn.empty()) {
+                const float rw = ImGui::CalcTextSize(rn.c_str()).x;
+                if (ImGui::CalcTextSize(lbl.c_str()).x + rw + 14.0f < ch_in_w) {
+                    dl->AddText(ImVec2(c1.x - rw - 5.0f, c0.y + 3.0f),
+                                detail::to_u32(is_cur ? detail::contrast_ink(th.accent) : th.warning_gold, 0.92f),
+                                rn.c_str());
+                }
+            }
+        }
+
+        // Body of chord card: chord notes + inline mini Piano / Guitar voicing diagrams!
+        const float body_y = c0.y + hdr_h + 3.0f;
+        const float body_h = c1.y - body_y - 3.0f;
+        if (ch.root_pc >= 0 && body_h >= 16.0f && ch_in_w >= 34.0f) {
+            const uint16_t cm = chord_pitch_mask(ch, tr);
+            const int rpc     = ((ch.root_pc + tr) % 12 + 12) % 12;
+            const std::string nt_str = notes_for(ch, false);
+
+            float diag_y = body_y;
+            if (body_h >= 46.0f && ch_in_w >= 54.0f) {
+                dl->AddText(ImVec2(c0.x + 5.0f, body_y), detail::to_u32(th.text_secondary, 0.92f), nt_str.c_str());
+                diag_y = body_y + 15.0f;
+            }
+            const float diag_h = c1.y - diag_y - 3.0f;
+            const float diag_w = ch_in_w - 10.0f;
+
+            if (chord_voicing_mode_ == 3 || diag_h < 26.0f || diag_w < 38.0f) {
+                // Compact text-only mode or narrow card: show chord tones cleanly
+                if (diag_y == body_y && ch_in_w >= 34.0f) {
+                    dl->AddText(ImVec2(c0.x + 5.0f, body_y), detail::to_u32(th.text_secondary, 0.92f), nt_str.c_str());
+                }
+                if (body_h >= 34.0f && !rn.empty() && ch_in_w >= 48.0f) {
+                    dl->AddText(ImVec2(c0.x + 5.0f, body_y + 16.0f), detail::to_u32(th.text_disabled), notes_for(ch, true).c_str());
+                }
+            } else if (chord_voicing_mode_ == 1) {
+                // Piano inside every chord block
+                const float pw = std::min(diag_w, diag_h * 2.6f);
+                draw_piano_kb(dl, ImVec2(c0.x + 5.0f, diag_y), pw, diag_h, 1, scale_mask, cm, rpc, false, false);
+            } else if (chord_voicing_mode_ == 2) {
+                // Guitar fretboard inside every chord block (tuning + capo-adjusted!)
+                const auto frets = guitar_voicing_for_chord(ch, gtr_tr, gtr_tuning);
+                const float top_pad = 7.0f;
+                const float gh = std::max(20.0f, diag_h - top_pad);
+                const float gw = std::min(diag_w - 12.0f, gh * 1.15f);
+                draw_guitar_chord_diagram(dl, ImVec2(c0.x + 5.0f, diag_y + top_pad), gw, gh, frets, th, true, capo_fret > 0, &tuning_spec.string_names);
+            } else {
+                // Auto mode: BOTH mini Piano + mini Guitar (tuning + capo-adjusted!) when wide, else mini Piano!
+                if (diag_w >= 132.0f && diag_h >= 32.0f) {
+                    const float top_pad = 7.0f;
+                    const float gh = std::max(22.0f, diag_h - top_pad);
+                    const float gw = std::clamp(gh * 1.05f, 34.0f, std::min(72.0f, diag_w * 0.36f));
+                    const float pw = std::min(diag_w - gw - 16.0f, diag_h * 2.5f);
+                    draw_piano_kb(dl, ImVec2(c0.x + 5.0f, diag_y), pw, diag_h, 1, scale_mask, cm, rpc, false, false);
+                    const auto frets = guitar_voicing_for_chord(ch, gtr_tr, gtr_tuning);
+                    draw_guitar_chord_diagram(dl, ImVec2(c0.x + 5.0f + pw + 8.0f, diag_y + top_pad), gw, gh, frets, th, true, capo_fret > 0, &tuning_spec.string_names);
+                } else {
+                    const float pw = std::min(diag_w, diag_h * 2.4f);
+                    draw_piano_kb(dl, ImVec2(c0.x + 5.0f, diag_y), pw, diag_h, 1, scale_mask, cm, rpc, false, false);
+                }
+            }
+        }
+        dl->PopClipRect();
+    }
+
+    // Playhead synced pixel-for-pixel with top tracks!
+    const float px_tr = time_to_x(play_s);
+    dl->AddLine(ImVec2(px_tr, tr_min.y), ImVec2(px_tr, tr_max.y), detail::to_u32(th.playhead), 1.8f);
+    dl->PopClipRect();
+    dl->AddRect(tr_min, tr_max, detail::to_u32(th.border), 4.0f);
+
+    // Chords Track interaction (zoom/pan synced with top tracks, hover to inspect, click=seek, dbl-click=loop, right-click=edit!)
+    ImGui::SetCursorScreenPos(tr_min);
+    ImGui::InvisibleButton("##chord_track_hit", ImVec2(canvas_w, track_h),
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
+    if (ImGui::IsItemHovered()) {
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+            timeline_scroll_s_ = std::clamp(timeline_scroll_s_ - io.MouseDelta.x / px_per_s, 0.0f, max_scroll);
+        }
+        if (std::abs(io.MouseWheel) > 0.0f) {
+            const double anchor_t = x_to_time(mp.x);
+            const float new_px = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 18.0f, 600.0f);
+            project_.ui.timeline_px_per_sec = new_px;
+            const float nm = std::max(0.0f, static_cast<float>(dur) - (canvas_w / new_px) * 0.98f);
+            timeline_scroll_s_ = std::clamp(static_cast<float>(anchor_t - static_cast<double>(mp.x - aligned_x0) / new_px), 0.0f, nm);
+        }
+        if (std::abs(io.MouseWheelH) > 0.0f) {
+            timeline_scroll_s_ = std::clamp(timeline_scroll_s_ + io.MouseWheelH * (95.0f / px_per_s), 0.0f, max_scroll);
+        }
+        if (hov_idx >= 0) {
+            const auto& hc = sess.harmony.chords[static_cast<size_t>(hov_idx)];
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            if (capo_fret > 0 || tuning_spec.shape_offset != 0) {
+                ImGui::SetTooltip("%s (%s)  |  %s\nGuitar [%s]: %s shape (Capo %d)\nClick = seek | Double-click = loop chord | Right-click = edit",
+                                  hc.label(tr).c_str(), roman_for(hc).c_str(), notes_for(hc, true).c_str(),
+                                  tuning_spec.short_name, hc.label(shape_lbl_tr).c_str(), capo_fret);
+            } else if (gtr_tuning != GuitarTuning::Standard) {
+                ImGui::SetTooltip("%s (%s)  |  %s\nGuitar Tuning: %s (%s)\nClick = seek | Double-click = loop chord | Right-click = edit",
+                                  hc.label(tr).c_str(), roman_for(hc).c_str(), notes_for(hc, true).c_str(),
+                                  tuning_spec.short_name, tuning_spec.notes_label);
+            } else {
+                ImGui::SetTooltip("%s (%s)  |  %s\nClick = seek | Double-click = loop chord | Right-click = edit",
+                                  hc.label(tr).c_str(), roman_for(hc).c_str(), notes_for(hc, true).c_str());
+            }
+            if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                project_.ui.loop_start_sec = hc.start_sec;
+                project_.ui.loop_end_sec   = hc.end_sec;
+                project_.ui.loop_enabled   = true;
+                audio_.set_loop(true, hc.start_sec, hc.end_sec);
+                audio_.seek_seconds(hc.start_sec);
+            } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                audio_.seek_seconds(hc.start_sec);
+            } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                chord_edit_idx_ = hov_idx;
+                ImGui::OpenPopup("##ChordTrackEditPop");
+            }
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            audio_.seek_seconds(std::clamp(x_to_time(mp.x), 0.0, dur));
+        }
+    }
+    if (ImGui::BeginPopup("##ChordTrackEditPop")) {
+        if (chord_edit_idx_ >= 0 && chord_edit_idx_ < static_cast<int>(sess.harmony.chords.size())) {
+            auto& ch = sess.harmony.chords[static_cast<size_t>(chord_edit_idx_)];
+            ImGui::TextColored(th.accent, "Edit Chord (%s)", ch.label(0).c_str());
+            ImGui::Separator();
+            static const char* kRoots[13] = {"N","C","C#","D","D#","E","F","F#","G","G#","A","A#","B"};
+            int r_idx = ch.root_pc + 1;
+            if (ImGui::Combo("Root", &r_idx, kRoots, 13)) {
+                const auto before = sess.harmony;
+                ch.root_pc = r_idx - 1; ch.bass_pc = ch.root_pc; ch.user_edited = true;
+                capo_sugg_dirty_ = true;
+                history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Edit Chord Root", before, sess.harmony));
+            }
+            static const char* kQuals[10] = {"", "m", "7", "maj7", "m7", "sus4", "sus2", "dim", "aug", "5"};
+            if (ImGui::BeginCombo("Quality", ch.quality.empty() ? "Major" : ch.quality.c_str())) {
+                for (const char* q : kQuals) {
+                    if (ImGui::Selectable(q[0] ? q : "Major", ch.quality == q)) {
+                        const auto before = sess.harmony;
+                        ch.quality = q; ch.user_edited = true;
+                        capo_sugg_dirty_ = true;
+                        history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Edit Chord Quality", before, sess.harmony));
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Right Lower Band: Full-Width Responsive Piano + Guitar + Chord Voicing Details (ZERO wasted space!)
+    // ------------------------------------------------------------------------
+    const ImVec2 dt_p0(aligned_x0, tr_max.y + 6.0f);
+    const float gap_x    = 8.0f;
+    const float guitar_w = std::clamp(detail_h * 1.45f, 138.0f, std::min(210.0f, canvas_w * 0.24f));
+    const float info_w   = std::clamp(canvas_w * 0.24f, 175.0f, 300.0f);
+    const float piano_w  = std::max(180.0f, canvas_w - guitar_w - info_w - 2.0f * gap_x);
+
+    // 3a. Full-Width Responsive Piano Voicing Card
+    {
+        const ImVec2 p0 = dt_p0;
+        const ImVec2 p1(p0.x + piano_w, p0.y + detail_h);
+        dl->AddRectFilled(p0, p1, detail::to_u32(th.bg_header), 4.0f);
+        dl->AddRect(p0, p1, detail::to_u32(th.border), 4.0f);
+        dl->AddText(ImVec2(p0.x + 8.0f, p0.y + 3.0f), detail::to_u32(th.text_secondary),
+                    (hov_idx >= 0 && insp_ch) ? ("Piano Voicing  —  " + insp_ch->label(tr) + " (preview)").c_str()
+                                              : "Piano Voicing");
+        const char* leg = "Scale (dot)  |  Chord (accent)  |  Root (gold)";
+        const float lw  = ImGui::CalcTextSize(leg).x;
+        if (piano_w > lw + 185.0f) {
+            dl->AddText(ImVec2(p1.x - lw - 8.0f, p0.y + 3.0f), detail::to_u32(th.text_disabled), leg);
+        }
+        const float kb_w = piano_w - 12.0f;
+        const float kb_h = std::max(28.0f, detail_h - 24.0f);
+        const int n_oct  = (kb_w >= 540.0f) ? 3 : 2;
+        draw_piano_kb(dl, ImVec2(p0.x + 6.0f, p0.y + 20.0f), kb_w, kb_h, n_oct,
+                      scale_mask, chord_mask, chord_root_pc, true, true);
+    }
+
+    // 3b. Responsive Guitar Chord Fretboard Card (tuning + capo-adjusted!)
+    {
+        const ImVec2 g0(dt_p0.x + piano_w + gap_x, dt_p0.y);
+        const ImVec2 g1(g0.x + guitar_w, g0.y + detail_h);
+        dl->AddRectFilled(g0, g1, detail::to_u32(th.bg_header), 4.0f);
+        dl->AddRect(g0, g1, detail::to_u32(th.border), 4.0f);
+        char ghdr[72];
+        ImVec4 ghdr_col = th.text_secondary;
+        if (capo_fret > 0 && gtr_tuning != GuitarTuning::Standard) {
+            std::snprintf(ghdr, sizeof(ghdr), "%s C%d: %s", tuning_spec.short_name, capo_fret,
+                          insp_ch ? insp_ch->label(shape_lbl_tr).c_str() : "-");
+            ghdr_col = th.warning_gold;
+        } else if (capo_fret > 0) {
+            std::snprintf(ghdr, sizeof(ghdr), "Guitar (C%d: %s)", capo_fret,
+                          insp_ch ? insp_ch->label(shape_lbl_tr).c_str() : "-");
+            ghdr_col = th.warning_gold;
+        } else if (gtr_tuning != GuitarTuning::Standard) {
+            std::snprintf(ghdr, sizeof(ghdr), "Guitar (%s)", tuning_spec.short_name);
+            ghdr_col = th.cta_green;
+        } else {
+            std::snprintf(ghdr, sizeof(ghdr), "Guitar Chord");
+        }
+        dl->PushClipRect(ImVec2(g0.x + 4.0f, g0.y + 1.0f), ImVec2(g1.x - 4.0f, g0.y + 20.0f), true);
+        dl->AddText(ImVec2(g0.x + 8.0f, g0.y + 3.0f), detail::to_u32(ghdr_col), ghdr);
+        dl->PopClipRect();
+        const auto frets = insp_ch ? guitar_voicing_for_chord(*insp_ch, gtr_tr, gtr_tuning)
+                                   : std::array<int, 6>{-1, -1, -1, -1, -1, -1};
+        const float fh = std::max(28.0f, detail_h - 48.0f);
+        const float fw = std::clamp(guitar_w - 32.0f, 84.0f, 132.0f);
+        const float fx = g0.x + (guitar_w - fw) * 0.5f - 4.0f;
+        draw_guitar_chord_diagram(dl, ImVec2(fx, g0.y + 32.0f), fw, fh, frets, th, false, capo_fret > 0, &tuning_spec.string_names);
+    }
+
+    // 3c. Active / Hovered Chord Notes & Progression Lookahead Card
+    {
+        const ImVec2 i0(dt_p0.x + piano_w + gap_x + guitar_w + gap_x, dt_p0.y);
+        ImGui::SetCursorScreenPos(i0);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_header);
+        ImGui::BeginChild("##ChordInfoCard", ImVec2(info_w, detail_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar);
+        if (insp_ch) {
+            const std::string rn = roman_for(*insp_ch);
+            ImGui::TextColored(hov_idx >= 0 ? th.warning_gold : th.accent, "%s", insp_ch->label(tr).c_str());
+            if (!rn.empty()) {
+                ImGui::SameLine(0.0f, 8.0f);
+                ImGui::TextColored(th.warning_gold, "%s", rn.c_str());
+            }
+            if (hov_idx >= 0) {
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::TextDisabled("(hover)");
+            }
+            ImGui::TextUnformatted(notes_for(*insp_ch, true).c_str());
+
+            // Compute bar/beat span readout + quick Loop button
+            const double span_s  = std::max(0.0, insp_ch->end_sec - insp_ch->start_sec);
+            const double beat_s  = 60.0 / std::max(30.0, bg.median_bpm);
+            const double n_beats = span_s / beat_s;
+            ImGui::TextDisabled("%.1f beats (%.2fs)", n_beats, span_s);
+            ImGui::SameLine(0.0f, 8.0f);
+            if (ImGui::SmallButton("Loop##ch_loop")) {
+                project_.ui.loop_start_sec = insp_ch->start_sec;
+                project_.ui.loop_end_sec   = insp_ch->end_sec;
+                project_.ui.loop_enabled   = true;
+                audio_.set_loop(true, insp_ch->start_sec, insp_ch->end_sec);
+                audio_.seek_seconds(insp_ch->start_sec);
+            }
+
+            // Upcoming chord progression lookahead pills
+            if (insp_idx >= 0 && detail_h >= 78.0f) {
+                ImGui::Separator();
+                std::string prog;
+                for (int k = 1; k <= 4 && insp_idx + k < static_cast<int>(sess.harmony.chords.size()); ++k) {
+                    if (!prog.empty()) prog += " -> ";
+                    prog += sess.harmony.chords[static_cast<size_t>(insp_idx + k)].label(tr);
+                }
+                if (!prog.empty()) {
+                    ImGui::TextDisabled("Next: %s", prog.c_str());
+                }
+            }
+        } else {
+            ImGui::TextDisabled("No active chord at playhead.");
+            ImGui::TextDisabled("Click any chord on the track.");
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleColor();
+    }
 }
 
 void WorkstationUI::render_tab_spectrogram(float height) {
     const auto& th   = current_daw_theme();
-    const double dur = std::max(0.5, project_.session.active_duration_sec());
-    const float key_w    = 44.0f;
-    const float canvas_w = std::max(160.0f, ImGui::GetContentRegionAvail().x - key_w - 6.0f);
-    const float canvas_h = std::max(90.0f, height - 12.0f);
-    const ImVec2 p0      = ImGui::GetCursorScreenPos();
-    const ImVec2 key_max(p0.x + key_w, p0.y + canvas_h);
-    const ImVec2 sp_min(key_max.x + 2.0f, p0.y);
-    const ImVec2 sp_max(sp_min.x + canvas_w, p0.y + canvas_h);
+    const auto& sess = project_.session;
+    const auto& bg   = sess.active_beat_grid();
+    const double dur = std::max(0.5, sess.active_duration_sec());
+    if (spectrogram_stem_ != static_cast<int>(project_.ui.selected_stem)) {
+        rebuild_selected_spectrogram();
+    }
+
+    // Exact pixel alignment with top track list timeline!
+    const ImVec2 tab_p0    = ImGui::GetCursorScreenPos();
+    const float canvas_h   = std::max(90.0f, height - 6.0f);
+    const float aligned_x0 = (studio_timeline_x0_ > tab_p0.x + 80.0f) ? studio_timeline_x0_ : (tab_p0.x + kStudioHeaderW);
+    const float key_w      = 46.0f;
+    const float sidebar_w  = std::max(80.0f, aligned_x0 - tab_p0.x - key_w - 4.0f);
+    const float canvas_w   = (studio_timeline_w_ > 120.0f)
+                                 ? studio_timeline_w_
+                                 : std::max(160.0f, ImGui::GetContentRegionAvail().x - (aligned_x0 - tab_p0.x) - 4.0f);
+
+    // Left Spectrogram Inspector Sidebar (aligned beneath Stem Mixer column)
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_header);
+    ImGui::BeginChild("##SpecSidebar", ImVec2(sidebar_w, canvas_h), ImGuiChildFlags_Borders);
+    ImGui::TextColored(stem_color_vec4(project_.ui.selected_stem), "CQT Spectrogram");
+    ImGui::TextDisabled("Stem: %s", stem_spec(project_.ui.selected_stem).display_name);
+    ImGui::TextDisabled("Range: C1..C8 (36 bins/oct)");
+    if (sess.harmony.analyzed) {
+        const float ref_a4 = 440.0f * std::pow(2.0f, sess.harmony.key.tuning_cents / 1200.0f);
+        ImGui::TextDisabled("A4 = %.1f Hz (%+.1fc)", ref_a4, sess.harmony.key.tuning_cents);
+    }
+    ImGui::Separator();
+    ImGui::TextColored(th.warning_gold, "%s", spec_hover_readout_.c_str());
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Text, th.text_disabled);
+    ImGui::TextWrapped("Wheel: Zoom\nH-Wheel / Mid-Drag: Pan\nClick: Seek");
+    ImGui::PopStyleColor();
+    ImGui::EndChild();
+    ImGui::PopStyleColor();
+
+    const ImVec2 key_min(aligned_x0 - key_w - 2.0f, tab_p0.y);
+    const ImVec2 key_max(aligned_x0 - 2.0f, tab_p0.y + canvas_h);
+    const ImVec2 sp_min(aligned_x0, tab_p0.y);
+    const ImVec2 sp_max(aligned_x0 + canvas_w, tab_p0.y + canvas_h);
 
     const float min_midi = spectrogram_cpu_.min_midi;
     const float max_midi = spectrogram_cpu_.max_midi;
     const float span_m   = std::max(12.0f, max_midi - min_midi);
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p0, key_max, detail::to_u32(th.bg_ruler));
+    dl->AddRectFilled(key_min, key_max, detail::to_u32(th.bg_ruler));
     dl->AddRectFilled(sp_min, sp_max, detail::to_u32(th.bg_canvas));
 
-    // Sync horizontal window with main timeline scroll & zoom!
+    // Sync horizontal window 1:1 with main timeline scroll & zoom!
     const float px_per_s = std::clamp(project_.ui.timeline_px_per_sec, 18.0f, 600.0f);
     const double view_t0 = timeline_scroll_s_;
     const double view_t1 = view_t0 + canvas_w / px_per_s;
@@ -3008,15 +5399,20 @@ void WorkstationUI::render_tab_spectrogram(float height) {
         const float norm = (static_cast<float>(midi) - min_midi) / span_m;
         const float y    = sp_max.y - norm * canvas_h;
         dl->AddLine(ImVec2(sp_min.x, y), ImVec2(sp_max.x, y), detail::to_u32(th.grid_octave, 0.45f), 1.0f);
-        if (y > p0.y + 8.0f && y < sp_max.y - 4.0f) {
+        if (y > key_min.y + 8.0f && y < sp_max.y - 4.0f) {
             char lbl[12];
             std::snprintf(lbl, sizeof(lbl), "C%d", (midi / 12) - 1);
-            dl->AddText(ImVec2(p0.x + 8.0f, y - 12.0f), detail::to_u32(th.text_secondary), lbl);
+            dl->AddText(ImVec2(key_min.x + 10.0f, y - 12.0f), detail::to_u32(th.text_secondary), lbl);
         }
     }
 
-    // Playhead & Loop bracket overlay
+    // Vertical bar grid, Playhead & Loop bracket overlay (1:1 pixel aligned with top!)
     dl->PushClipRect(sp_min, sp_max, true);
+    for (double bt : bg.downbeats_sec) {
+        if (bt < view_t0 - 0.5 || bt > view_t1 + 0.5) continue;
+        const float bx = sp_min.x + static_cast<float>(bt - view_t0) * px_per_s;
+        dl->AddLine(ImVec2(bx, sp_min.y), ImVec2(bx, sp_max.y), detail::to_u32(th.grid_bar, 0.35f), 1.0f);
+    }
     const float px = sp_min.x + static_cast<float>(audio_.position_seconds() - view_t0) * px_per_s;
     dl->AddLine(ImVec2(px, sp_min.y), ImVec2(px, sp_max.y), detail::to_u32(th.playhead), 1.8f);
     if (project_.ui.loop_enabled) {
@@ -3028,12 +5424,29 @@ void WorkstationUI::render_tab_spectrogram(float height) {
     dl->PopClipRect();
     dl->AddRect(sp_min, sp_max, detail::to_u32(th.border));
 
-    // Interactive pitch crosshair + click-to-seek
+    // Interactive pitch crosshair + synced zoom/pan + click-to-seek
     ImGui::SetCursorScreenPos(sp_min);
-    ImGui::InvisibleButton("##cqt_spec_hit", ImVec2(canvas_w, canvas_h));
+    ImGui::InvisibleButton("##cqt_spec_hit", ImVec2(canvas_w, canvas_h),
+                           ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle);
     if (ImGui::IsItemHovered()) {
-        const ImVec2 mp = ImGui::GetIO().MousePos;
-        const double ht = std::clamp(view_t0 + static_cast<double>(mp.x - sp_min.x) / px_per_s, 0.0, dur);
+        const ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 mp   = io.MousePos;
+        const float max_s = std::max(0.0f, static_cast<float>(dur) - (canvas_w / px_per_s) * 0.98f);
+        if (ImGui::IsMouseDragging(ImGuiMouseButton_Middle)) {
+            timeline_scroll_s_ = std::clamp(timeline_scroll_s_ - io.MouseDelta.x / px_per_s, 0.0f, max_s);
+        }
+        if (std::abs(io.MouseWheel) > 0.0f) {
+            const double anchor_t = view_t0 + static_cast<double>(mp.x - sp_min.x) / px_per_s;
+            const float new_px = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 18.0f, 600.0f);
+            project_.ui.timeline_px_per_sec = new_px;
+            const float nm = std::max(0.0f, static_cast<float>(dur) - (canvas_w / new_px) * 0.98f);
+            timeline_scroll_s_ = std::clamp(static_cast<float>(anchor_t - static_cast<double>(mp.x - sp_min.x) / new_px), 0.0f, nm);
+        }
+        if (std::abs(io.MouseWheelH) > 0.0f) {
+            timeline_scroll_s_ = std::clamp(timeline_scroll_s_ + io.MouseWheelH * (95.0f / px_per_s), 0.0f, max_s);
+        }
+
+        const double ht    = std::clamp(view_t0 + static_cast<double>(mp.x - sp_min.x) / px_per_s, 0.0, dur);
         const float norm_y = std::clamp((sp_max.y - mp.y) / canvas_h, 0.0f, 1.0f);
         const float midi_f = min_midi + norm_y * span_m;
         const int   midi_i = static_cast<int>(std::lround(midi_f));
@@ -3041,10 +5454,12 @@ void WorkstationUI::render_tab_spectrogram(float height) {
         const double hz    = 440.0 * std::pow(2.0, (midi_f - 69.0) / 12.0);
         dl->AddLine(ImVec2(sp_min.x, mp.y), ImVec2(sp_max.x, mp.y), detail::to_u32(th.warning_gold, 0.55f), 1.0f);
         dl->AddLine(ImVec2(mp.x, sp_min.y), ImVec2(mp.x, sp_max.y), detail::to_u32(th.warning_gold, 0.55f), 1.0f);
-        char clk[24];
+        char clk[24], readout[96];
         format_short_clock(ht, clk, sizeof(clk));
-        ImGui::SetTooltip("%s (%+dc)  |  %.1f Hz  |  %s\nClick to seek playhead",
-                          midi_pitch_display_name(midi_i).c_str(), cents, hz, clk);
+        std::snprintf(readout, sizeof(readout), "%s (%+dc) | %.1f Hz",
+                      midi_pitch_display_name(midi_i).c_str(), cents, hz);
+        spec_hover_readout_ = readout;
+        ImGui::SetTooltip("%s  |  %s\nClick to seek playhead", readout, clk);
         if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             audio_.seek_seconds(ht);
         }
@@ -3154,6 +5569,128 @@ void WorkstationUI::render_path_modal_popups() {
     }
 }
 
+void WorkstationUI::render_youtube_download_modal() {
+    const auto& th = current_daw_theme();
+    if (open_youtube_modal_next_) {
+        ImGui::OpenPopup("YouTube Download##StemYouTubeModal");
+        open_youtube_modal_next_ = false;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(
+        ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + vp->WorkSize.y * 0.5f),
+        ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 16.0f));
+    if (ImGui::BeginPopupModal("YouTube Download##StemYouTubeModal", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        ImDrawList* dl    = ImGui::GetWindowDrawList();
+        const ImVec2 hdr0 = ImGui::GetCursorScreenPos();
+        ui_icons::draw_icon(dl, Icon::YouTube, ImVec2(hdr0.x + 11.0f, hdr0.y + 10.0f), 9.5f, detail::to_u32(th.danger));
+        ImGui::Dummy(ImVec2(26.0f, 20.0f));
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::TextColored(th.text_primary, "Download Audio from YouTube");
+        ImGui::TextDisabled("Paste or enter a YouTube link — audio is downloaded via yt-dlp and analyzed automatically.");
+
+        if (!yt_dlp_status_.has_ffmpeg) {
+            ImGui::Spacing();
+            ImGui::TextColored(th.warning_gold, "Note: ffmpeg was not detected — install ffmpeg to convert audio to lossless FLAC.");
+        }
+
+        ImGui::Spacing();
+        ImGui::TextUnformatted("YouTube Link:");
+
+        if (yt_focus_input_next_) {
+            ImGui::SetKeyboardFocusHere();
+            yt_focus_input_next_ = false;
+        }
+        ImGui::SetNextItemWidth(410.0f);
+        bool submit = ImGui::InputTextWithHint(
+            "##yt_url_input",
+            "https://www.youtube.com/watch?v=... or https://youtu.be/...",
+            yt_url_buf_.data(), yt_url_buf_.size(),
+            ImGuiInputTextFlags_EnterReturnsTrue);
+
+        ImGui::SameLine(0.0f, 6.0f);
+        ImGui::PushStyleColor(ImGuiCol_Button, th.accent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.accent, 0.08f));
+        ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.accent));
+        if (ImGui::Button("Paste", ImVec2(76.0f, 0.0f))) {
+            const char* clip = ImGui::GetClipboardText();
+            if (clip && clip[0] != '\0') {
+                std::string clip_str(clip);
+                std::string extracted = normalize_youtube_url(clip_str);
+                if (extracted.empty()) {
+                    // Fallback: copy trimmed single-line clipboard content so user can inspect/edit it
+                    for (char& c : clip_str) {
+                        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+                    }
+                    while (!clip_str.empty() && clip_str.front() == ' ') clip_str.erase(clip_str.begin());
+                    while (!clip_str.empty() && clip_str.back() == ' ') clip_str.pop_back();
+                    extracted = std::move(clip_str);
+                }
+                const size_t n = std::min(extracted.size(), yt_url_buf_.size() - 1);
+                std::memcpy(yt_url_buf_.data(), extracted.data(), n);
+                yt_url_buf_[n] = '\0';
+                yt_modal_error_.clear();
+            } else {
+                yt_modal_error_ = "Clipboard is empty — copy a YouTube link first.";
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Paste link directly from clipboard without using a keyboard");
+        }
+        ImGui::PopStyleColor(3);
+
+        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::BeginDisabled(yt_url_buf_[0] == '\0');
+        if (ImGui::Button("Clear", ImVec2(54.0f, 0.0f))) {
+            yt_url_buf_[0] = '\0';
+            yt_modal_error_.clear();
+        }
+        ImGui::EndDisabled();
+
+        if (!yt_modal_error_.empty()) {
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 545.0f);
+            ImGui::TextColored(th.danger, "%s", yt_modal_error_.c_str());
+            ImGui::PopTextWrapPos();
+        }
+
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        const bool can_submit = (yt_url_buf_[0] != '\0') && yt_dlp_status_.available && !is_busy();
+        ImGui::BeginDisabled(!can_submit);
+        ImGui::PushStyleColor(ImGuiCol_Button, th.cta_green);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.cta_green, 0.08f));
+        ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.cta_green));
+        if (ImGui::Button("Download & Open", ImVec2(158.0f, 30.0f)) || (submit && can_submit)) {
+            std::string err;
+            const std::string norm = normalize_youtube_url(yt_url_buf_.data(), &err);
+            if (!norm.empty()) {
+                yt_modal_error_.clear();
+                ImGui::CloseCurrentPopup();
+                start_youtube_download_async(norm);
+            } else {
+                yt_modal_error_ = err.empty() ? "Please enter a valid YouTube link." : err;
+            }
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::EndDisabled();
+
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button("Cancel", ImVec2(96.0f, 30.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            yt_modal_error_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar();
+}
+
 void WorkstationUI::render_gpu_progress_overlay() {
     if (!is_busy() || progress_overlay_minimized_) return;
 
@@ -3213,7 +5750,7 @@ void WorkstationUI::render_gpu_progress_overlay() {
         ImGui::Dummy(ImVec2(radius * 2.0f + 10.0f, radius * 2.0f + 6.0f));
         ImGui::SameLine();
         ImGui::BeginGroup();
-        ImGui::TextColored(cancelling ? th.danger : th.accent, "%s", cancelling ? "Stopping GPU..." : headline.c_str());
+        ImGui::TextColored(cancelling ? th.danger : th.accent, "%s", cancelling ? "Stopping..." : headline.c_str());
         char time_line[140];
         std::snprintf(time_line, sizeof(time_line), "%s  |  %02d:%02d elapsed", job_title.c_str(),
                       static_cast<int>(elapsed_s) / 60, static_cast<int>(elapsed_s) % 60);
@@ -3264,7 +5801,16 @@ void WorkstationUI::render_gpu_progress_overlay() {
 
 void WorkstationUI::render_frame() {
     poll_worker_and_queued_actions();
+    maybe_autosave_last_state();
     handle_global_shortcuts();
+
+    // If yt-dlp wasn't present at launch, gently re-check every 3s so installing it enables the button live
+    if (!yt_dlp_status_.available) {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - last_yt_dlp_probe_tp_).count() >= 3.0) {
+            refresh_yt_dlp_status();
+        }
+    }
 
     ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->WorkPos);
@@ -3302,6 +5848,7 @@ void WorkstationUI::render_frame() {
 
     render_status_bar();
     render_path_modal_popups();
+    render_youtube_download_modal();
     render_gpu_progress_overlay();
 
     ImGui::End();

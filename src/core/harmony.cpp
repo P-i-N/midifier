@@ -467,81 +467,623 @@ uint16_t chord_pitch_mask(const ChordEvent& chord, int transpose_semi) {
     return mask;
 }
 
-std::array<int, 6> guitar_voicing_for_chord(const ChordEvent& chord, int transpose_semi) {
-    // Standard tuning open string MIDI pitches: E2(40), A2(45), D3(50), G3(55), B3(59), E4(64)
-    static constexpr std::array<int, 6> kOpenMidi = {40, 45, 50, 55, 59, 64};
+const GuitarTuningSpec& guitar_tuning_spec(GuitarTuning tuning) {
+    static const std::array<GuitarTuningSpec, kNumGuitarTunings> kSpecs = {{
+        {GuitarTuning::Standard,     "Standard", "Standard  (E A D G B e)",         "E A D G B e",       {40, 45, 50, 55, 59, 64}, {"E","A","D","G","B","e"},       0},
+        {GuitarTuning::HalfStepDown, "Eb Std",   "Eb Standard  (Eb Ab Db Gb Bb eb)", "Eb Ab Db Gb Bb eb", {39, 44, 49, 54, 58, 63}, {"Eb","Ab","Db","Gb","Bb","eb"}, +1},
+        {GuitarTuning::FullStepDown, "D Std",    "D Standard  (D G C F A d)",       "D G C F A d",       {38, 43, 48, 53, 57, 62}, {"D","G","C","F","A","d"},       +2},
+        {GuitarTuning::DropD,        "Drop D",   "Drop D  (D A D G B e)",           "D A D G B e",       {38, 45, 50, 55, 59, 64}, {"D","A","D","G","B","e"},       0},
+        {GuitarTuning::DropC,        "Drop C",   "Drop C  (C G C F A d)",           "C G C F A d",       {36, 43, 48, 53, 57, 62}, {"C","G","C","F","A","d"},       0},
+        {GuitarTuning::DADGAD,       "DADGAD",   "DADGAD  (D A D G A d)",           "D A D G A d",       {38, 45, 50, 55, 57, 62}, {"D","A","D","G","A","d"},       0},
+        {GuitarTuning::OpenD,        "Open D",   "Open D  (D A D F# A d)",          "D A D F# A d",      {38, 45, 50, 54, 57, 62}, {"D","A","D","F#","A","d"},      0},
+        {GuitarTuning::OpenG,        "Open G",   "Open G  (D G D G B d)",           "D G D G B d",       {38, 43, 50, 55, 59, 62}, {"D","G","D","G","B","d"},       0},
+        {GuitarTuning::OpenE,        "Open E",   "Open E  (E B E G# B e)",          "E B E G# B e",      {40, 47, 52, 56, 59, 64}, {"E","B","E","G#","B","e"},      0},
+        {GuitarTuning::OpenA,        "Open A",   "Open A  (E A E A C# e)",          "E A E A C# e",      {40, 45, 52, 57, 61, 64}, {"E","A","E","A","C#","e"},      0},
+        {GuitarTuning::OpenC,        "Open C",   "Open C  (C G C G C e)",           "C G C G C e",       {36, 43, 48, 55, 60, 64}, {"C","G","C","G","C","e"},       0},
+    }};
+    const int idx = std::clamp(static_cast<int>(tuning), 0, kNumGuitarTunings - 1);
+    return kSpecs[static_cast<size_t>(idx)];
+}
+
+namespace {
+
+std::optional<std::array<int, 6>> standard_tuning_voicing(int r, int b, const std::string& q) {
+    // Common open-chord lookup table (including classic open slash chords) for instant ergonomic shapes
+    if (b != r) {
+        if (q == ""  && r == 7 && b == 11) return std::array<int, 6>{-1, 2, 0, 0, 0, 3}; // G/B
+        if (q == ""  && r == 2 && b == 6)  return std::array<int, 6>{2, 0, 0, 2, 3, 2};  // D/F#
+        if (q == ""  && r == 0 && b == 7)  return std::array<int, 6>{3, 3, 2, 0, 1, 0};  // C/G
+        if (q == ""  && r == 0 && b == 4)  return std::array<int, 6>{0, 3, 2, 0, 1, 0};  // C/E
+        if (q == "m" && r == 9 && b == 7)  return std::array<int, 6>{3, 0, 2, 2, 1, 0};  // Am/G
+        return std::nullopt;
+    }
+    if (q == "") {
+        if (r == 0) return std::array<int, 6>{-1, 3, 2, 0, 1, 0}; // C
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, 2}; // D
+        if (r == 4) return std::array<int, 6>{0, 2, 2, 1, 0, 0}; // E
+        if (r == 5) return std::array<int, 6>{1, 3, 3, 2, 1, 1}; // F
+        if (r == 7) return std::array<int, 6>{3, 2, 0, 0, 0, 3}; // G
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, 2, 0}; // A
+    } else if (q == "m") {
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, 1}; // Dm
+        if (r == 4) return std::array<int, 6>{0, 2, 2, 0, 0, 0}; // Em
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, 1, 0}; // Am
+        if (r == 11) return std::array<int, 6>{-1, 2, 4, 4, 3, 2}; // Bm
+    } else if (q == "7") {
+        if (r == 0) return std::array<int, 6>{-1, 3, 2, 3, 1, 0}; // C7
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 1, 2}; // D7
+        if (r == 4) return std::array<int, 6>{0, 2, 0, 1, 0, 0}; // E7
+        if (r == 7) return std::array<int, 6>{3, 2, 0, 0, 0, 1}; // G7
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 0, 2, 0}; // A7
+        if (r == 11) return std::array<int, 6>{-1, 2, 1, 2, 0, 2}; // B7
+    } else if (q == "m7") {
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 1, 1}; // Dm7
+        if (r == 4) return std::array<int, 6>{0, 2, 0, 0, 0, 0}; // Em7
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 0, 1, 0}; // Am7
+        if (r == 11) return std::array<int, 6>{-1, 2, 0, 2, 0, 2}; // Bm7
+    } else if (q == "maj7") {
+        if (r == 0) return std::array<int, 6>{-1, 3, 2, 0, 0, 0}; // Cmaj7
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 2, 2}; // Dmaj7
+        if (r == 4) return std::array<int, 6>{0, 2, 1, 1, 0, 0}; // Emaj7
+        if (r == 5) return std::array<int, 6>{-1, -1, 3, 2, 1, 0}; // Fmaj7
+        if (r == 7) return std::array<int, 6>{3, 2, 0, 0, 0, 2}; // Gmaj7
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 1, 2, 0}; // Amaj7
+    } else if (q == "sus2") {
+        if (r == 0) return std::array<int, 6>{-1, 3, 0, 0, 1, 3}; // Csus2
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, 0}; // Dsus2
+        if (r == 7) return std::array<int, 6>{3, 0, 0, 0, 3, 3}; // Gsus2
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, 0, 0}; // Asus2
+    } else if (q == "sus4") {
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, 3}; // Dsus4
+        if (r == 4) return std::array<int, 6>{0, 2, 2, 2, 0, 0}; // Esus4
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, 3, 0}; // Asus4
+    } else if (q == "5") {
+        if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, -1}; // D5
+        if (r == 4) return std::array<int, 6>{0, 2, 2, -1, -1, -1}; // E5
+        if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, -1, -1}; // A5
+    }
+
+    // Standard movable E-shape (6th-string root) & A-shape (5th-string root) barre shapes (always fret 1..6)
+    int ef = (r - 4 + 12) % 12;
+    if (ef == 0) ef = 12;
+    int af = (r - 9 + 12) % 12;
+    if (af == 0) af = 12;
+    const bool prefer_e = (ef <= af);
+    if (q == "") {
+        return prefer_e ? std::array<int, 6>{ef, ef + 2, ef + 2, ef + 1, ef, ef}
+                        : std::array<int, 6>{-1, af, af + 2, af + 2, af + 2, af};
+    }
+    if (q == "m") {
+        return prefer_e ? std::array<int, 6>{ef, ef + 2, ef + 2, ef, ef, ef}
+                        : std::array<int, 6>{-1, af, af + 2, af + 2, af + 1, af};
+    }
+    if (q == "7") {
+        return prefer_e ? std::array<int, 6>{ef, ef + 2, ef, ef + 1, ef, ef}
+                        : std::array<int, 6>{-1, af, af + 2, af, af + 2, af};
+    }
+    if (q == "m7") {
+        return prefer_e ? std::array<int, 6>{ef, ef + 2, ef, ef, ef, ef}
+                        : std::array<int, 6>{-1, af, af + 2, af, af + 1, af};
+    }
+    if (q == "maj7") {
+        return prefer_e ? std::array<int, 6>{ef, -1, ef + 1, ef + 1, ef, -1}
+                        : std::array<int, 6>{-1, af, af + 2, af + 1, af + 2, af};
+    }
+    if (q == "sus4") {
+        return prefer_e ? std::array<int, 6>{ef, ef + 2, ef + 2, ef + 2, ef, ef}
+                        : std::array<int, 6>{-1, af, af + 2, af + 2, af + 3, af};
+    }
+    if (q == "sus2") {
+        return std::array<int, 6>{-1, af, af + 2, af + 2, af, af};
+    }
+    if (q == "5") {
+        return prefer_e ? std::array<int, 6>{ef, ef + 2, ef + 2, -1, -1, -1}
+                        : std::array<int, 6>{-1, af, af + 2, af + 2, -1, -1};
+    }
+    if (q == "dim") {
+        return std::array<int, 6>{-1, af, af + 1, af + 2, af + 1, -1};
+    }
+    if (q == "aug") {
+        return prefer_e ? std::array<int, 6>{ef, -1, ef + 2, ef + 1, ef + 1, -1}
+                        : std::array<int, 6>{-1, af, af + 3, af + 2, af + 2, -1};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<int, 6>> drop_d_voicing(int r, int b, const std::string& q) {
+    if (b != r) return std::nullopt;
+    // Open Drop-D signature shapes (D A D G B e)
+    if (r == 2) {
+        if (q == "")     return std::array<int, 6>{0, 0, 0, 2, 3, 2};
+        if (q == "m")    return std::array<int, 6>{0, 0, 0, 2, 3, 1};
+        if (q == "7")    return std::array<int, 6>{0, 0, 0, 2, 1, 2};
+        if (q == "m7")   return std::array<int, 6>{0, 0, 0, 2, 1, 1};
+        if (q == "maj7") return std::array<int, 6>{0, 0, 0, 2, 2, 2};
+        if (q == "sus2") return std::array<int, 6>{0, 0, 0, 2, 3, 0};
+        if (q == "sus4") return std::array<int, 6>{0, 0, 0, 2, 3, 3};
+        if (q == "5")    return std::array<int, 6>{0, 0, 0, 2, 3, -1};
+    }
+    if (r == 4) {
+        if (q == "")     return std::array<int, 6>{2, 2, 2, 1, 0, 0};
+        if (q == "m")    return std::array<int, 6>{2, 2, 2, 0, 0, 0};
+        if (q == "7")    return std::array<int, 6>{2, 2, 0, 1, 0, 0};
+        if (q == "m7")   return std::array<int, 6>{2, 2, 0, 0, 0, 0};
+        if (q == "5")    return std::array<int, 6>{2, 2, 2, -1, -1, -1};
+    }
+    if (r == 7 && q == "") return std::array<int, 6>{5, 5, 0, 0, 0, 3}; // Classic Drop-D G
+    if (r == 5 && q == "") return std::array<int, 6>{3, 3, 3, 2, 1, 1}; // Classic Drop-D F
+
+    // Signature 1-finger Drop-D power chords on strings 6-5-4
+    if (q == "5") {
+        const int pf = (r - 2 + 12) % 12;
+        if (pf <= 9) return std::array<int, 6>{pf, pf, pf, -1, -1, -1};
+    }
+    // Strings 5..1 are identical to Standard tuning: reuse any Standard shape that mutes string 6!
+    if (auto std_v = standard_tuning_voicing(r, b, q); std_v.has_value() && (*std_v)[0] < 0) {
+        return std_v;
+    }
+    // Movable Drop-D 6th-string barres (F..G#) vs A-shape (Bb..C#)
+    const int df = (r - 2 + 12) % 12;
+    int af = (r - 9 + 12) % 12;
+    if (af == 0) af = 12;
+    if (q == "") {
+        if (df >= 3 && df <= 6) return std::array<int, 6>{df, df, df, df - 1, df - 2, df - 2};
+        return std::array<int, 6>{-1, af, af + 2, af + 2, af + 2, af};
+    }
+    if (q == "m") {
+        if (df >= 3 && df <= 6) return std::array<int, 6>{df, df, df, df - 2, df - 2, df - 2};
+        return std::array<int, 6>{-1, af, af + 2, af + 2, af + 1, af};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<int, 6>> open_d_voicing(int r, int b, const std::string& q) {
+    if (b != r) return std::nullopt;
+    // Open D: D(2) A(9) D(2) F#(6) A(9) D(2)
+    if (r == 2) {
+        if (q == "")     return std::array<int, 6>{0, 0, 0, 0, 0, 0};  // All open D!
+        if (q == "m")    return std::array<int, 6>{0, 0, 0, -1, 0, 3}; // Open Dm
+        if (q == "7")    return std::array<int, 6>{0, 0, 0, 0, 3, 0};  // Open D7
+        if (q == "maj7") return std::array<int, 6>{0, 0, 0, 0, 4, 0};  // Open Dmaj7
+        if (q == "sus4") return std::array<int, 6>{0, 0, 0, 1, 0, 0};  // Open Dsus4
+        if (q == "5")    return std::array<int, 6>{0, 0, 0, 3, 0, 0};  // Open D5
+    }
+    if (r == 11 && q == "m")  return std::array<int, 6>{-1, 2, 0, 0, 2, 0}; // Open Bm (2 fingers)
+    if (r == 11 && q == "m7") return std::array<int, 6>{-1, 2, 0, 0, 0, 0}; // Open Bm7 (1 finger)
+    if (r == 4  && q == "m")  return std::array<int, 6>{2, 2, 2, 1, 2, 2};  // Em
+    if (r == 4  && q == "m7") return std::array<int, 6>{2, 2, 0, 1, 2, 0};  // Open Em7
+    if (r == 6  && q == "m")  return std::array<int, 6>{4, 0, 4, 0, 4, 4};  // Open F#m
+    if (r == 9  && q == "")   return std::array<int, 6>{-1, 0, 2, 3, 4, 2}; // Open A
+    if (r == 9  && q == "7")  return std::array<int, 6>{-1, 0, 2, 1, 4, 2}; // Open A7
+
+    const int rf = (r - 2 + 12) % 12;
+    if (q == "") {
+        return std::array<int, 6>{rf, rf, rf, rf, rf, rf}; // Iconic 1-finger full barre!
+    }
+    if (q == "m" && rf >= 1) {
+        return std::array<int, 6>{rf, rf, rf, rf - 1, rf, rf};
+    }
+    if (q == "7" && rf >= 1 && rf <= 8) {
+        return std::array<int, 6>{rf, rf, rf, rf, rf + 3, rf};
+    }
+    if (q == "sus4" && rf >= 1) {
+        return std::array<int, 6>{rf, rf, rf, rf + 1, rf, rf};
+    }
+    if (q == "5") {
+        return std::array<int, 6>{rf, rf, rf, -1, rf, rf};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<int, 6>> open_g_voicing(int r, int b, const std::string& q) {
+    if (b != r) return std::nullopt;
+    // Open G: D(2) G(7) D(2) G(7) B(11) D(2)
+    if (r == 7) {
+        if (q == "")     return std::array<int, 6>{0, 0, 0, 0, 0, 0}; // All open G!
+        if (q == "m")    return std::array<int, 6>{0, 0, 0, 3, 3, 0}; // Open Gm
+        if (q == "7")    return std::array<int, 6>{0, 0, 0, 0, 0, 3}; // 1-finger Open G7
+        if (q == "maj7") return std::array<int, 6>{0, 0, 0, 0, 0, 4}; // 1-finger Open Gmaj7
+        if (q == "sus4") return std::array<int, 6>{0, 0, 0, 0, 1, 0}; // 1-finger Open Gsus4
+        if (q == "5")    return std::array<int, 6>{0, 0, 0, 0, 3, 0}; // Open G5
+    }
+    if (r == 4 && q == "m")  return std::array<int, 6>{2, 0, 2, 0, 0, 2};  // Open Em
+    if (r == 4 && q == "m7") return std::array<int, 6>{2, 0, 0, 0, 0, 2};  // Open Em7
+    if (r == 9 && q == "m")  return std::array<int, 6>{-1, 2, 2, 2, 1, 2}; // Am
+    if (r == 9 && q == "m7") return std::array<int, 6>{-1, 2, 2, 0, 1, 2}; // Open Am7
+    if (r == 2 && q == "")   return std::array<int, 6>{0, 2, 4, 2, 3, 0};  // Open D
+    if (r == 2 && q == "m")  return std::array<int, 6>{0, 2, 3, 2, 3, 0};  // Open Dm
+
+    const int rf = (r - 7 + 12) % 12;
+    if (q == "") {
+        return std::array<int, 6>{-1, rf, rf, rf, rf, rf}; // Iconic 1-finger 5-string Open G barre!
+    }
+    if (q == "m" && rf >= 1) {
+        return std::array<int, 6>{-1, rf, rf, rf, rf - 1, rf};
+    }
+    if (q == "7" && rf >= 1 && rf <= 8) {
+        return std::array<int, 6>{-1, rf, rf, rf, rf, rf + 3};
+    }
+    if (q == "sus4" && rf >= 1) {
+        return std::array<int, 6>{-1, rf, rf, rf, rf + 1, rf};
+    }
+    if (q == "5") {
+        return std::array<int, 6>{-1, rf, rf, rf, -1, rf};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<int, 6>> dadgad_voicing(int r, int b, const std::string& q) {
+    if (b != r) return std::nullopt;
+    // DADGAD: D(2) A(9) D(2) G(7) A(9) D(2)
+    if (r == 2) {
+        if (q == "sus4") return std::array<int, 6>{0, 0, 0, 0, 0, 0}; // All open Dsus4!
+        if (q == "")     return std::array<int, 6>{0, 0, 4, 2, 0, 0}; // Open D
+        if (q == "m")    return std::array<int, 6>{0, 0, 3, 2, 0, 0}; // Open Dm
+        if (q == "5")    return std::array<int, 6>{0, 0, 0, 2, 0, 0}; // 1-finger D5
+        if (q == "7")    return std::array<int, 6>{0, 0, 4, 2, 3, 0}; // Open D7
+        if (q == "m7")   return std::array<int, 6>{0, 0, 3, 2, 3, 0}; // Open Dm7
+    }
+    if (r == 4  && q == "m")  return std::array<int, 6>{2, 2, 2, 0, 2, 2};  // Open Em
+    if (r == 4  && q == "m7") return std::array<int, 6>{2, 2, 0, 0, 2, 0};  // Open Em7
+    if (r == 7  && q == "")   return std::array<int, 6>{5, 5, 0, 0, 2, 0};  // Open G
+    if (r == 9  && q == "")   return std::array<int, 6>{-1, 0, 2, 2, 4, 2}; // Open A
+    if (r == 9  && q == "7")  return std::array<int, 6>{-1, 0, 2, 0, 4, 2}; // Open A7
+    if (r == 9  && q == "m")  return std::array<int, 6>{-1, 0, 2, 2, 3, 2}; // Open Am
+    if (r == 9  && q == "m7") return std::array<int, 6>{-1, 0, 2, 0, 3, 2}; // Open Am7
+    if (r == 11 && q == "m")  return std::array<int, 6>{-1, 2, 4, 4, 2, 0}; // Open Bm
+    if (r == 11 && q == "m7") return std::array<int, 6>{-1, 2, 4, 2, 2, 0}; // Open Bm7
+    if (r == 0  && q == "")   return std::array<int, 6>{-1, 3, 2, 0, 3, 2}; // Open C
+    if (q == "5") {
+        const int pf = (r - 2 + 12) % 12;
+        if (pf <= 9) return std::array<int, 6>{pf, pf, pf, -1, pf, pf};
+    }
+    return std::nullopt;
+}
+
+std::optional<std::array<int, 6>> open_c_voicing(int r, int b, const std::string& q) {
+    if (b != r) return std::nullopt;
+    // Open C: C(0) G(7) C(0) G(7) C(0) E(4)
+    if (r == 0) {
+        if (q == "")     return std::array<int, 6>{0, 0, 0, 0, 0, 0};  // All open C!
+        if (q == "m")    return std::array<int, 6>{0, 0, 0, 0, 3, -1}; // Open Cm (1 finger)
+        if (q == "7")    return std::array<int, 6>{0, 0, 0, 3, 0, 0};  // 1-finger Open C7
+        if (q == "maj7") return std::array<int, 6>{0, 0, 0, 4, 0, 0};  // 1-finger Open Cmaj7
+        if (q == "sus4") return std::array<int, 6>{0, 0, 0, 0, 0, 1};  // 1-finger Open Csus4
+        if (q == "5")    return std::array<int, 6>{0, 0, 0, 0, 0, -1}; // Open C5
+    }
+    if (r == 9 && q == "m")  return std::array<int, 6>{-1, 2, 4, 2, 0, 0};  // Open Am
+    if (r == 9 && q == "m7") return std::array<int, 6>{-1, 2, 4, 0, 0, 0};  // Open Am7
+    if (r == 4 && q == "m")  return std::array<int, 6>{4, 4, 4, 0, 4, 0};   // Open Em
+    if (r == 7 && q == "")   return std::array<int, 6>{-1, 0, 2, 4, 2, -1}; // Open G
+
+    const int rf = ((r % 12) + 12) % 12;
+    if (q == "") {
+        return std::array<int, 6>{rf, rf, rf, rf, rf, rf}; // Iconic 1-finger Open C barre!
+    }
+    if (q == "m" && rf >= 1) {
+        return std::array<int, 6>{rf, rf, rf, rf, rf, rf - 1};
+    }
+    if (q == "7" && rf >= 1 && rf <= 8) {
+        return std::array<int, 6>{rf, rf, rf, rf + 3, rf, rf};
+    }
+    if (q == "sus4" && rf >= 1) {
+        return std::array<int, 6>{rf, rf, rf, rf, rf, rf + 1};
+    }
+    if (q == "5") {
+        return std::array<int, 6>{rf, rf, rf, rf, rf, -1};
+    }
+    return std::nullopt;
+}
+
+bool is_open_chord_tuning(GuitarTuning t) {
+    return t == GuitarTuning::OpenD || t == GuitarTuning::OpenG ||
+           t == GuitarTuning::OpenE || t == GuitarTuning::OpenA ||
+           t == GuitarTuning::OpenC;
+}
+
+} // namespace
+
+std::array<int, 6> guitar_voicing_for_chord(
+    const ChordEvent& chord,
+    int               transpose_semi,
+    GuitarTuning      tuning) {
     std::array<int, 6> frets = {-1, -1, -1, -1, -1, -1};
     if (chord.root_pc < 0) return frets;
 
-    const int root = ((chord.root_pc + transpose_semi) % 12 + 12) % 12;
-    const int bass = (chord.bass_pc >= 0) ? (((chord.bass_pc + transpose_semi) % 12 + 12) % 12) : root;
+    const auto& spec    = guitar_tuning_spec(tuning);
+    const int root      = ((chord.root_pc + transpose_semi) % 12 + 12) % 12;
+    const int bass      = (chord.bass_pc >= 0) ? (((chord.bass_pc + transpose_semi) % 12 + 12) % 12) : root;
     const uint16_t mask = chord_pitch_mask(chord, transpose_semi);
 
-    // Common open-chord lookup table for instant ergonomic shapes (frets 0..4)
-    auto try_open = [&](int r, const std::string& q) -> std::optional<std::array<int, 6>> {
-        if (bass != root) return std::nullopt;
-        if (q == "") {
-            if (r == 0) return std::array<int, 6>{-1, 3, 2, 0, 1, 0}; // C
-            if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, 2}; // D
-            if (r == 4) return std::array<int, 6>{0, 2, 2, 1, 0, 0}; // E
-            if (r == 7) return std::array<int, 6>{3, 2, 0, 0, 0, 3}; // G
-            if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, 2, 0}; // A
-        } else if (q == "m") {
-            if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 3, 1}; // Dm
-            if (r == 4) return std::array<int, 6>{0, 2, 2, 0, 0, 0}; // Em
-            if (r == 9) return std::array<int, 6>{-1, 0, 2, 2, 1, 0}; // Am
-        } else if (q == "7") {
-            if (r == 0) return std::array<int, 6>{-1, 3, 2, 3, 1, 0}; // C7
-            if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 1, 2}; // D7
-            if (r == 4) return std::array<int, 6>{0, 2, 0, 1, 0, 0}; // E7
-            if (r == 7) return std::array<int, 6>{3, 2, 0, 0, 0, 1}; // G7
-            if (r == 9) return std::array<int, 6>{-1, 0, 2, 0, 2, 0}; // A7
-        } else if (q == "m7") {
-            if (r == 2) return std::array<int, 6>{-1, -1, 0, 2, 1, 1}; // Dm7
-            if (r == 4) return std::array<int, 6>{0, 2, 0, 0, 0, 0}; // Em7
-            if (r == 9) return std::array<int, 6>{-1, 0, 2, 0, 1, 0}; // Am7
-        }
-        return std::nullopt;
-    };
-    if (auto open = try_open(root, chord.quality)) return *open;
+    // 1. Curated authentic voicings per tuning family
+    std::optional<std::array<int, 6>> curated;
+    switch (tuning) {
+        case GuitarTuning::Standard:
+            curated = standard_tuning_voicing(root, bass, chord.quality);
+            break;
+        case GuitarTuning::HalfStepDown:
+            curated = standard_tuning_voicing((root + 1) % 12, (bass + 1) % 12, chord.quality);
+            break;
+        case GuitarTuning::FullStepDown:
+            curated = standard_tuning_voicing((root + 2) % 12, (bass + 2) % 12, chord.quality);
+            break;
+        case GuitarTuning::DropD:
+            curated = drop_d_voicing(root, bass, chord.quality);
+            break;
+        case GuitarTuning::DropC:
+            curated = drop_d_voicing((root + 2) % 12, (bass + 2) % 12, chord.quality);
+            break;
+        case GuitarTuning::DADGAD:
+            curated = dadgad_voicing(root, bass, chord.quality);
+            break;
+        case GuitarTuning::OpenD:
+            curated = open_d_voicing(root, bass, chord.quality);
+            break;
+        case GuitarTuning::OpenE:
+            curated = open_d_voicing((root + 10) % 12, (bass + 10) % 12, chord.quality);
+            break;
+        case GuitarTuning::OpenG:
+            curated = open_g_voicing(root, bass, chord.quality);
+            break;
+        case GuitarTuning::OpenA:
+            curated = open_g_voicing((root + 10) % 12, (bass + 10) % 12, chord.quality);
+            break;
+        case GuitarTuning::OpenC:
+            curated = open_c_voicing(root, bass, chord.quality);
+            break;
+    }
+    if (curated.has_value()) return *curated;
 
-    // General ergonomic 4-fret window voicing search anchored on bass note on string 6, 5, or 4
-    int best_score = -1000;
+    // 2. Exact ergonomic 6-string voicing solver (handles any slash chord, 7th, dim, aug in ANY tuning!)
+    int best_score = -100000;
     for (int base_fret = 0; base_fret <= 9; ++base_fret) {
-        std::array<int, 6> cand = {-1, -1, -1, -1, -1, -1};
-        bool found_bass = false;
-        uint16_t covered = 0;
+        const int f_lo = (base_fret == 0) ? 0 : base_fret;
+        const int f_hi = (base_fret == 0) ? 3 : (base_fret + 3);
+
+        std::array<std::array<int, 3>, 6> opts{};
+        std::array<int, 6> n_opts{};
         for (int s = 0; s < 6; ++s) {
-            int chosen = -1;
-            const int f_lo = (base_fret == 0) ? 0 : base_fret;
-            const int f_hi = f_lo + 3;
-            for (int f = f_lo; f <= f_hi; ++f) {
-                const int pc = (kOpenMidi[static_cast<size_t>(s)] + f) % 12;
-                if (!found_bass) {
-                    if (pc == bass && s <= 2) { chosen = f; found_bass = true; break; }
-                } else if (mask & (1u << pc)) {
-                    chosen = f;
-                    break;
+            int cnt = 0;
+            for (int f = f_lo; f <= f_hi && cnt < 2; ++f) {
+                const int pc = (spec.open_midi[static_cast<size_t>(s)] + f) % 12;
+                if (mask & (1u << pc)) {
+                    opts[static_cast<size_t>(s)][static_cast<size_t>(cnt++)] = f;
                 }
             }
-            if (chosen >= 0) {
-                cand[static_cast<size_t>(s)] = chosen;
-                covered |= static_cast<uint16_t>(1u << ((kOpenMidi[static_cast<size_t>(s)] + chosen) % 12));
+            opts[static_cast<size_t>(s)][static_cast<size_t>(cnt++)] = -1;
+            n_opts[static_cast<size_t>(s)] = cnt;
+        }
+
+        std::array<int, 6> cand{};
+        auto eval_cand = [&]() {
+            int first_s = -1, last_s = -1;
+            int n_played = 0, n_open = 0, n_inner_mute = 0;
+            int min_pos = 99, max_pos = 0;
+            uint16_t covered = 0;
+            for (int s = 0; s < 6; ++s) {
+                const int f = cand[static_cast<size_t>(s)];
+                if (f >= 0) {
+                    if (first_s < 0) first_s = s;
+                    last_s = s;
+                    ++n_played;
+                    if (f == 0) ++n_open;
+                    else { min_pos = std::min(min_pos, f); max_pos = std::max(max_pos, f); }
+                    covered |= static_cast<uint16_t>(1u << ((spec.open_midi[static_cast<size_t>(s)] + f) % 12));
+                }
             }
-        }
-        if (!found_bass) continue;
-        int score = 0;
-        for (int pc = 0; pc < 12; ++pc) {
-            if ((mask & (1u << pc)) && (covered & (1u << pc))) score += 20;
-        }
-        for (int f : cand) if (f >= 0) score += 3;
-        score -= base_fret; // Prefer lower neck positions
-        if (score > best_score) {
-            best_score = score;
-            frets      = cand;
+            if (n_played < 3 || first_s < 0 || first_s > 2) return;
+            const int low_pc = (spec.open_midi[static_cast<size_t>(first_s)] + cand[static_cast<size_t>(first_s)]) % 12;
+            if (low_pc != bass) return;
+            if (!(covered & (1u << root))) return;
+
+            for (int s = first_s; s <= last_s; ++s) {
+                if (cand[static_cast<size_t>(s)] < 0) ++n_inner_mute;
+            }
+            int n_fretted = 0, n_at_min = 0;
+            for (int s = 0; s < 6; ++s) {
+                if (cand[static_cast<size_t>(s)] > 0) {
+                    ++n_fretted;
+                    if (cand[static_cast<size_t>(s)] == min_pos) ++n_at_min;
+                }
+            }
+            const int fingers = (n_open == 0 && n_at_min >= 2) ? (1 + (n_fretted - n_at_min)) : n_fretted;
+            if (fingers > 4) return;
+
+            int distinct = 0;
+            for (int pc = 0; pc < 12; ++pc) {
+                if ((mask & (1u << pc)) && (covered & (1u << pc))) ++distinct;
+            }
+            int score = distinct * 32 + n_played * 4 + n_open * 5 - n_inner_mute * 14 - base_fret * 2;
+            if ((covered & mask) == mask) score += 16;
+            if (min_pos < 99 && max_pos == min_pos && n_open == 0) score += 6;
+            if (score > best_score) {
+                best_score = score;
+                frets      = cand;
+            }
+        };
+
+        for (int i0 = 0; i0 < n_opts[0]; ++i0) {
+            cand[0] = opts[0][static_cast<size_t>(i0)];
+            for (int i1 = 0; i1 < n_opts[1]; ++i1) {
+                cand[1] = opts[1][static_cast<size_t>(i1)];
+                for (int i2 = 0; i2 < n_opts[2]; ++i2) {
+                    cand[2] = opts[2][static_cast<size_t>(i2)];
+                    for (int i3 = 0; i3 < n_opts[3]; ++i3) {
+                        cand[3] = opts[3][static_cast<size_t>(i3)];
+                        for (int i4 = 0; i4 < n_opts[4]; ++i4) {
+                            cand[4] = opts[4][static_cast<size_t>(i4)];
+                            for (int i5 = 0; i5 < n_opts[5]; ++i5) {
+                                cand[5] = opts[5][static_cast<size_t>(i5)];
+                                eval_cand();
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     return frets;
+}
+
+GuitarCapoSuggestion suggest_guitar_capo(
+    const HarmonicAnalysis& harmony,
+    int                     transpose_semi,
+    int                     max_capo_fret,
+    GuitarTuning            tuning) {
+    GuitarCapoSuggestion res;
+    if (!harmony.analyzed || harmony.chords.empty()) return res;
+
+    const auto& spec  = guitar_tuning_spec(tuning);
+    const int max_c   = std::clamp(max_capo_fret, 0, 11);
+    const bool open_t = is_open_chord_tuning(tuning);
+
+    // Evaluate playability of a single voicing (0..1) and whether it counts as an easy open chord
+    auto eval_voicing = [&](const std::array<int, 6>& frets, int played_root, const std::string& q, bool& is_open_easy) -> double {
+        int n_open = 0, n_played = 0, min_pos = 99, max_pos = 0;
+        for (int f : frets) {
+            if (f < 0) continue;
+            ++n_played;
+            if (f == 0) {
+                ++n_open;
+            } else {
+                min_pos = std::min(min_pos, f);
+                max_pos = std::max(max_pos, f);
+            }
+        }
+        if (n_played == 0) {
+            is_open_easy = false;
+            return 0.0;
+        }
+        if (n_open == n_played) {
+            is_open_easy = true;
+            return 1.00;
+        }
+
+        if (tuning == GuitarTuning::Standard || tuning == GuitarTuning::HalfStepDown || tuning == GuitarTuning::FullStepDown) {
+            const int sr = ((played_root + spec.shape_offset) % 12 + 12) % 12;
+            const bool is_classic_open =
+                (n_open >= 1 && max_pos <= 3) &&
+                ((q == ""     && (sr == 0 || sr == 2 || sr == 4 || sr == 7 || sr == 9)) ||
+                 (q == "m"    && (sr == 2 || sr == 4 || sr == 9)) ||
+                 (q == "7"    && (sr == 0 || sr == 2 || sr == 4 || sr == 7 || sr == 9 || sr == 11)) ||
+                 (q == "m7"   && (sr == 2 || sr == 4 || sr == 9 || sr == 11)) ||
+                 (q == "maj7" && (sr == 0 || sr == 2 || sr == 4 || sr == 5 || sr == 7 || sr == 9)) ||
+                 ((q == "sus2" || q == "sus4" || q == "5") && n_open >= 1 && max_pos <= 3));
+            if (is_classic_open) {
+                is_open_easy = true;
+                return 1.00;
+            }
+        }
+
+        if (n_open >= 1 && max_pos <= (open_t || tuning == GuitarTuning::DADGAD ? 4 : 3)) {
+            is_open_easy = true;
+            return (n_open >= 2 && max_pos <= 3) ? 0.96 : 0.84;
+        }
+        is_open_easy = false;
+        if (open_t && min_pos < 99 && max_pos == min_pos && min_pos <= 7) {
+            return 0.68 - 0.015 * static_cast<double>(min_pos);
+        }
+        if (min_pos <= 2 && max_pos <= 4) {
+            return 0.45;
+        }
+        return std::max(0.05, 0.22 - 0.02 * static_cast<double>(std::min(min_pos, 10)));
+    };
+
+    // Check if played key tonic/mode matches the selected tuning's home open guitar keys
+    auto is_open_guitar_key = [&](int tonic_pc, ScaleMode mode) -> bool {
+        const int t = ((tonic_pc + spec.shape_offset) % 12 + 12) % 12;
+        const bool minor_like = (mode == ScaleMode::Aeolian || mode == ScaleMode::Dorian ||
+                                 mode == ScaleMode::Phrygian || mode == ScaleMode::HarmonicMinor);
+        switch (tuning) {
+            case GuitarTuning::Standard:
+            case GuitarTuning::HalfStepDown:
+            case GuitarTuning::FullStepDown:
+                return minor_like ? (t == 4 || t == 9 || t == 2 || t == 11 || t == 6)
+                                  : (t == 7 || t == 0 || t == 2 || t == 9 || t == 4);
+            case GuitarTuning::DropD:
+            case GuitarTuning::DADGAD:
+                return minor_like ? (t == 2 || t == 4 || t == 11 || t == 9) : (t == 2 || t == 7 || t == 9);
+            case GuitarTuning::DropC:
+                return minor_like ? (t == 0 || t == 2 || t == 9 || t == 7) : (t == 0 || t == 5 || t == 7);
+            case GuitarTuning::OpenD:
+                return minor_like ? (t == 11 || t == 4) : (t == 2);
+            case GuitarTuning::OpenE:
+                return minor_like ? (t == 1 || t == 6) : (t == 4);
+            case GuitarTuning::OpenG:
+                return minor_like ? (t == 4 || t == 9) : (t == 7);
+            case GuitarTuning::OpenA:
+                return minor_like ? (t == 6 || t == 11) : (t == 9);
+            case GuitarTuning::OpenC:
+                return minor_like ? (t == 9 || t == 4) : (t == 0);
+        }
+        return false;
+    };
+
+    struct CandEval {
+        int    capo     = 0;
+        double score    = 0.0;
+        int    open_pct = 0;
+    };
+
+    std::vector<CandEval> evals;
+    evals.reserve(static_cast<size_t>(max_c + 1));
+
+    for (int capo = 0; capo <= max_c; ++capo) {
+        const int eff_tr = transpose_semi - capo;
+        double sum_w     = 0.0;
+        double sum_score = 0.0;
+        double sum_open  = 0.0;
+
+        for (const auto& ch : harmony.chords) {
+            if (ch.root_pc < 0) continue;
+            const double w     = std::max(0.15, ch.end_sec - ch.start_sec);
+            const int pr       = ((ch.root_pc + eff_tr) % 12 + 12) % 12;
+            const auto frets   = guitar_voicing_for_chord(ch, eff_tr, tuning);
+            bool open_easy     = false;
+            const double sc    = eval_voicing(frets, pr, ch.quality, open_easy);
+            sum_w     += w;
+            sum_score += w * sc;
+            if (open_easy) sum_open += w;
+        }
+        if (sum_w <= 1e-6) return res;
+
+        double avg_sc = sum_score / sum_w;
+        if (is_open_guitar_key(harmony.key.tonic_pc + eff_tr, harmony.key.mode)) {
+            avg_sc += 0.07;
+        }
+        // Practical neck ergonomics: slight preference for lower frets (capo 1..5), stronger penalty above 5
+        const double capo_pen = (capo <= 5)
+                                    ? (0.018 * static_cast<double>(capo))
+                                    : (0.090 + 0.045 * static_cast<double>(capo - 5));
+        avg_sc -= capo_pen;
+
+        const int pct = static_cast<int>(std::lround(100.0 * sum_open / sum_w));
+        evals.push_back({capo, avg_sc, pct});
+    }
+
+    const auto& eval0 = evals[0];
+    res.open_pct_at_0 = eval0.open_pct;
+
+    const CandEval* best_c = &eval0;
+    for (size_t i = 1; i < evals.size(); ++i) {
+        if (evals[i].score > best_c->score) {
+            best_c = &evals[i];
+        }
+    }
+
+    // Recommend capo only when it meaningfully improves playability over open tuning (Capo 0)
+    if (best_c->capo > 0 && best_c->score > eval0.score + 0.12 && best_c->open_pct >= eval0.open_pct + 15) {
+        res.capo_fret        = best_c->capo;
+        res.open_pct_at_capo = best_c->open_pct;
+        res.played_key_label = harmony.key.label(transpose_semi - best_c->capo + spec.shape_offset);
+        res.recommended      = true;
+    } else {
+        res.capo_fret        = 0;
+        res.open_pct_at_capo = eval0.open_pct;
+        res.played_key_label = harmony.key.label(transpose_semi + spec.shape_offset);
+        res.recommended      = false;
+    }
+    return res;
 }
 
 void export_chord_chart(
@@ -550,20 +1092,37 @@ void export_chord_chart(
     const BeatGrid&              beat_grid,
     const std::string&           song_title,
     int                          transpose_semi,
-    bool                         chordpro_fmt) {
+    bool                         chordpro_fmt,
+    int                          capo_fret,
+    GuitarTuning                 tuning) {
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path());
     std::ofstream ofs(path);
     if (!ofs) return;
 
+    const auto& spec = guitar_tuning_spec(tuning);
+    const int capo   = std::clamp(capo_fret, 0, 11);
+    const int eff_tr = transpose_semi - capo + spec.shape_offset;
+
     if (chordpro_fmt) {
         ofs << "{title: " << song_title << "}\n";
         ofs << "{key: " << harmony.key.label(transpose_semi) << "}\n";
+        if (tuning != GuitarTuning::Standard) {
+            ofs << "{comment: Guitar Tuning: " << spec.short_name << " (" << spec.notes_label << ")}\n";
+        }
+        if (capo > 0) ofs << "{capo: " << capo << "}\n";
         ofs << "{tempo: " << std::fixed << std::setprecision(1) << beat_grid.median_bpm << "}\n";
         ofs << "{time: " << beat_grid.beats_per_bar << "/" << beat_grid.beat_unit << "}\n\n";
     } else {
         ofs << "# " << song_title << "\n\n";
         ofs << "- **Key & Mode:** " << harmony.key.label(transpose_semi)
             << " (tuning " << std::showpos << std::fixed << std::setprecision(1) << harmony.key.tuning_cents << std::noshowpos << " cents)\n";
+        if (tuning != GuitarTuning::Standard) {
+            ofs << "- **Guitar Tuning:** " << spec.short_name << " (" << spec.notes_label << ")\n";
+        }
+        if (capo > 0) {
+            ofs << "- **Guitar Capo:** Fret " << capo << " (played shapes in **"
+                << harmony.key.label(eff_tr) << "**)\n";
+        }
         ofs << "- **Tempo:** " << std::fixed << std::setprecision(1) << beat_grid.median_bpm
             << " BPM (" << beat_grid.beats_per_bar << "/" << beat_grid.beat_unit << ")\n\n";
     }
@@ -577,8 +1136,8 @@ void export_chord_chart(
             const double bt_next = (bi + 1 < beat_grid.downbeats_sec.size()) ? beat_grid.downbeats_sec[bi + 1] : t_end;
             const auto* c1 = find_chord_at(harmony.chords, bt + 0.05);
             const auto* c2 = find_chord_at(harmony.chords, 0.5 * (bt + bt_next) + 0.05);
-            const std::string l1 = c1 ? c1->label(transpose_semi) : "N";
-            const std::string l2 = (c2 && c2 != c1) ? c2->label(transpose_semi) : "";
+            const std::string l1 = c1 ? c1->label(eff_tr) : "N";
+            const std::string l2 = (c2 && c2 != c1) ? c2->label(eff_tr) : "";
 
             if (chordpro_fmt) {
                 ofs << "| [" << l1 << "]";

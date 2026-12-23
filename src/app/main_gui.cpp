@@ -38,6 +38,7 @@ struct GuiCliOptions {
     int                   vulkan_device       = 0;
     bool                  force_cpu           = false;
     bool                  headless_smoke_test = false;
+    bool                  no_restore          = false;
 };
 
 GuiCliOptions parse_cli(int argc, char** argv) {
@@ -56,6 +57,8 @@ GuiCliOptions parse_cli(int argc, char** argv) {
             opt.vulkan_device = std::atoi(argv[++i]);
         } else if (arg == "--cpu") {
             opt.force_cpu = true;
+        } else if (arg == "--fresh" || arg == "--no-restore") {
+            opt.no_restore = true;
         } else if (arg == "--headless-smoke-test") {
             opt.headless_smoke_test = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -63,6 +66,7 @@ GuiCliOptions parse_cli(int argc, char** argv) {
                       << "Usage: stem [options] [audio_or_project_file]\n"
                       << "  --models-dir <dir>            Path to models/ directory containing manifest.json\n"
                       << "  --open-audio <path>           Open and analyze audio file on launch\n"
+                      << "  --fresh, --no-restore         Start clean without restoring the previous session\n"
                       << "  --theme <slug>                Launch with specific DAW theme (e.g. impulse_tracker)\n"
                       << "  --device <idx>                Vulkan GPU index for ggml inference (default: 0)\n"
                       << "  --cpu                         Use CPU fallback for ggml inference\n"
@@ -998,13 +1002,23 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const auto state_dir = stem::default_app_state_dir();
+    stem::AppWindowState win_state;
     const float main_scale = std::max(1.0f, SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay()));
+    win_state.width        = static_cast<int>(1540 * main_scale);
+    win_state.height       = static_cast<int>(920 * main_scale);
+    if (!opt.no_restore) {
+        if (auto saved_win = stem::load_last_window_state(state_dir)) {
+            win_state = *saved_win;
+        }
+    }
+
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     SDL_Window* window = SDL_CreateWindow(
         "Stem — Vulkan Audio Stem, Karaoke, Harmony & Pitch Studio",
-        static_cast<int>(1540 * main_scale),
-        static_cast<int>(920 * main_scale),
+        std::clamp(win_state.width, 960, 7680),
+        std::clamp(win_state.height, 600, 4320),
         win_flags);
     if (!window) {
         std::fprintf(stderr, "[stem] SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -1030,7 +1044,32 @@ int main(int argc, char** argv) {
     SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
     ImGui_ImplVulkanH_Window* wd = &g_MainWindowData;
     setup_vulkan_window(wd, surface, fb_w, fb_h);
-    SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+
+    bool pos_valid = false;
+    if (win_state.has_pos) {
+        int disp_count = 0;
+        if (SDL_DisplayID* disps = SDL_GetDisplays(&disp_count)) {
+            for (int di = 0; di < disp_count; ++di) {
+                SDL_Rect bounds{};
+                if (SDL_GetDisplayUsableBounds(disps[di], &bounds)) {
+                    if (win_state.x + 120 >= bounds.x && win_state.x <= bounds.x + bounds.w - 120 &&
+                        win_state.y + 80 >= bounds.y && win_state.y <= bounds.y + bounds.h - 80) {
+                        pos_valid = true;
+                        break;
+                    }
+                }
+            }
+            SDL_free(disps);
+        }
+    }
+    if (pos_valid) {
+        SDL_SetWindowPosition(window, win_state.x, win_state.y);
+    } else {
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+    }
+    if (win_state.maximized) {
+        SDL_MaximizeWindow(window);
+    }
     SDL_ShowWindow(window);
 
     // Initialize Real-Time Studio Audio Engine
@@ -1041,6 +1080,15 @@ int main(int argc, char** argv) {
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    std::string imgui_ini_path;
+    if (!state_dir.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(state_dir, ec);
+        imgui_ini_path = (state_dir / "imgui.ini").string();
+        io.IniFilename = imgui_ini_path.c_str();
+    } else {
+        io.IniFilename = nullptr;
+    }
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     const auto initial_theme = opt.theme_slug.empty()
                                    ? stem::load_ui_theme_preference()
@@ -1102,9 +1150,35 @@ int main(int argc, char** argv) {
             [&]() { SDL_ShowOpenFolderDialog(sdl_file_dialog_cb, &cb_exp_stems, window, nullptr, false); },
         });
 
+        workstation.enable_state_persistence(state_dir);
+        workstation.set_window_state_provider([&]() { return win_state; });
+        if (!opt.no_restore) {
+            // If launched with an explicit audio/project path, still restore preferences & window size,
+            // then open the requested file instead of overwriting it with the previous session.
+            workstation.restore_last_state(/*restore_session=*/opt.open_path.empty());
+        }
+
         if (!opt.open_path.empty()) {
             workstation.enqueue_external_path(opt.open_path, "auto");
         }
+
+        auto capture_normal_window_bounds = [&]() {
+            const SDL_WindowFlags fl = SDL_GetWindowFlags(window);
+            win_state.maximized      = (fl & SDL_WINDOW_MAXIMIZED) != 0;
+            if (!win_state.maximized && (fl & SDL_WINDOW_MINIMIZED) == 0) {
+                int wx = 0, wy = 0, ww = 0, wh = 0;
+                SDL_GetWindowSize(window, &ww, &wh);
+                if (ww >= 640 && wh >= 480) {
+                    win_state.width  = ww;
+                    win_state.height = wh;
+                }
+                if (SDL_GetWindowPosition(window, &wx, &wy)) {
+                    win_state.x       = wx;
+                    win_state.y       = wy;
+                    win_state.has_pos = true;
+                }
+            }
+        };
 
         bool done = false;
         while (!done && !workstation.should_quit() && !g_SignalQuitRequested.load(std::memory_order_acquire)) {
@@ -1118,6 +1192,12 @@ int main(int argc, char** argv) {
                            event.window.windowID == SDL_GetWindowID(window)) {
                     workstation.cancel_active_job();
                     done = true;
+                } else if ((event.type == SDL_EVENT_WINDOW_RESIZED ||
+                            event.type == SDL_EVENT_WINDOW_MOVED ||
+                            event.type == SDL_EVENT_WINDOW_MAXIMIZED ||
+                            event.type == SDL_EVENT_WINDOW_RESTORED) &&
+                           event.window.windowID == SDL_GetWindowID(window)) {
+                    capture_normal_window_bounds();
                 } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
                     workstation.enqueue_external_path(std::filesystem::path(event.drop.data), "drop");
                 }
@@ -1161,13 +1241,15 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Immediately hide window & silence audio on quit so closing mid-transcription feels instant,
-        // then signal cooperative GPU cancellation and await clean RAII teardown (< 1s).
+        // Capture final window geometry before hiding, silence audio immediately for instant close feel,
+        // stop any active GPU worker cleanly, then persist last state atomically (< 1 ms for JSON).
+        capture_normal_window_bounds();
         workstation.cancel_active_job();
         audio_engine.stop_device();
         SDL_HideWindow(window);
         SDL_PumpEvents();
         workstation.shutdown_gracefully();
+        workstation.save_last_state(&win_state, /*wait_for_cache=*/true);
     }
 
     audio_engine.stop_device();

@@ -113,6 +113,15 @@ inline ImVec4 lift(const ImVec4& c, float delta) {
         c.w);
 }
 
+inline ImVec4 mix_col(const ImVec4& a, const ImVec4& b, float t) {
+    const float u = std::clamp(t, 0.0f, 1.0f);
+    return ImVec4(
+        a.x + (b.x - a.x) * u,
+        a.y + (b.y - a.y) * u,
+        a.z + (b.z - a.z) * u,
+        a.w + (b.w - a.w) * u);
+}
+
 inline float luma(const ImVec4& c) {
     return 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
 }

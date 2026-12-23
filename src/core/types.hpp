@@ -397,6 +397,27 @@ struct PitchBlob {
     bool   user_edited       = false;
 
     double duration() const { return end_sec > start_sec ? (end_sec - start_sec) : 0.0; }
+
+    bool is_effectively_unchanged() const {
+        return std::abs(target_semi - detected_semi) <= 0.015f &&
+               pitch_center_pct <= 0.5f &&
+               std::abs(vibrato_scale - 1.0f) <= 0.01f &&
+               std::abs(gain_db) <= 0.05f &&
+               std::abs(formant_semi) <= 0.01f &&
+               std::abs(time_offset_start) <= 0.002 &&
+               std::abs(time_offset_end) <= 0.002;
+    }
+
+    void sync_edited_state() {
+        if (std::abs(target_semi - detected_semi) <= 0.015f) target_semi = detected_semi;
+        if (pitch_center_pct <= 0.5f) pitch_center_pct = 0.0f;
+        if (std::abs(vibrato_scale - 1.0f) <= 0.01f) vibrato_scale = 1.0f;
+        if (std::abs(gain_db) <= 0.05f) gain_db = 0.0f;
+        if (std::abs(formant_semi) <= 0.01f) formant_semi = 0.0f;
+        if (std::abs(time_offset_start) <= 0.002) time_offset_start = 0.0;
+        if (std::abs(time_offset_end) <= 0.002) time_offset_end = 0.0;
+        user_edited = !is_effectively_unchanged();
+    }
 };
 
 struct AutoTuneConfig {
@@ -438,10 +459,7 @@ struct StemPitchTrack {
             if (h.enabled) return true;
         }
         for (const auto& b : blobs) {
-            if (b.user_edited || std::abs(b.target_semi - b.detected_semi) > 0.01f ||
-                b.pitch_center_pct > 0.5f || std::abs(b.vibrato_scale - 1.0f) > 0.01f ||
-                std::abs(b.gain_db) > 0.05f || std::abs(b.formant_semi) > 0.01f ||
-                std::abs(b.time_offset_start) > 0.001 || std::abs(b.time_offset_end) > 0.001) {
+            if (b.user_edited || !b.is_effectively_unchanged()) {
                 return true;
             }
         }

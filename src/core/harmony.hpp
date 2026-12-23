@@ -22,8 +22,55 @@ const ChordEvent* find_chord_at(const std::vector<ChordEvent>& chords, double t_
 // Return 12-bit pitch class mask of tones belonging to a ChordEvent (for Piano/Guitar voicing & Auto-Tune chord lock).
 uint16_t chord_pitch_mask(const ChordEvent& chord, int transpose_semi = 0);
 
-// Return standard guitar fretboard voicing (6 strings low-E..high-E; -1 = muted, 0 = open, 1..15 = fret).
-std::array<int, 6> guitar_voicing_for_chord(const ChordEvent& chord, int transpose_semi = 0);
+// Built-in 6-string guitar tuning presets (low string 6 -> high string 1).
+enum class GuitarTuning : int {
+    Standard     = 0,  // E  A  D  G  B  e
+    HalfStepDown = 1,  // Eb Ab Db Gb Bb eb
+    FullStepDown = 2,  // D  G  C  F  A  d
+    DropD        = 3,  // D  A  D  G  B  e
+    DropC        = 4,  // C  G  C  F  A  d
+    DADGAD       = 5,  // D  A  D  G  A  d
+    OpenD        = 6,  // D  A  D  F# A  d
+    OpenG        = 7,  // D  G  D  G  B  d
+    OpenE        = 8,  // E  B  E  G# B  e
+    OpenA        = 9,  // E  A  E  A  C# e
+    OpenC        = 10, // C  G  C  G  C  e
+};
+inline constexpr int kNumGuitarTunings = 11;
+
+struct GuitarTuningSpec {
+    GuitarTuning               id;
+    const char*                short_name;   // Compact label for tight combo boxes (e.g. "Open D")
+    const char*                display_name; // Full name with notes (e.g. "Open D (D A D F# A d)")
+    const char*                notes_label;  // Open string notes (e.g. "D A D F# A d")
+    std::array<int, 6>         open_midi;    // MIDI note numbers for open strings 6..1
+    std::array<const char*, 6> string_names; // Per-string labels printed under fretboard
+    int                        shape_offset; // Semitone offset to map concert chord -> played standard shape (e.g. +1 for Eb Std)
+};
+
+const GuitarTuningSpec& guitar_tuning_spec(GuitarTuning tuning);
+
+// Return guitar fretboard voicing for the given tuning (6 strings low..high; -1 = muted, 0 = open, 1..15 = fret).
+// When a guitar capo is placed on `capo_fret`, pass `transpose_semi - capo_fret` to get the played shape relative to the capo.
+std::array<int, 6> guitar_voicing_for_chord(
+    const ChordEvent& chord,
+    int               transpose_semi = 0,
+    GuitarTuning      tuning         = GuitarTuning::Standard);
+
+// Whole-song guitar capo recommendation maximizing open/ergonomic chord shapes weighted by chord duration.
+struct GuitarCapoSuggestion {
+    int         capo_fret           = 0;     // 0 = no capo needed, 1..max_capo_fret = suggested fret
+    int         open_pct_at_0       = 0;     // duration-weighted % (0..100) open/easy chords with no capo
+    int         open_pct_at_capo    = 0;     // duration-weighted % (0..100) open/easy chords with suggested capo
+    std::string played_key_label;            // e.g. "G Major" when concert key is Bb Major + Capo 3
+    bool        recommended         = false; // true when capo_fret > 0 meaningfully improves playability
+};
+
+GuitarCapoSuggestion suggest_guitar_capo(
+    const HarmonicAnalysis& harmony,
+    int                     transpose_semi = 0,
+    int                     max_capo_fret  = 7,
+    GuitarTuning            tuning         = GuitarTuning::Standard);
 
 // Export readable Chord Chart (Markdown or ChordPro format) aligned by bars & song sections.
 void export_chord_chart(
@@ -32,6 +79,8 @@ void export_chord_chart(
     const BeatGrid&              beat_grid,
     const std::string&           song_title     = "Untitled",
     int                          transpose_semi = 0,
-    bool                         chordpro_fmt   = false);
+    bool                         chordpro_fmt   = false,
+    int                          capo_fret      = 0,
+    GuitarTuning                 tuning         = GuitarTuning::Standard);
 
 } // namespace stem

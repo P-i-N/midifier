@@ -97,6 +97,69 @@ inline bool daw_fader(
     return changed;
 }
 
+// Bipolar studio Pan slider (-1.0 L .. 0.0 C .. +1.0 R) expanding from center tick; double-click resets to Center.
+inline bool daw_pan_slider(
+    const char* id,
+    float*      value,
+    ImVec2      size,
+    ImVec4      accent_color,
+    bool        muted = false) {
+    const auto& th  = current_daw_theme();
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 p1(p0.x + size.x, p0.y + size.y);
+
+    ImGui::InvisibleButton(id, size);
+    const bool hovered = ImGui::IsItemHovered();
+    const bool active  = ImGui::IsItemActive();
+
+    bool changed = false;
+    if (hovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        *value  = 0.0f;
+        changed = true;
+    } else if (active && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const float mx  = ImGui::GetIO().MousePos.x;
+        const float t   = std::clamp((mx - (p0.x + 3.0f)) / std::max(1.0f, size.x - 6.0f), 0.0f, 1.0f);
+        float nv        = t * 2.0f - 1.0f;
+        if (std::abs(nv) < 0.05f) nv = 0.0f; // Gentle magnetic center detent
+        if (std::abs(nv - *value) > 1e-5f) {
+            *value  = nv;
+            changed = true;
+        }
+    }
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImU32 bg_c = detail::to_u32(hovered ? th.bg_input_hover : th.bg_input, 1.0f);
+    const ImU32 bd_c = detail::to_u32(active ? accent_color : (hovered ? detail::lift(th.border, 0.14f) : th.border), 0.90f);
+    dl->AddRectFilled(p0, p1, bg_c, 4.0f);
+
+    const float cx = 0.5f * (p0.x + p1.x);
+    const float vx = p0.x + 3.0f + (*value * 0.5f + 0.5f) * (size.x - 6.0f);
+    const ImVec4 eff = muted ? th.text_disabled : accent_color;
+    if (std::abs(*value) > 0.02f) {
+        const float x0 = std::min(cx, vx);
+        const float x1 = std::max(cx, vx);
+        dl->AddRectFilled(ImVec2(x0, p0.y + 2.0f), ImVec2(x1, p1.y - 2.0f),
+                          detail::to_u32(eff, muted ? 0.22f : 0.48f), 2.0f);
+    }
+    // Center detent notches (top & bottom, keeping "C" text crystal-clear) + thumb when panned
+    dl->AddLine(ImVec2(cx, p0.y + 1.5f), ImVec2(cx, p0.y + 4.5f), detail::to_u32(th.border, 0.90f), 1.2f);
+    dl->AddLine(ImVec2(cx, p1.y - 4.5f), ImVec2(cx, p1.y - 1.5f), detail::to_u32(th.border, 0.90f), 1.2f);
+    if (std::abs(*value) > 0.02f) {
+        dl->AddRectFilled(ImVec2(vx - 1.5f, p0.y + 2.0f), ImVec2(vx + 1.5f, p1.y - 2.0f),
+                          detail::to_u32(eff, 0.95f), 1.0f);
+    }
+    dl->AddRect(p0, p1, bd_c, 4.0f, 1.0f);
+
+    char lbl[16];
+    if (std::abs(*value) < 0.03f) std::snprintf(lbl, sizeof(lbl), "C");
+    else if (*value < 0.0f) std::snprintf(lbl, sizeof(lbl), "L%.0f", -(*value) * 100.0f);
+    else std::snprintf(lbl, sizeof(lbl), "R%.0f", (*value) * 100.0f);
+    const ImVec2 ts = ImGui::CalcTextSize(lbl);
+    dl->AddText(ImVec2(p0.x + (size.x - ts.x) * 0.5f, p0.y + (size.y - ts.y) * 0.5f - 0.5f),
+                detail::to_u32(muted ? th.text_disabled : th.text_primary), lbl);
+    return changed;
+}
+
 // Mini LED-segmented studio RMS meter (8 rounded cells, color-graded green -> amber -> red)
 inline void draw_segmented_rms_meter(
     ImDrawList* dl,

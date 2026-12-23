@@ -86,6 +86,7 @@ add_library(stem_core STATIC
     src/core/roformer.cpp
     src/core/pipeline.cpp
     src/core/project.cpp
+    src/core/youtube_dl.cpp
 )
 
 target_include_directories(stem_core PUBLIC

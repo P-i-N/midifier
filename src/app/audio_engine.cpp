@@ -12,6 +12,7 @@ namespace stem {
 
 struct AudioEngine::Impl {
     signalsmith::stretch::SignalsmithStretch<float> stretch{42};
+    signalsmith::stretch::SignalsmithStretch<float> audition_stretch{1337};
 };
 
 namespace {
@@ -35,6 +36,11 @@ AudioEngine::AudioEngine(int sample_rate)
     : sample_rate_(sample_rate > 0 ? sample_rate : 44100),
       impl_(std::make_unique<Impl>()) {
     impl_->stretch.presetDefault(2, static_cast<float>(sample_rate_), false);
+    // Low-latency vocal-tuned stretcher dedicated to real-time Melodyne drag audition:
+    // ~46 ms block / ~10.6 ms hop resolves F0 down to ~50 Hz with crisp instant pitch response!
+    const int aud_blk = std::max(1024, static_cast<int>(std::llround(sample_rate_ * 0.046)));
+    const int aud_hop = std::max(256,  static_cast<int>(std::llround(sample_rate_ * 0.0106)));
+    impl_->audition_stretch.configure(2, aud_blk, aud_hop, false);
     for (auto& m : stem_meter_) m.store(0.0f, std::memory_order_relaxed);
 }
 
@@ -93,7 +99,13 @@ void AudioEngine::load_session(const StemSession& session) {
     const auto& src_buf = session.active_trimmed_source();
     auto src_sp         = std::make_shared<StereoBuffer>(src_buf);
     auto stems_sp       = std::make_shared<StemsAudioArray>(session.active_stems());
-    auto pitch_sp       = std::make_shared<StemsAudioArray>(session.pitch_edited_stems);
+    PitchStemPtrArray pitch_ptrs{};
+    for (int s = 0; s < kNumStems; ++s) {
+        const size_t si = static_cast<size_t>(s);
+        if (!session.pitch_edited_stems[si].empty()) {
+            pitch_ptrs[si] = std::make_shared<StereoBuffer>(session.pitch_edited_stems[si]);
+        }
+    }
 
     auto ducks_sp = std::make_shared<DuckRegionsArray>(session.stem_duck_regions);
     if (session.tempo_warp.enabled && !session.warp_map.empty()) {
@@ -128,14 +140,18 @@ void AudioEngine::load_session(const StemSession& session) {
 
     {
         std::lock_guard<std::mutex> lk(handoff_mutex_);
-        if (staged_source_)      retired_sources_.push_back(staged_source_);
-        if (staged_stems_)       retired_stems_.push_back(staged_stems_);
-        if (staged_pitch_stems_) retired_stems_.push_back(staged_pitch_stems_);
-        if (staged_ducks_)       retired_ducks_.push_back(staged_ducks_);
-        if (staged_clicks_)      retired_clicks_.push_back(staged_clicks_);
+        if (staged_source_) retired_sources_.push_back(staged_source_);
+        if (staged_stems_)  retired_stems_.push_back(staged_stems_);
+        for (int s = 0; s < kNumStems; ++s) {
+            if (staged_pitch_stems_[static_cast<size_t>(s)]) {
+                retired_sources_.push_back(staged_pitch_stems_[static_cast<size_t>(s)]);
+            }
+        }
+        if (staged_ducks_)  retired_ducks_.push_back(staged_ducks_);
+        if (staged_clicks_) retired_clicks_.push_back(staged_clicks_);
         staged_source_      = std::move(src_sp);
         staged_stems_       = std::move(stems_sp);
-        staged_pitch_stems_ = std::move(pitch_sp);
+        staged_pitch_stems_ = std::move(pitch_ptrs);
         staged_ducks_       = std::move(ducks_sp);
         staged_clicks_      = std::move(clicks_sp);
         staged_version_.fetch_add(1, std::memory_order_release);
@@ -189,11 +205,194 @@ void AudioEngine::load_source_audio(const StereoBuffer& source_audio, const Beat
 
 void AudioEngine::update_pitch_edited_stems(const std::array<StereoBuffer, kNumStems>& edited) {
     garbage_collect_retired_on_ui_thread();
-    auto pitch_sp = std::make_shared<StemsAudioArray>(edited);
+    PitchStemPtrArray ptrs{};
+    for (int s = 0; s < kNumStems; ++s) {
+        const size_t si = static_cast<size_t>(s);
+        if (!edited[si].empty()) {
+            ptrs[si] = std::make_shared<StereoBuffer>(edited[si]);
+        }
+    }
     std::lock_guard<std::mutex> lk(handoff_mutex_);
-    if (staged_pitch_stems_) retired_stems_.push_back(staged_pitch_stems_);
-    staged_pitch_stems_ = std::move(pitch_sp);
+    for (int s = 0; s < kNumStems; ++s) {
+        if (staged_pitch_stems_[static_cast<size_t>(s)]) {
+            retired_sources_.push_back(staged_pitch_stems_[static_cast<size_t>(s)]);
+        }
+    }
+    staged_pitch_stems_ = std::move(ptrs);
     staged_version_.fetch_add(1, std::memory_order_release);
+}
+
+void AudioEngine::update_pitch_edited_stem(StemKind stem, const StereoBuffer& edited_buf) {
+    auto sp = edited_buf.empty() ? std::shared_ptr<const StereoBuffer>{}
+                                 : std::make_shared<StereoBuffer>(edited_buf);
+    update_pitch_edited_stem_shared(stem, std::move(sp));
+}
+
+void AudioEngine::update_pitch_edited_stem_shared(StemKind stem, std::shared_ptr<const StereoBuffer> edited_sp) {
+    garbage_collect_retired_on_ui_thread();
+    const size_t si = static_cast<size_t>(stem);
+    if (si >= kNumStems) return;
+    std::lock_guard<std::mutex> lk(handoff_mutex_);
+    if (staged_pitch_stems_[si]) {
+        retired_sources_.push_back(staged_pitch_stems_[si]);
+    }
+    staged_pitch_stems_[si] = std::move(edited_sp);
+    staged_version_.fetch_add(1, std::memory_order_release);
+}
+
+void AudioEngine::start_note_audition(
+    NoteAuditionMode    mode,
+    const StereoBuffer& clip,
+    float               f0_hz,
+    float               pitch_shift_semi,
+    float               formant_shift_semi,
+    bool                preserve_formants,
+    float               stretch_ratio,
+    float               gain) {
+    if (mode == NoteAuditionMode::Off || clip.empty()) {
+        stop_note_audition();
+        return;
+    }
+
+    const int sr     = (clip.sample_rate > 0) ? clip.sample_rate : sample_rate_;
+    const size_t n   = clip.num_frames();
+    const bool has_r = (clip.right.size() == n);
+    auto prepared    = std::make_shared<StereoBuffer>();
+    prepared->sample_rate = sr;
+
+    if (mode == NoteAuditionMode::SustainMiddle) {
+        // Extract the steady vocal core in the middle of the note and bake a phase-aligned
+        // overlap-crossfaded circular loop so pitch dragging sounds like one continuous held note!
+        size_t s0 = 0;
+        size_t s1 = n;
+        const size_t min_core = static_cast<size_t>(sr * 0.090);
+        if (n > min_core + static_cast<size_t>(sr * 0.040)) {
+            const size_t trim_l = std::clamp<size_t>(static_cast<size_t>(n * 0.18),
+                                                     static_cast<size_t>(sr * 0.012),
+                                                     static_cast<size_t>(sr * 0.075));
+            const size_t trim_r = std::clamp<size_t>(static_cast<size_t>(n * 0.18),
+                                                     static_cast<size_t>(sr * 0.012),
+                                                     static_cast<size_t>(sr * 0.075));
+            if (n > trim_l + trim_r + min_core) {
+                s0 = trim_l;
+                s1 = n - trim_r;
+            } else {
+                const size_t t = (n - min_core) / 2;
+                s0 = t;
+                s1 = n - t;
+            }
+        }
+        // Cap core loop to ~0.45s so pitch stays tight and resonant inside the middle of long notes
+        const size_t max_core = static_cast<size_t>(sr * 0.45);
+        if (s1 - s0 > max_core) {
+            const size_t mid = (s0 + s1) / 2;
+            s0 = mid - max_core / 2;
+            s1 = mid + max_core / 2;
+        }
+
+        const size_t core_n = s1 - s0;
+        const size_t xf     = std::clamp<size_t>(core_n / 3, std::min<size_t>(core_n / 2, 128), static_cast<size_t>(sr * 0.055));
+
+        if (core_n > xf + 64) {
+            // Phase-align loop wrap point by searching +/- 1 pitch period for peak waveform correlation!
+            const int t0_smp = std::clamp(static_cast<int>(std::llround(static_cast<double>(sr) / std::clamp(f0_hz, 55.0f, 1200.0f))), 32, 600);
+            const size_t nom_L = core_n - xf;
+            const int search_lo = -std::min<int>(t0_smp, static_cast<int>(nom_L > xf + 32 ? (nom_L - xf - 32) : 0));
+            const int search_hi = std::min<int>(t0_smp, static_cast<int>(core_n > nom_L + xf ? (core_n - nom_L - xf) : 0));
+
+            size_t best_L    = nom_L;
+            double best_corr = -1e18;
+            const size_t cmp_len = std::min<size_t>(xf, 512);
+            for (int d = search_lo; d <= search_hi; ++d) {
+                const size_t cand_L = static_cast<size_t>(static_cast<ptrdiff_t>(nom_L) + d);
+                if (cand_L + cmp_len > core_n) continue;
+                double dot = 0.0, e0 = 1e-9, e1 = 1e-9;
+                for (size_t k = 0; k < cmp_len; k += 2) {
+                    const double a = clip.left[s0 + k];
+                    const double b = clip.left[s0 + cand_L + k];
+                    dot += a * b;
+                    e0  += a * a;
+                    e1  += b * b;
+                }
+                const double corr = dot / std::sqrt(e0 * e1);
+                if (corr > best_corr) {
+                    best_corr = corr;
+                    best_L    = cand_L;
+                }
+            }
+
+            prepared->left.resize(best_L);
+            prepared->right.resize(best_L);
+            for (size_t i = 0; i < best_L; ++i) {
+                float l = clip.left[s0 + i];
+                float r = has_r ? clip.right[s0 + i] : l;
+                if (i < xf && best_L + i < core_n) {
+                    const float w  = 0.5f - 0.5f * std::cos(static_cast<float>(kTwoPi * 0.5 * static_cast<double>(i) / static_cast<double>(xf)));
+                    const float tl = clip.left[s0 + best_L + i];
+                    const float tr = has_r ? clip.right[s0 + best_L + i] : tl;
+                    l = tl * (1.0f - w) + l * w;
+                    r = tr * (1.0f - w) + r * w;
+                }
+                prepared->left[i]  = l;
+                prepared->right[i] = r;
+            }
+        } else {
+            prepared->left.assign(clip.left.begin() + static_cast<ptrdiff_t>(s0), clip.left.begin() + static_cast<ptrdiff_t>(s1));
+            prepared->right.assign((has_r ? clip.right.begin() : clip.left.begin()) + static_cast<ptrdiff_t>(s0),
+                                   (has_r ? clip.right.begin() : clip.left.begin()) + static_cast<ptrdiff_t>(s1));
+        }
+    } else {
+        // LoopWholeNote: keep full note/group span with crisp 8ms attack / 12ms release de-click fades
+        prepared->left  = clip.left;
+        prepared->right = has_r ? clip.right : clip.left;
+        const size_t fi = std::min<size_t>(n / 4, static_cast<size_t>(sr * 0.008));
+        const size_t fo = std::min<size_t>(n / 4, static_cast<size_t>(sr * 0.012));
+        for (size_t i = 0; i < fi; ++i) {
+            const float w = 0.5f - 0.5f * std::cos(static_cast<float>(kTwoPi * 0.5 * static_cast<double>(i) / static_cast<double>(fi)));
+            prepared->left[i]  *= w;
+            prepared->right[i] *= w;
+        }
+        for (size_t i = 0; i < fo; ++i) {
+            const float w = 0.5f - 0.5f * std::cos(static_cast<float>(kTwoPi * 0.5 * static_cast<double>(i) / static_cast<double>(fo)));
+            prepared->left[n - 1 - i]  *= w;
+            prepared->right[n - 1 - i] *= w;
+        }
+        // Append 55ms zero-pad so Signalsmith Stretch flushes the full note release cleanly before the gap
+        const size_t flush_pad = static_cast<size_t>(sr * 0.055);
+        prepared->left.resize(n + flush_pad, 0.0f);
+        prepared->right.resize(n + flush_pad, 0.0f);
+    }
+
+    audition_shift_semi_.store(std::clamp(pitch_shift_semi, -18.0f, 18.0f), std::memory_order_relaxed);
+    audition_formant_semi_.store(std::clamp(formant_shift_semi, -6.0f, 6.0f), std::memory_order_relaxed);
+    audition_preserve_fmt_.store(preserve_formants, std::memory_order_relaxed);
+    audition_f0_hz_.store(std::clamp(f0_hz, 40.0f, 1400.0f), std::memory_order_relaxed);
+    audition_stretch_ratio_.store(std::clamp(stretch_ratio, 0.35f, 2.80f), std::memory_order_relaxed);
+    audition_gain_.store(std::clamp(gain, 0.0f, 2.5f), std::memory_order_relaxed);
+    audition_mode_.store(static_cast<int>(mode), std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lk(audition_mutex_);
+        if (staged_audition_clip_) retired_sources_.push_back(staged_audition_clip_);
+        staged_audition_clip_ = std::move(prepared);
+        staged_audition_gen_.fetch_add(1, std::memory_order_release);
+    }
+    audition_active_.store(true, std::memory_order_release);
+}
+
+void AudioEngine::update_note_audition(
+    float pitch_shift_semi,
+    float formant_shift_semi,
+    float stretch_ratio,
+    float gain) {
+    audition_shift_semi_.store(std::clamp(pitch_shift_semi, -18.0f, 18.0f), std::memory_order_relaxed);
+    audition_formant_semi_.store(std::clamp(formant_shift_semi, -6.0f, 6.0f), std::memory_order_relaxed);
+    audition_stretch_ratio_.store(std::clamp(stretch_ratio, 0.35f, 2.80f), std::memory_order_relaxed);
+    audition_gain_.store(std::clamp(gain, 0.0f, 2.5f), std::memory_order_relaxed);
+}
+
+void AudioEngine::stop_note_audition() {
+    audition_active_.store(false, std::memory_order_release);
 }
 
 void AudioEngine::update_duck_regions(const std::array<std::vector<DuckRegion>, kNumStems>& regions) {
@@ -411,8 +610,8 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
                 if (s_mute[si] || (any_solo && !s_solo[si])) continue;
 
                 const StereoBuffer* sb = &(*active_stems_)[si];
-                if (active_pitch_stems_ && !(*active_pitch_stems_)[si].empty()) {
-                    sb = &(*active_pitch_stems_)[si];
+                if (active_pitch_stems_[si] && !active_pitch_stems_[si]->empty()) {
+                    sb = active_pitch_stems_[si].get();
                 }
                 if (pos >= sb->num_frames()) continue;
 
@@ -476,6 +675,162 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
     }
 }
 
+void AudioEngine::render_note_audition_on_audio_thread(float* out_l, float* out_r, uint32_t count) {
+    std::memset(out_l, 0, count * sizeof(float));
+    std::memset(out_r, 0, count * sizeof(float));
+
+    const uint64_t ag = staged_audition_gen_.load(std::memory_order_acquire);
+    if (ag != active_audition_gen_) {
+        if (audition_mutex_.try_lock()) {
+            active_audition_clip_ = staged_audition_clip_;
+            active_audition_gen_  = ag;
+            audition_mutex_.unlock();
+            aud_loop_pos_   = 0;
+            aud_in_accum_   = 0.0;
+            aud_gap_rem_    = 0;
+            aud_last_shift_ = 999.0f;
+            aud_last_fmt_   = 999.0f;
+            aud_last_f0_    = -1.0f;
+            impl_->audition_stretch.reset();
+            // Pre-fill stretcher analysis buffer on SustainMiddle so audio starts instantaneously!
+            if (active_audition_clip_ && !active_audition_clip_->empty() &&
+                static_cast<NoteAuditionMode>(audition_mode_.load(std::memory_order_relaxed)) == NoteAuditionMode::SustainMiddle) {
+                const int sl = impl_->audition_stretch.seekLength();
+                if (sl > 0) {
+                    if (aud_in_l_.size() < static_cast<size_t>(sl)) {
+                        aud_in_l_.resize(static_cast<size_t>(sl));
+                        aud_in_r_.resize(static_cast<size_t>(sl));
+                    }
+                    const auto& c = *active_audition_clip_;
+                    const size_t n_c = c.num_frames();
+                    const bool hr = (c.right.size() == n_c);
+                    for (int i = 0; i < sl; ++i) {
+                        aud_in_l_[static_cast<size_t>(i)] = c.left[aud_loop_pos_ % n_c];
+                        aud_in_r_[static_cast<size_t>(i)] = hr ? c.right[aud_loop_pos_ % n_c] : c.left[aud_loop_pos_ % n_c];
+                        aud_loop_pos_ = (aud_loop_pos_ + 1) % n_c;
+                    }
+                    float* sp[2] = {aud_in_l_.data(), aud_in_r_.data()};
+                    impl_->audition_stretch.seek(sp, sl, 1.0);
+                }
+            }
+        }
+    }
+
+    if (!active_audition_clip_ || active_audition_clip_->empty()) {
+        aud_env_ = 0.0f;
+        return;
+    }
+
+    const auto& clip = *active_audition_clip_;
+    const size_t cn  = clip.num_frames();
+    const bool has_r = (clip.right.size() == cn);
+    const auto mode  = static_cast<NoteAuditionMode>(audition_mode_.load(std::memory_order_relaxed));
+    const float sh   = audition_shift_semi_.load(std::memory_order_relaxed);
+    const float fm   = audition_formant_semi_.load(std::memory_order_relaxed);
+    const bool pfmt  = audition_preserve_fmt_.load(std::memory_order_relaxed);
+    const float f0   = audition_f0_hz_.load(std::memory_order_relaxed);
+    const float gain = audition_gain_.load(std::memory_order_relaxed);
+    const float tonality_lim = 8000.0f / static_cast<float>(sample_rate_);
+
+    if (std::abs(sh - aud_last_shift_) > 1e-3f || std::abs(fm - aud_last_fmt_) > 1e-3f ||
+        pfmt != aud_last_pfmt_ || std::abs(f0 - aud_last_f0_) > 1.0f) {
+        impl_->audition_stretch.setTransposeSemitones(sh, tonality_lim);
+        impl_->audition_stretch.setFormantSemitones(fm, pfmt);
+        impl_->audition_stretch.setFormantBase(f0 > 35.0f ? (f0 / static_cast<float>(sample_rate_)) : 0.0f);
+        aud_last_shift_ = sh;
+        aud_last_fmt_   = fm;
+        aud_last_pfmt_  = pfmt;
+        aud_last_f0_    = f0;
+    }
+
+    if (mode == NoteAuditionMode::SustainMiddle) {
+        // Continuous circular playback of the phase-locked middle loop through live formant-preserving stretcher!
+        if (aud_in_l_.size() < count) {
+            aud_in_l_.resize(count);
+            aud_in_r_.resize(count);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (aud_loop_pos_ >= cn) aud_loop_pos_ = 0;
+            aud_in_l_[i] = clip.left[aud_loop_pos_];
+            aud_in_r_[i] = has_r ? clip.right[aud_loop_pos_] : clip.left[aud_loop_pos_];
+            ++aud_loop_pos_;
+        }
+        float* in_p[2]  = {aud_in_l_.data(), aud_in_r_.data()};
+        float* out_p[2] = {out_l, out_r};
+        impl_->audition_stretch.process(in_p, static_cast<int>(count), out_p, static_cast<int>(count));
+    } else if (mode == NoteAuditionMode::LoopWholeNote) {
+        // Loop whole note/group at live stretch_ratio (ratio > 1 = longer/slower, ratio < 1 = shorter/faster)
+        // with a crisp 150ms silent breath between repeats so the length difference is immediately audible!
+        const float ratio    = std::clamp(audition_stretch_ratio_.load(std::memory_order_relaxed), 0.35f, 2.80f);
+        const double in_rate = 1.0 / static_cast<double>(ratio);
+        const int gap_len    = std::max(512, static_cast<int>(sample_rate_ * 0.150));
+
+        uint32_t written = 0;
+        while (written < count) {
+            if (aud_gap_rem_ > 0) {
+                const uint32_t z = std::min<uint32_t>(count - written, static_cast<uint32_t>(aud_gap_rem_));
+                aud_gap_rem_ -= static_cast<int>(z);
+                written      += z;
+                if (aud_gap_rem_ == 0) {
+                    aud_loop_pos_ = 0;
+                    aud_in_accum_ = 0.0;
+                    impl_->audition_stretch.reset();
+                }
+                continue;
+            }
+
+            const uint32_t chunk_out = std::min<uint32_t>(count - written, 256u);
+            aud_in_accum_ += static_cast<double>(chunk_out) * in_rate;
+            uint32_t need_in = static_cast<uint32_t>(std::max(0.0, std::floor(aud_in_accum_)));
+            aud_in_accum_ -= static_cast<double>(need_in);
+
+            if (aud_in_l_.size() < std::max<uint32_t>(1, need_in)) {
+                aud_in_l_.resize(std::max<uint32_t>(256, need_in));
+                aud_in_r_.resize(std::max<uint32_t>(256, need_in));
+            }
+            bool hit_end = false;
+            for (uint32_t k = 0; k < need_in; ++k) {
+                if (aud_loop_pos_ < cn) {
+                    aud_in_l_[k] = clip.left[aud_loop_pos_];
+                    aud_in_r_[k] = has_r ? clip.right[aud_loop_pos_] : clip.left[aud_loop_pos_];
+                    ++aud_loop_pos_;
+                } else {
+                    aud_in_l_[k] = 0.0f;
+                    aud_in_r_[k] = 0.0f;
+                    hit_end      = true;
+                }
+            }
+
+            float* in_p[2]  = {aud_in_l_.data(), aud_in_r_.data()};
+            float* out_p[2] = {out_l + written, out_r + written};
+            impl_->audition_stretch.process(in_p, static_cast<int>(need_in), out_p, static_cast<int>(chunk_out));
+
+            if (hit_end) {
+                // Smooth quick tail fade at end of repeat before entering the 150ms gap
+                for (uint32_t k = 0; k < chunk_out; ++k) {
+                    const float w = 1.0f - static_cast<float>(k) / static_cast<float>(chunk_out);
+                    out_l[written + k] *= w;
+                    out_r[written + k] *= w;
+                }
+                aud_gap_rem_ = gap_len;
+            }
+            written += chunk_out;
+        }
+    }
+
+    // Smooth click-free 12ms fade-in & 22ms fade-out envelope
+    const bool want_on = audition_active_.load(std::memory_order_acquire);
+    const float step_up = 1.0f / std::max(1.0f, static_cast<float>(sample_rate_) * 0.012f);
+    const float step_dn = 1.0f / std::max(1.0f, static_cast<float>(sample_rate_) * 0.022f);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (want_on) aud_env_ = std::min(1.0f, aud_env_ + step_up);
+        else aud_env_ = std::max(0.0f, aud_env_ - step_dn);
+        const float g = aud_env_ * gain;
+        out_l[i] *= g;
+        out_r[i] *= g;
+    }
+}
+
 void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count) {
     std::memset(out_interleaved_lr, 0, static_cast<size_t>(frame_count) * 2 * sizeof(float));
     if (frame_count == 0) return;
@@ -494,6 +849,37 @@ void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count)
             // Reset EQ states on buffer swap
             for (auto& eq : eq_filters_) eq.reset();
         }
+    }
+
+    // Real-time Melodyne drag audition takes exclusive clean priority while dragging (works whether paused or playing!)
+    if (audition_active_.load(std::memory_order_acquire) || aud_env_ > 1e-4f) {
+        if (stretch_out_l_.size() < frame_count) {
+            stretch_out_l_.resize(frame_count);
+            stretch_out_r_.resize(frame_count);
+        }
+        render_note_audition_on_audio_thread(stretch_out_l_.data(), stretch_out_r_.data(), frame_count);
+
+        const float mg     = std::clamp(master_gain_.load(std::memory_order_relaxed), 0.0f, 2.0f);
+        const bool  lim_on = limiter_enabled_.load(std::memory_order_relaxed);
+        float pk_l = 0.0f, pk_r = 0.0f;
+        for (uint32_t i = 0; i < frame_count; ++i) {
+            float l = stretch_out_l_[i] * mg;
+            float r = stretch_out_r_[i] * mg;
+            if (lim_on) {
+                l = soft_limit_sample(l);
+                r = soft_limit_sample(r);
+            } else {
+                l = std::clamp(l, -1.0f, 1.0f);
+                r = std::clamp(r, -1.0f, 1.0f);
+            }
+            out_interleaved_lr[i * 2 + 0] = l;
+            out_interleaved_lr[i * 2 + 1] = r;
+            pk_l = std::max(pk_l, std::abs(l));
+            pk_r = std::max(pk_r, std::abs(r));
+        }
+        master_meter_l_.store(std::max(pk_l, master_meter_l_.load(std::memory_order_relaxed) * 0.80f), std::memory_order_relaxed);
+        master_meter_r_.store(std::max(pk_r, master_meter_r_.load(std::memory_order_relaxed) * 0.80f), std::memory_order_relaxed);
+        return;
     }
 
     // Handle seek reset
