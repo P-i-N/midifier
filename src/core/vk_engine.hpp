@@ -32,6 +32,8 @@ public:
 
     // Allocate and execute a computation graph strictly on this backend (pure Vulkan by default).
     void compute(ggml_cgraph* graph) const;
+    // Execute a graph that was already allocated via an external `ggml_gallocr_t` (avoids vkAllocateMemory churn!).
+    void compute_allocated(ggml_cgraph* graph) const;
 
 private:
     ggml_backend_t backend_      = nullptr;
@@ -50,7 +52,13 @@ public:
     GgufWeightStore& operator=(const GgufWeightStore&) = delete;
 
     // Load GGUF metadata & tensor descriptors into host RAM, and optionally upload weights to backend VRAM.
-    void load(const std::filesystem::path& path, const VulkanEngine* engine_for_upload = nullptr, int extra_tensors = 128);
+    // If `promote_quant_to_f16_prefix` is non-empty and uploading to Vulkan, 2D quantized weights matching
+    // that prefix are promoted to F16 in VRAM to unlock RDNA3/Vulkan FP16 cooperative-matrix tensor cores!
+    void load(
+        const std::filesystem::path& path,
+        const VulkanEngine*          engine_for_upload          = nullptr,
+        int                          extra_tensors              = 128,
+        const std::string&           promote_quant_to_f16_prefix = {});
 
     bool        has_key(const std::string& key) const;
     uint32_t    get_u32(const std::string& key, uint32_t fallback = 0) const;
@@ -63,6 +71,9 @@ public:
 
     // Read any tensor from the GGUF file converted to host float32 (useful for embedded DSP filterbanks).
     std::vector<float> read_tensor_f32(const std::string& name) const;
+
+    // Releases raw host GGUF bytes after VRAM upload & host DSP extraction (frees 400 MB - 1.1 GB RAM!).
+    void release_host_file_bytes();
 
     // Register & upload a derived F32 constant tensor into a dedicated auxiliary device buffer.
     ggml_tensor* add_constant_f32(

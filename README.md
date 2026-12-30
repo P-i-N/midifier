@@ -39,7 +39,7 @@ Built in pure C++20 (`ggml-vulkan`, SDL3, Dear ImGui, Signalsmith Stretch) — f
 
 ### Requirements
 - C++20 compiler, CMake 3.22+, and Vulkan drivers (AMD RADV, NVIDIA, Intel, or MoltenVK)
-- Python 3.10+ (one-time offline step to download/convert `.gguf` weights)
+- Python 3.10+ with `numpy` (one-time offline step to download & convert `.gguf` weights — no PyTorch needed)
 - Optional: `yt-dlp` + `ffmpeg` on `PATH` (or `~/.local/bin`) to enable **YouTube Download**
 
 ### Build & Run
@@ -47,10 +47,9 @@ Built in pure C++20 (`ggml-vulkan`, SDL3, Dear ImGui, Signalsmith Stretch) — f
 # 1. Vendor C++ dependencies (ggml, SDL3, Dear ImGui, Signalsmith, miniaudio, pocketfft)
 ./scripts/setup_third_party.sh
 
-# 2. Download & convert open-weight GGUF models into models/
-python3 -m venv python/.venv
-python/.venv/bin/pip install torch numpy huggingface_hub
-python/.venv/bin/python python/scripts/prepare_models.py --output models
+# 2. Download & convert open-weight GGUF models into models/ (NumPy only — no PyTorch required!)
+python3 scripts/download_models.py --clean-cache
+# (or: uv run scripts/download_models.py --clean-cache)
 
 # 3. Build & test
 cmake -B build -DCMAKE_BUILD_TYPE=Release

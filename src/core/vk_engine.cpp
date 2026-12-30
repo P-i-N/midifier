@@ -66,6 +66,13 @@ void VulkanEngine::compute(ggml_cgraph* graph) const {
     }
 }
 
+void VulkanEngine::compute_allocated(ggml_cgraph* graph) const {
+    const ggml_status st = ggml_backend_graph_compute(backend_, graph);
+    if (st != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("ggml_backend_graph_compute failed with status " + std::to_string(static_cast<int>(st)));
+    }
+}
+
 GgufWeightStore::~GgufWeightStore() {
     for (auto* b : aux_bufs_) {
         if (b) ggml_backend_buffer_free(b);
@@ -78,7 +85,11 @@ GgufWeightStore::~GgufWeightStore() {
     if (gguf_) gguf_free(gguf_);
 }
 
-void GgufWeightStore::load(const std::filesystem::path& path, const VulkanEngine* engine_for_upload, int extra_tensors) {
+void GgufWeightStore::load(
+    const std::filesystem::path& path,
+    const VulkanEngine*          engine_for_upload,
+    int                          extra_tensors,
+    const std::string&           promote_quant_to_f16_prefix) {
     path_ = path;
     std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) {
@@ -114,28 +125,49 @@ void GgufWeightStore::load(const std::filesystem::path& path, const VulkanEngine
     ggml_context* upload_ctx = ggml_init(promoted_ip);
     aux_ctxs_.push_back(upload_ctx);
 
+    enum class UploadCast : int { None = 0, F16ToF32 = 1, QuantToF16 = 2 };
     struct UploadPlan {
         std::string  name;
         ggml_tensor* meta_t   = nullptr;
         ggml_tensor* device_t = nullptr;
         size_t       file_off = 0;
-        bool         cast_f16_to_f32 = false;
+        UploadCast   cast     = UploadCast::None;
     };
     std::vector<UploadPlan> plans;
     plans.reserve(static_cast<size_t>(n_tensors));
     const size_t data_base = gguf_get_data_offset(gguf_);
+    const bool allow_q2f16 = (engine_for_upload != nullptr && engine_for_upload->is_vulkan() &&
+                              !promote_quant_to_f16_prefix.empty());
+
+    auto ends_with = [](const std::string& s, const char* suf) {
+        const size_t sl = std::strlen(suf);
+        return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+    };
 
     for (int64_t i = 0; i < n_tensors; ++i) {
         const char* tname  = gguf_get_tensor_name(gguf_, i);
         ggml_tensor* mt    = ggml_get_tensor(weights_ctx_, tname);
         if (!mt) continue;
+        const std::string sname(tname);
         const int nd       = ggml_n_dims(mt);
-        const bool promote = (mt->type == GGML_TYPE_F16 && nd >= 3);
-        const ggml_type dt = promote ? GGML_TYPE_F32 : mt->type;
+        // Keep 4D FlashAttention bias masks (`.bias` / `.ab`) in native F16 so ggml_flash_attn_ext needs zero F32->F16 casts!
+        const bool is_fa_mask = ends_with(sname, ".bias") || ends_with(sname, ".ab");
+        const bool promote_3d = (mt->type == GGML_TYPE_F16 && nd >= 3 && !is_fa_mask);
+        const bool promote_q  = allow_q2f16 && (nd == 2) && ggml_is_quantized(mt->type) &&
+                                sname.rfind(promote_quant_to_f16_prefix, 0) == 0;
+        UploadCast ucast = UploadCast::None;
+        ggml_type  dt    = mt->type;
+        if (promote_3d) {
+            dt    = GGML_TYPE_F32;
+            ucast = UploadCast::F16ToF32;
+        } else if (promote_q) {
+            dt    = GGML_TYPE_F16;
+            ucast = UploadCast::QuantToF16;
+        }
         ggml_tensor* dev_t = ggml_new_tensor(upload_ctx, dt, nd, mt->ne);
         ggml_set_name(dev_t, tname);
         tensors_[tname] = dev_t;
-        plans.push_back({tname, mt, dev_t, data_base + gguf_get_tensor_offset(gguf_, i), promote});
+        plans.push_back({sname, mt, dev_t, data_base + gguf_get_tensor_offset(gguf_, i), ucast});
     }
 
     if (engine_for_upload && !plans.empty()) {
@@ -145,21 +177,38 @@ void GgufWeightStore::load(const std::filesystem::path& path, const VulkanEngine
         }
         ggml_backend_buffer_set_usage(weights_buf_, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
 
+        std::vector<float>       tmp_f32;
+        std::vector<ggml_fp16_t> tmp_f16;
         for (const auto& pl : plans) {
             const size_t raw_bytes = ggml_nbytes(pl.meta_t);
             if (pl.file_off + raw_bytes > file_bytes_.size()) {
                 throw std::runtime_error("Truncated tensor payload in GGUF: " + pl.name);
             }
-            if (!pl.cast_f16_to_f32) {
+            if (pl.cast == UploadCast::None) {
                 ggml_backend_tensor_set(pl.device_t, file_bytes_.data() + pl.file_off, 0, raw_bytes);
-            } else {
+            } else if (pl.cast == UploadCast::F16ToF32) {
                 const int64_t elems = ggml_nelements(pl.meta_t);
-                std::vector<float> tmp(static_cast<size_t>(elems));
-                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(file_bytes_.data() + pl.file_off), tmp.data(), elems);
-                ggml_backend_tensor_set(pl.device_t, tmp.data(), 0, tmp.size() * sizeof(float));
+                tmp_f32.resize(static_cast<size_t>(elems));
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(file_bytes_.data() + pl.file_off), tmp_f32.data(), elems);
+                ggml_backend_tensor_set(pl.device_t, tmp_f32.data(), 0, tmp_f32.size() * sizeof(float));
+            } else if (pl.cast == UploadCast::QuantToF16) {
+                const int64_t elems = ggml_nelements(pl.meta_t);
+                const auto* traits  = ggml_get_type_traits(pl.meta_t->type);
+                if (!traits || !traits->to_float) {
+                    throw std::runtime_error("Unsupported dequantization type for F16 promotion: " + pl.name);
+                }
+                tmp_f32.resize(static_cast<size_t>(elems));
+                tmp_f16.resize(static_cast<size_t>(elems));
+                traits->to_float(file_bytes_.data() + pl.file_off, tmp_f32.data(), elems);
+                ggml_fp32_to_fp16_row(tmp_f32.data(), tmp_f16.data(), elems);
+                ggml_backend_tensor_set(pl.device_t, tmp_f16.data(), 0, tmp_f16.size() * sizeof(ggml_fp16_t));
             }
         }
     }
+}
+
+void GgufWeightStore::release_host_file_bytes() {
+    std::vector<uint8_t>().swap(file_bytes_);
 }
 
 bool GgufWeightStore::has_key(const std::string& key) const {

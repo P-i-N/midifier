@@ -105,6 +105,7 @@ MelBandRoFormerSeparator::MelBandRoFormerSeparator(
         throw std::runtime_error("Corrupted Mel-Band RoFormer band index tables in GGUF.");
     }
 
+    weights_.release_host_file_bytes();
     work_allocr_ = ggml_gallocr_new(engine_.buffer_type());
     if (!work_allocr_) {
         throw std::runtime_error("Failed creating ggml_gallocr for MelBandRoFormerSeparator.");
@@ -186,50 +187,60 @@ StereoBuffer MelBandRoFormerSeparator::separate_vocals_window(
     const bool    use_f16kv = engine_.is_vulkan();
 
     auto run_transformer = [&](ggml_tensor* cur, ggml_tensor* pos, const std::string& pfx) -> ggml_tensor* {
-        const int64_t L = cur->ne[1];
-        const int64_t B = cur->ne[2];
+        const int64_t L  = cur->ne[1];
+        const int64_t B  = cur->ne[2];
+        const int64_t N2 = L * B;
+        auto mm_act = [&](ggml_tensor* t, ggml_tensor* w) {
+            return (use_f16kv && w->type == GGML_TYPE_F16) ? ggml_cast(ctx, t, GGML_TYPE_F16) : t;
+        };
 
-        // Attention
-        ggml_tensor* nx  = rms_norm_scaled(ctx, cur, weights_.tensor(pfx + ".attn_norm")); // [384, L, B]
-        ggml_tensor* qkv = ggml_mul_mat(ctx, weights_.tensor(pfx + ".qkv.w"), nx);          // [1536, L, B]
+        // 2D F16 WMMA Attention + zero-copy Q/K/V views + fused ROPE_PERMUTE_CPY!
+        ggml_tensor* cur_2d = ggml_reshape_2d(ctx, cur, dim_, N2);
+        ggml_tensor* nx_2d  = rms_norm_scaled(ctx, cur_2d, weights_.tensor(pfx + ".attn_norm")); // [384, L*B]
+        ggml_tensor* w_qkv  = weights_.tensor(pfx + ".qkv.w");
+        ggml_tensor* nx_mm  = mm_act(nx_2d, w_qkv);
+        ggml_tensor* qkv_2d = ggml_mul_mat(ctx, w_qkv, nx_mm); // [1536, L*B]
 
-        ggml_tensor* q = ggml_cont(ctx, ggml_view_3d(ctx, qkv, inner_dim, L, B, qkv->nb[1], qkv->nb[2], 0));
-        ggml_tensor* k = ggml_cont(ctx, ggml_view_3d(ctx, qkv, inner_dim, L, B, qkv->nb[1], qkv->nb[2], static_cast<size_t>(inner_dim) * sizeof(float)));
-        ggml_tensor* v = ggml_cont(ctx, ggml_view_3d(ctx, qkv, inner_dim, L, B, qkv->nb[1], qkv->nb[2], static_cast<size_t>(2 * inner_dim) * sizeof(float)));
+        const size_t hd_b   = static_cast<size_t>(dim_head_) * sizeof(float);
+        const size_t ib     = static_cast<size_t>(inner_dim) * sizeof(float);
+        const size_t rb     = qkv_2d->nb[1];
+        const size_t bb     = rb * static_cast<size_t>(L);
+        ggml_tensor* q_v    = ggml_view_4d(ctx, qkv_2d, dim_head_, heads_, L, B, hd_b, rb, bb, 0);
+        ggml_tensor* k_v    = ggml_view_4d(ctx, qkv_2d, dim_head_, heads_, L, B, hd_b, rb, bb, ib);
+        ggml_tensor* v_v    = ggml_view_4d(ctx, qkv_2d, dim_head_, heads_, L, B, hd_b, rb, bb, 2 * ib);
 
-        // Reshape [512, L, B] -> [64, 8, L, B] for native Vulkan interleaved RoPE!
-        q = ggml_reshape_4d(ctx, q, dim_head_, heads_, L, B);
-        k = ggml_reshape_4d(ctx, k, dim_head_, heads_, L, B);
-        v = ggml_reshape_4d(ctx, v, dim_head_, heads_, L, B);
+        ggml_tensor* q_r = ggml_rope_ext(ctx, q_v, pos, nullptr, dim_head_, /*mode=*/0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        ggml_tensor* k_r = ggml_rope_ext(ctx, k_v, pos, nullptr, dim_head_, /*mode=*/0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
 
-        q = ggml_rope_ext(ctx, q, pos, nullptr, dim_head_, /*mode=*/0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        k = ggml_rope_ext(ctx, k, pos, nullptr, dim_head_, /*mode=*/0, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        ggml_tensor* q_fa = use_f16kv ? ggml_permute(ctx, q_r, 0, 2, 1, 3)
+                                      : ggml_cont(ctx, ggml_permute(ctx, q_r, 0, 2, 1, 3));
+        ggml_tensor* k_fa = use_f16kv ? ggml_cpy(ctx, ggml_permute(ctx, k_r, 0, 2, 1, 3),
+                                                 ggml_new_tensor_4d(ctx, GGML_TYPE_F16, dim_head_, L, heads_, B))
+                                      : ggml_cont(ctx, ggml_permute(ctx, k_r, 0, 2, 1, 3));
+        ggml_tensor* v_fa = use_f16kv ? ggml_cast(ctx, ggml_permute(ctx, v_v, 0, 2, 1, 3), GGML_TYPE_F16)
+                                      : ggml_cont(ctx, ggml_permute(ctx, v_v, 0, 2, 1, 3));
+        ggml_tensor* att  = ggml_flash_attn_ext(ctx, q_fa, k_fa, v_fa, nullptr, attn_scl, 0.0f, 0.0f); // [64, 8, L, B]
 
-        // Permute [64, 8, L, B] -> [64, L, 8, B] for ggml_flash_attn_ext -> output [64, 8, L, B]
-        ggml_tensor* q_fa = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
-        ggml_tensor* k_fa = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
-        ggml_tensor* v_fa = ggml_cont(ctx, ggml_permute(ctx, v, 0, 2, 1, 3));
-        if (use_f16kv) {
-            k_fa = ggml_cast(ctx, k_fa, GGML_TYPE_F16);
-            v_fa = ggml_cast(ctx, v_fa, GGML_TYPE_F16);
-        }
-        ggml_tensor* att = ggml_flash_attn_ext(ctx, q_fa, k_fa, v_fa, nullptr, attn_scl, 0.0f, 0.0f); // [64, 8, L, B]
-
-        // Head gating: sigmoid(to_gates(nx)) [8, L, B] -> [1, 8, L, B]
-        ggml_tensor* gates = ggml_sigmoid(ctx, linear_op(ctx, nx, weights_.tensor(pfx + ".gates.w"), weights_.tensor(pfx + ".gates.b")));
+        // Head gating: Mode 1 MUL_MAT_BIAS F16xF16!
+        ggml_tensor* w_g   = weights_.tensor(pfx + ".gates.w");
+        ggml_tensor* gates = ggml_sigmoid(ctx, linear_op(ctx, (w_g->type == w_qkv->type) ? nx_mm : mm_act(nx_2d, w_g),
+                                                         w_g, weights_.tensor(pfx + ".gates.b")));
         att = ggml_mul(ctx, att, ggml_reshape_4d(ctx, gates, 1, heads_, L, B));
-        att = ggml_reshape_3d(ctx, att, inner_dim, L, B);
-        cur = ggml_add(ctx, cur, ggml_mul_mat(ctx, weights_.tensor(pfx + ".out.w"), att));
+        ggml_tensor* att_2d = ggml_reshape_2d(ctx, att, inner_dim, N2);
+        ggml_tensor* w_out  = weights_.tensor(pfx + ".out.w");
+        cur_2d = ggml_add(ctx, cur_2d, ggml_mul_mat(ctx, w_out, mm_act(att_2d, w_out)));
 
-        // FeedForward: RMSNorm -> Linear(384->1536) -> GELU -> Linear(1536->384) + residual
-        ggml_tensor* ffx = rms_norm_scaled(ctx, cur, weights_.tensor(pfx + ".ff_norm"));
-        ggml_tensor* h   = linear_op(ctx, ffx, weights_.tensor(pfx + ".ff_up.w"), weights_.tensor(pfx + ".ff_up.b"));
-        h = ggml_gelu_erf(ctx, h);
-        h = linear_op(ctx, h, weights_.tensor(pfx + ".ff_dn.w"), weights_.tensor(pfx + ".ff_dn.b"));
-        cur = ggml_add(ctx, cur, h);
-
-        // Transformer output RMSNorm
-        return rms_norm_scaled(ctx, cur, weights_.tensor(pfx + ".out_norm"));
+        // FeedForward: Mode 2 MUL_MAT_BIAS_GELU_F16 + Mode 3 MUL_MAT_BIAS_RES!
+        ggml_tensor* ffx_2d = rms_norm_scaled(ctx, cur_2d, weights_.tensor(pfx + ".ff_norm"));
+        ggml_tensor* w_up   = weights_.tensor(pfx + ".ff_up.w");
+        ggml_tensor* w_dn   = weights_.tensor(pfx + ".ff_dn.w");
+        ggml_tensor* h      = ggml_gelu_erf(ctx, linear_op(ctx, mm_act(ffx_2d, w_up), w_up, weights_.tensor(pfx + ".ff_up.b")));
+        if (use_f16kv && w_dn->type == GGML_TYPE_F16) {
+            h = ggml_cast(ctx, h, GGML_TYPE_F16);
+        }
+        cur_2d = ggml_add(ctx, linear_op(ctx, h, w_dn, weights_.tensor(pfx + ".ff_dn.b")), cur_2d);
+        cur_2d = rms_norm_scaled(ctx, cur_2d, weights_.tensor(pfx + ".out_norm"));
+        return ggml_reshape_3d(ctx, cur_2d, dim_, L, B);
     };
 
     // 3c. 6 Axial Time + Freq Transformer layers
@@ -377,12 +388,45 @@ std::array<StereoBuffer, kNumStems> MelBandRoFormerSeparator::separate(
     StereoBuffer vocals;
     vocals.sample_rate = sample_rate_;
 
+    constexpr uint16_t kRfEmitMask =
+        (1u << static_cast<int>(StemKind::Vocals)) |
+        (1u << static_cast<int>(StemKind::Keys));
+
     if (n_in <= chunk_samples_) {
+        const double dur_s = static_cast<double>(n_in) / static_cast<double>(sample_rate_);
+        if (ctl.on_stem_window) {
+            LiveStemWindowEvent pre;
+            pre.active_start_sec = 0.0;
+            pre.active_end_sec   = dur_s;
+            pre.sample_rate      = sample_rate_;
+            pre.start_frame      = 0;
+            pre.total_frames     = static_cast<size_t>(n_in);
+            ctl.on_stem_window(pre);
+        }
         if (ctl.on_update) {
             ctl.on_update(0.15f, "Separating Karaoke Vocals (Mel-Band RoFormer)",
                           "Running 60-band axial RoFormer window 1 / 1 on Vulkan...", false);
         }
         vocals = separate_vocals_window(src.left.data(), src.right.data(), n_in);
+        if (ctl.on_stem_window) {
+            LiveStemWindowEvent ev;
+            ev.t_start_sec  = 0.0;
+            ev.t_end_sec    = dur_s;
+            ev.sample_rate  = sample_rate_;
+            ev.start_frame  = 0;
+            ev.total_frames = static_cast<size_t>(n_in);
+            ev.stem_mask    = kRfEmitMask;
+            ev.window_stems[static_cast<size_t>(StemKind::Vocals)] = vocals;
+            auto& inst_w = ev.window_stems[static_cast<size_t>(StemKind::Keys)];
+            inst_w.sample_rate = sample_rate_;
+            inst_w.left.resize(static_cast<size_t>(n_in));
+            inst_w.right.resize(static_cast<size_t>(n_in));
+            for (int i = 0; i < n_in; ++i) {
+                inst_w.left[static_cast<size_t>(i)]  = src.left[static_cast<size_t>(i)] - vocals.left[static_cast<size_t>(i)];
+                inst_w.right[static_cast<size_t>(i)] = src.right[static_cast<size_t>(i)] - vocals.right[static_cast<size_t>(i)];
+            }
+            ctl.on_stem_window(ev);
+        }
     } else {
         const float olap         = std::clamp(ctl.separation_overlap, 0.15f, 0.50f);
         const int   olap_samples = std::clamp(static_cast<int>(std::lround(olap * static_cast<float>(chunk_samples_))), 1, chunk_samples_ / 2);
@@ -415,6 +459,15 @@ std::array<StereoBuffer, kNumStems> MelBandRoFormerSeparator::separate(
             const double t_start = static_cast<double>(s) / static_cast<double>(sample_rate_);
             const double t_end   = static_cast<double>(s + len) / static_cast<double>(sample_rate_);
 
+            if (ctl.on_stem_window) {
+                LiveStemWindowEvent pre;
+                pre.active_start_sec = t_start;
+                pre.active_end_sec   = t_end;
+                pre.sample_rate      = sample_rate_;
+                pre.start_frame      = static_cast<size_t>(s);
+                pre.total_frames     = static_cast<size_t>(n_in);
+                ctl.on_stem_window(pre);
+            }
             if (ctl.on_update) {
                 char hdr[112], det[128];
                 std::snprintf(hdr, sizeof(hdr), "Mel-Band RoFormer Vocals — Window %d / %d", wi + 1, n_wins);
@@ -439,6 +492,34 @@ std::array<StereoBuffer, kNumStems> MelBandRoFormerSeparator::separate(
                 for (int i = 0; i < len; ++i) {
                     norm_w[static_cast<size_t>(s + i)] += win_w[static_cast<size_t>(i)];
                 }
+            }
+
+            if (ctl.on_stem_window && len > 0) {
+                LiveStemWindowEvent ev;
+                ev.t_start_sec  = t_start;
+                ev.t_end_sec    = t_end;
+                ev.sample_rate  = sample_rate_;
+                ev.start_frame  = static_cast<size_t>(s);
+                ev.total_frames = static_cast<size_t>(n_in);
+                ev.stem_mask    = kRfEmitMask;
+                auto& vox_w = ev.window_stems[static_cast<size_t>(StemKind::Vocals)];
+                auto& ins_w = ev.window_stems[static_cast<size_t>(StemKind::Keys)];
+                vox_w.sample_rate = sample_rate_;
+                ins_w.sample_rate = sample_rate_;
+                vox_w.left.resize(static_cast<size_t>(len));
+                vox_w.right.resize(static_cast<size_t>(len));
+                ins_w.left.resize(static_cast<size_t>(len));
+                ins_w.right.resize(static_cast<size_t>(len));
+                for (int i = 0; i < len; ++i) {
+                    const float inv = 1.0f / std::max(1e-8f, norm_w[static_cast<size_t>(s + i)]);
+                    const float vl  = acc_l[static_cast<size_t>(s + i)] * inv;
+                    const float vr  = acc_r[static_cast<size_t>(s + i)] * inv;
+                    vox_w.left[static_cast<size_t>(i)]  = vl;
+                    vox_w.right[static_cast<size_t>(i)] = vr;
+                    ins_w.left[static_cast<size_t>(i)]  = src.left[static_cast<size_t>(s + i)] - vl;
+                    ins_w.right[static_cast<size_t>(i)] = src.right[static_cast<size_t>(s + i)] - vr;
+                }
+                ctl.on_stem_window(ev);
             }
 
             if (ctl.gpu_yield_ms > 0) {

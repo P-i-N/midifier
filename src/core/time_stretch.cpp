@@ -61,55 +61,66 @@ std::vector<std::vector<float>> warp_multichannel_internal(
     const int in_lat  = stretch.inputLatency();
     const int out_lat = stretch.outputLatency();
 
-    // Build padded planar input buffers:
-    //   [0 .. n_in - 1] = original audio
-    //   [n_in .. n_in + in_lat + 2048] = silence tail so latency flush never reads out-of-bounds
-    const size_t pad_tail = static_cast<size_t>(in_lat + 4096);
-    std::vector<std::vector<float>> padded_in(static_cast<size_t>(n_ch), std::vector<float>(n_in + pad_tail, 0.0f));
-    for (int c = 0; c < n_ch; ++c) {
-        std::copy_n(in_channels[static_cast<size_t>(c)], n_in, padded_in[static_cast<size_t>(c)].data());
+    // Stream directly from `in_channels` without allocating a 500 MB - 1 GB padded copy of the entire song!
+    // Only allocate a tiny scratch tail buffer when a block extends past `n_in`.
+    const size_t padded_total = n_in + static_cast<size_t>(in_lat + 4096);
+    std::vector<std::vector<float>> tail_scratch(static_cast<size_t>(n_ch));
+    auto bind_in_slice = [&](size_t start, int len, std::vector<const float*>& ptrs) {
+        if (start + static_cast<size_t>(len) <= n_in) {
+            for (int c = 0; c < n_ch; ++c) ptrs[static_cast<size_t>(c)] = in_channels[static_cast<size_t>(c)] + start;
+        } else {
+            const size_t ulen  = static_cast<size_t>(std::max(1, len));
+            const size_t avail = (start < n_in) ? std::min(ulen, n_in - start) : 0;
+            for (int c = 0; c < n_ch; ++c) {
+                auto& buf = tail_scratch[static_cast<size_t>(c)];
+                if (buf.size() < ulen) buf.resize(ulen);
+                if (avail > 0) std::memcpy(buf.data(), in_channels[static_cast<size_t>(c)] + start, avail * sizeof(float));
+                if (ulen > avail) std::memset(buf.data() + avail, 0, (ulen - avail) * sizeof(float));
+                ptrs[static_cast<size_t>(c)] = buf.data();
+            }
+        }
+    };
+
+    const double init_in_dt = map.out_to_in(0.1) - map.out_to_in(0.0);
+    const double init_rate  = std::clamp(init_in_dt / 0.1, 0.25, 4.0);
+
+    std::vector<const float*> blk_in_ptrs(static_cast<size_t>(n_ch));
+    if (in_lat > 0) {
+        bind_in_slice(0, in_lat, blk_in_ptrs);
+        stretch.seek(PlanarView{blk_in_ptrs}, in_lat, init_rate);
     }
 
-    // Initial playback rate at t=0
-    const double init_in_dt  = map.out_to_in(0.1) - map.out_to_in(0.0);
-    const double init_rate   = std::clamp(init_in_dt / 0.1, 0.25, 4.0);
-
-    // Per SignalsmithStretch docs: feed the first `in_lat` samples via seek() so processing time starts at sample 0.
-    {
-        std::vector<const float*> seek_ptrs(static_cast<size_t>(n_ch));
-        for (int c = 0; c < n_ch; ++c) seek_ptrs[static_cast<size_t>(c)] = padded_in[static_cast<size_t>(c)].data();
-        stretch.seek(PlanarView{seek_ptrs}, in_lat, init_rate);
-    }
-
-    // Total output samples we need to pull = out_lat (pre-roll to discard) + n_out
-    // We feed remaining input from `in_cursor = in_lat` upward in chunks of `kOutBlock` output frames.
     constexpr int kOutBlock = 512;
     std::vector<std::vector<float>> tmp_out(static_cast<size_t>(n_ch), std::vector<float>(kOutBlock, 0.0f));
     std::vector<float*> tmp_out_ptrs(static_cast<size_t>(n_ch));
-    std::vector<const float*> blk_in_ptrs(static_cast<size_t>(n_ch));
     for (int c = 0; c < n_ch; ++c) tmp_out_ptrs[static_cast<size_t>(c)] = tmp_out[static_cast<size_t>(c)].data();
 
-    size_t in_cursor      = static_cast<size_t>(in_lat);
-    size_t raw_out_cursor = 0;
+    size_t in_cursor               = static_cast<size_t>(in_lat);
+    size_t raw_out_cursor          = 0;
     const size_t total_process_out = n_out;
-    const double inv_sr   = 1.0 / static_cast<double>(sample_rate);
+    const double inv_sr            = 1.0 / static_cast<double>(sample_rate);
 
+    // Channel-major memcpy output (replaces sample-major scatter across 24 channels!)
     auto append_output = [&](int count) {
-        for (int i = 0; i < count; ++i) {
-            const size_t global_idx = raw_out_cursor + static_cast<size_t>(i);
-            if (global_idx >= static_cast<size_t>(out_lat)) {
-                const size_t dst_idx = global_idx - static_cast<size_t>(out_lat);
-                if (dst_idx < n_out) {
-                    for (int c = 0; c < n_ch; ++c) {
-                        out_channels[static_cast<size_t>(c)][dst_idx] = tmp_out[static_cast<size_t>(c)][static_cast<size_t>(i)];
-                    }
+        const size_t ucount = static_cast<size_t>(count);
+        const size_t g0     = raw_out_cursor;
+        const size_t g1     = g0 + ucount;
+        const size_t lat    = static_cast<size_t>(out_lat);
+        if (g1 > lat) {
+            const size_t src_off = (g0 < lat) ? (lat - g0) : 0;
+            const size_t dst_off = (g0 < lat) ? 0 : (g0 - lat);
+            if (dst_off < n_out) {
+                const size_t copy_n = std::min(ucount - src_off, n_out - dst_off);
+                for (int c = 0; c < n_ch; ++c) {
+                    std::memcpy(out_channels[static_cast<size_t>(c)].data() + dst_off,
+                                tmp_out[static_cast<size_t>(c)].data() + src_off,
+                                copy_n * sizeof(float));
                 }
             }
         }
-        raw_out_cursor += static_cast<size_t>(count);
+        raw_out_cursor = g1;
     };
 
-    // Stream through target timeline [0, n_out), feeding the exact warped input span for each 512-sample output block.
     size_t out_produced = 0;
     while (out_produced < total_process_out) {
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -119,13 +130,11 @@ std::vector<std::vector<float>> warp_multichannel_internal(
         const double next_out_sec = static_cast<double>(out_produced + static_cast<size_t>(blk_out)) * inv_sr;
         const double target_in_sample = map.out_to_in(next_out_sec) * static_cast<double>(sample_rate) + static_cast<double>(in_lat);
 
-        const size_t desired_in_end = std::min(padded_in[0].size(),
+        const size_t desired_in_end = std::min(padded_total,
             static_cast<size_t>(std::max<int64_t>(static_cast<int64_t>(in_cursor), std::llround(target_in_sample))));
         const int blk_in = static_cast<int>(desired_in_end - in_cursor);
 
-        for (int c = 0; c < n_ch; ++c) {
-            blk_in_ptrs[static_cast<size_t>(c)] = padded_in[static_cast<size_t>(c)].data() + in_cursor;
-        }
+        bind_in_slice(in_cursor, blk_in, blk_in_ptrs);
         MutablePlanarView out_view{tmp_out_ptrs};
         stretch.process(PlanarView{blk_in_ptrs}, blk_in, out_view, blk_out);
 
@@ -260,6 +269,19 @@ TimeWarpMap build_tempo_warp_map(
 
     map.out_duration_sec = map.anchors.back().out_sec;
     return map;
+}
+
+float compute_stereo_rms_db(const StereoBuffer& buf) {
+    if (buf.empty()) return -120.0f;
+    const size_t n = buf.num_frames();
+    double sum_sq  = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double l = buf.left[i];
+        const double r = (i < buf.right.size()) ? buf.right[i] : l;
+        sum_sq += l * l + r * r;
+    }
+    const double rms = std::sqrt(sum_sq / static_cast<double>(std::max<size_t>(1, 2 * n)));
+    return (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -120.0f;
 }
 
 BeatGrid build_straightened_beat_grid(
@@ -404,16 +426,36 @@ StereoBuffer pitch_time_process_stereo(
     const int in_lat  = stretch.inputLatency();
     const int out_lat = stretch.outputLatency();
 
-    const size_t pad_tail = static_cast<size_t>(in_lat + 4096);
-    std::vector<float> pad_l(n_in + pad_tail, 0.0f);
-    std::vector<float> pad_r(n_in + pad_tail, 0.0f);
-    std::copy_n(src.left.data(), n_in, pad_l.data());
-    if (src.right.size() == n_in) std::copy_n(src.right.data(), n_in, pad_r.data());
-    else std::copy_n(src.left.data(), n_in, pad_r.data());
+    const size_t padded_total = n_in + static_cast<size_t>(in_lat + 4096);
+    const float* src_l_ptr    = src.left.data();
+    const float* src_r_ptr    = (src.right.size() == n_in) ? src.right.data() : src.left.data();
+    std::vector<float> tail_l, tail_r;
+    std::vector<const float*> in_ptrs(2);
 
-    {
-        std::vector<const float*> sp = {pad_l.data(), pad_r.data()};
-        stretch.seek(PlanarView{sp}, in_lat, static_cast<double>(speed));
+    auto bind_stereo_slice = [&](size_t start, int len) {
+        if (start + static_cast<size_t>(len) <= n_in) {
+            in_ptrs[0] = src_l_ptr + start;
+            in_ptrs[1] = src_r_ptr + start;
+        } else {
+            const size_t ulen  = static_cast<size_t>(std::max(1, len));
+            const size_t avail = (start < n_in) ? std::min(ulen, n_in - start) : 0;
+            if (tail_l.size() < ulen) { tail_l.resize(ulen); tail_r.resize(ulen); }
+            if (avail > 0) {
+                std::memcpy(tail_l.data(), src_l_ptr + start, avail * sizeof(float));
+                std::memcpy(tail_r.data(), src_r_ptr + start, avail * sizeof(float));
+            }
+            if (ulen > avail) {
+                std::memset(tail_l.data() + avail, 0, (ulen - avail) * sizeof(float));
+                std::memset(tail_r.data() + avail, 0, (ulen - avail) * sizeof(float));
+            }
+            in_ptrs[0] = tail_l.data();
+            in_ptrs[1] = tail_r.data();
+        }
+    };
+
+    if (in_lat > 0) {
+        bind_stereo_slice(0, in_lat);
+        stretch.seek(PlanarView{in_ptrs}, in_lat, static_cast<double>(speed));
     }
 
     StereoBuffer out;
@@ -430,28 +472,31 @@ StereoBuffer pitch_time_process_stereo(
     size_t raw_out_cursor = 0;
 
     auto append_out = [&](int count) {
-        for (int i = 0; i < count; ++i) {
-            const size_t gi = raw_out_cursor + static_cast<size_t>(i);
-            if (gi >= static_cast<size_t>(out_lat)) {
-                const size_t di = gi - static_cast<size_t>(out_lat);
-                if (di < n_out) {
-                    out.left[di]  = tmp_l[static_cast<size_t>(i)];
-                    out.right[di] = tmp_r[static_cast<size_t>(i)];
-                }
+        const size_t ucount = static_cast<size_t>(count);
+        const size_t g0     = raw_out_cursor;
+        const size_t g1     = g0 + ucount;
+        const size_t lat    = static_cast<size_t>(out_lat);
+        if (g1 > lat) {
+            const size_t src_off = (g0 < lat) ? (lat - g0) : 0;
+            const size_t dst_off = (g0 < lat) ? 0 : (g0 - lat);
+            if (dst_off < n_out) {
+                const size_t copy_n = std::min(ucount - src_off, n_out - dst_off);
+                std::memcpy(out.left.data() + dst_off,  tmp_l.data() + src_off, copy_n * sizeof(float));
+                std::memcpy(out.right.data() + dst_off, tmp_r.data() + src_off, copy_n * sizeof(float));
             }
         }
-        raw_out_cursor += static_cast<size_t>(count);
+        raw_out_cursor = g1;
     };
 
     size_t produced = 0;
     while (produced < n_out) {
         const int blk_out = static_cast<int>(std::min<size_t>(kOutBlock, n_out - produced));
         const double target_in = static_cast<double>(produced + static_cast<size_t>(blk_out)) * static_cast<double>(speed) + static_cast<double>(in_lat);
-        const size_t desired_in_end = std::min(pad_l.size(),
+        const size_t desired_in_end = std::min(padded_total,
             static_cast<size_t>(std::max<int64_t>(static_cast<int64_t>(in_cursor), std::llround(target_in))));
         const int blk_in = static_cast<int>(desired_in_end - in_cursor);
 
-        std::vector<const float*> in_ptrs = {pad_l.data() + in_cursor, pad_r.data() + in_cursor};
+        bind_stereo_slice(in_cursor, blk_in);
         MutablePlanarView ov{out_ptrs};
         stretch.process(PlanarView{in_ptrs}, blk_in, ov, blk_out);
 

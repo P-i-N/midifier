@@ -118,6 +118,7 @@ HTDemucsSeparator::HTDemucsSeparator(const VulkanEngine& engine, const std::file
     t_heads_         = static_cast<int>(weights_.get_u32("htdemucs.t_heads", 8));
     n_sources_       = static_cast<int>(weights_.get_u32("htdemucs.n_sources", 6));
     hann_window_     = weights_.read_tensor_f32("dsp.hann_window");
+    weights_.release_host_file_bytes();
     work_allocr_     = ggml_gallocr_new(engine_.buffer_type());
     if (!work_allocr_) {
         throw std::runtime_error("Failed creating ggml_gallocr for HTDemucsSeparator");
@@ -554,59 +555,52 @@ std::array<StereoBuffer, 6> HTDemucsSeparator::separate_raw_window(
     const float mean_t32  = static_cast<float>(mean_t);
 
     std::array<StereoBuffer, 6> stems;
-    std::vector<std::future<void>> futs;
-    futs.reserve(6);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
     for (int s = 0; s < 6; ++s) {
-        futs.push_back(std::async(std::launch::async, [&, s]() {
-            auto make_spec_ch = [&](int ch_offset) {
-                ComplexSpectrum cs;
-                cs.n_bins   = n_bins_full;
-                cs.n_frames = n_frm_full;
-                cs.real.assign(static_cast<size_t>(n_bins_full * n_frm_full), 0.0f);
-                cs.imag.assign(static_cast<size_t>(n_bins_full * n_frm_full), 0.0f);
-                const float* p_re = out_spec.data() + static_cast<size_t>((s * 4 + ch_offset) * plane);
-                const float* p_im = out_spec.data() + static_cast<size_t>((s * 4 + ch_offset + 1) * plane);
-                for (int f = 0; f < Fq; ++f) {
-                    const size_t sr = static_cast<size_t>(f * T_spec);
-                    const size_t dr = static_cast<size_t>(f * n_frm_full + 2);
-                    for (int t = 0; t < T_spec; ++t) {
-                        cs.real[dr + static_cast<size_t>(t)] = p_re[sr + static_cast<size_t>(t)] * std_f32 + mean_f32;
-                        cs.imag[dr + static_cast<size_t>(t)] = p_im[sr + static_cast<size_t>(t)] * std_f32 + mean_f32;
-                    }
+        auto make_spec_ch = [&](int ch_offset) {
+            ComplexSpectrum cs;
+            cs.n_bins   = n_bins_full;
+            cs.n_frames = n_frm_full;
+            cs.real.assign(static_cast<size_t>(n_bins_full * n_frm_full), 0.0f);
+            cs.imag.assign(static_cast<size_t>(n_bins_full * n_frm_full), 0.0f);
+            const float* p_re = out_spec.data() + static_cast<size_t>((s * 4 + ch_offset) * plane);
+            const float* p_im = out_spec.data() + static_cast<size_t>((s * 4 + ch_offset + 1) * plane);
+            for (int f = 0; f < Fq; ++f) {
+                const size_t sr = static_cast<size_t>(f * T_spec);
+                const size_t dr = static_cast<size_t>(f * n_frm_full + 2);
+                for (int t = 0; t < T_spec; ++t) {
+                    cs.real[dr + static_cast<size_t>(t)] = p_re[sr + static_cast<size_t>(t)] * std_f32 + mean_f32;
+                    cs.imag[dr + static_cast<size_t>(t)] = p_im[sr + static_cast<size_t>(t)] * std_f32 + mean_f32;
                 }
-                return cs;
-            };
-
-            const auto wav_l_full = istft_1d(make_spec_ch(0), n_fft_, hl, hann_window_, le_audio, /*normalized=*/true, /*center=*/true);
-            const auto wav_r_full = istft_1d(make_spec_ch(2), n_fft_, hl, hann_window_, le_audio, /*normalized=*/true, /*center=*/true);
-
-            auto& st       = stems[static_cast<size_t>(s)];
-            st.sample_rate = sample_rate_;
-            st.left.resize(static_cast<size_t>(copy_n));
-            st.right.resize(static_cast<size_t>(copy_n));
-            const float* tl = out_time.data() + static_cast<size_t>((s * 2 + 0) * train_len);
-            const float* tr = out_time.data() + static_cast<size_t>((s * 2 + 1) * train_len);
-            for (int i = 0; i < copy_n; ++i) {
-                st.left[static_cast<size_t>(i)] =
-                    wav_l_full[static_cast<size_t>(pad_s + i)] + (tl[i] * std_t32 + mean_t32);
-                st.right[static_cast<size_t>(i)] =
-                    wav_r_full[static_cast<size_t>(pad_s + i)] + (tr[i] * std_t32 + mean_t32);
             }
-        }));
+            return cs;
+        };
+
+        const auto wav_l_full = istft_1d(make_spec_ch(0), n_fft_, hl, hann_window_, le_audio, /*normalized=*/true, /*center=*/true);
+        const auto wav_r_full = istft_1d(make_spec_ch(2), n_fft_, hl, hann_window_, le_audio, /*normalized=*/true, /*center=*/true);
+
+        auto& st       = stems[static_cast<size_t>(s)];
+        st.sample_rate = sample_rate_;
+        st.left.resize(static_cast<size_t>(copy_n));
+        st.right.resize(static_cast<size_t>(copy_n));
+        const float* tl = out_time.data() + static_cast<size_t>((s * 2 + 0) * train_len);
+        const float* tr = out_time.data() + static_cast<size_t>((s * 2 + 1) * train_len);
+        for (int i = 0; i < copy_n; ++i) {
+            st.left[static_cast<size_t>(i)] =
+                wav_l_full[static_cast<size_t>(pad_s + i)] + (tl[i] * std_t32 + mean_t32);
+            st.right[static_cast<size_t>(i)] =
+                wav_r_full[static_cast<size_t>(pad_s + i)] + (tr[i] * std_t32 + mean_t32);
+        }
     }
-    for (auto& f : futs) f.get();
     return stems;
 }
 
 std::array<StereoBuffer, kNumStems> HTDemucsSeparator::separate(const StereoBuffer& mix, const JobControl& ctl) {
     ctl.check_cancelled();
+    // Leave unextracted stem slots `.empty()` to avoid allocating/warping/writing ~500 MB of pure zeros!
     std::array<StereoBuffer, kNumStems> result;
-    const size_t n_orig = mix.num_frames();
-    for (auto& st : result) {
-        st.sample_rate = sample_rate_;
-        st.left.assign(n_orig, 0.0f);
-        st.right.assign(n_orig, 0.0f);
-    }
     if (mix.empty()) return result;
 
     std::vector<float> in_l = mix.left;
@@ -627,8 +621,26 @@ std::array<StereoBuffer, kNumStems> HTDemucsSeparator::separate(const StereoBuff
         StemKind::Piano,          // 5: piano
     };
 
+    constexpr uint16_t kHtEmitMask =
+        (1u << static_cast<int>(StemKind::Drums))   |
+        (1u << static_cast<int>(StemKind::Bass))    |
+        (1u << static_cast<int>(StemKind::Keys))    |
+        (1u << static_cast<int>(StemKind::Vocals))  |
+        (1u << static_cast<int>(StemKind::EGuitar)) |
+        (1u << static_cast<int>(StemKind::Piano));
+
     // Fast path: clip fits inside a single 7.8s HTDemucs training segment
     if (n_in <= segment_samples_) {
+        const double dur_s = static_cast<double>(n_in) / static_cast<double>(sample_rate_);
+        if (ctl.on_stem_window) {
+            LiveStemWindowEvent pre;
+            pre.active_start_sec = 0.0;
+            pre.active_end_sec   = dur_s;
+            pre.sample_rate      = sample_rate_;
+            pre.start_frame      = 0;
+            pre.total_frames     = static_cast<size_t>(n_in);
+            ctl.on_stem_window(pre);
+        }
         if (ctl.on_update) {
             ctl.on_update(0.15f, "Separating 6 Stems on Vulkan (HTDemucs 6s)",
                           "Running hybrid time+freq transformer window 1 / 1...", false);
@@ -637,6 +649,20 @@ std::array<StereoBuffer, kNumStems> HTDemucsSeparator::separate(const StereoBuff
         for (int s = 0; s < 6; ++s) {
             const size_t dst_idx = static_cast<size_t>(kHtMap[static_cast<size_t>(s)]);
             result[dst_idx]      = raw[static_cast<size_t>(s)];
+        }
+        if (ctl.on_stem_window) {
+            LiveStemWindowEvent ev;
+            ev.t_start_sec  = 0.0;
+            ev.t_end_sec    = dur_s;
+            ev.sample_rate  = sample_rate_;
+            ev.start_frame  = 0;
+            ev.total_frames = static_cast<size_t>(n_in);
+            ev.stem_mask    = kHtEmitMask;
+            for (int s = 0; s < 6; ++s) {
+                const size_t dst_idx = static_cast<size_t>(kHtMap[static_cast<size_t>(s)]);
+                ev.window_stems[dst_idx] = result[dst_idx];
+            }
+            ctl.on_stem_window(ev);
         }
         if (ctl.on_update) {
             ctl.on_update(1.0f, "Separating 6 Stems on Vulkan (HTDemucs 6s)",
@@ -682,6 +708,15 @@ std::array<StereoBuffer, kNumStems> HTDemucsSeparator::separate(const StereoBuff
         const double t_start = static_cast<double>(s) / static_cast<double>(sample_rate_);
         const double t_end   = static_cast<double>(s + len) / static_cast<double>(sample_rate_);
 
+        if (ctl.on_stem_window) {
+            LiveStemWindowEvent pre;
+            pre.active_start_sec = t_start;
+            pre.active_end_sec   = t_end;
+            pre.sample_rate      = sample_rate_;
+            pre.start_frame      = static_cast<size_t>(s);
+            pre.total_frames     = static_cast<size_t>(n_in);
+            ctl.on_stem_window(pre);
+        }
         if (ctl.on_update) {
             char hdr[112], det[128];
             std::snprintf(hdr, sizeof(hdr), "Separating 6 Stems (HTDemucs) — Window %d / %d", wi + 1, n_wins);
@@ -709,6 +744,29 @@ std::array<StereoBuffer, kNumStems> HTDemucsSeparator::separate(const StereoBuff
             for (int i = 0; i < len; ++i) {
                 norm_w[static_cast<size_t>(s + i)] += win_w[static_cast<size_t>(i)];
             }
+        }
+
+        if (ctl.on_stem_window && len > 0) {
+            LiveStemWindowEvent ev;
+            ev.t_start_sec  = t_start;
+            ev.t_end_sec    = t_end;
+            ev.sample_rate  = sample_rate_;
+            ev.start_frame  = static_cast<size_t>(s);
+            ev.total_frames = static_cast<size_t>(n_in);
+            ev.stem_mask    = kHtEmitMask;
+            for (int k = 0; k < 6; ++k) {
+                const size_t dst_idx = static_cast<size_t>(kHtMap[static_cast<size_t>(k)]);
+                auto& sb       = ev.window_stems[dst_idx];
+                sb.sample_rate = sample_rate_;
+                sb.left.resize(static_cast<size_t>(len));
+                sb.right.resize(static_cast<size_t>(len));
+                for (int i = 0; i < len; ++i) {
+                    const float inv = 1.0f / std::max(1e-8f, norm_w[static_cast<size_t>(s + i)]);
+                    sb.left[static_cast<size_t>(i)]  = acc_l[static_cast<size_t>(k)][static_cast<size_t>(s + i)] * inv;
+                    sb.right[static_cast<size_t>(i)] = acc_r[static_cast<size_t>(k)][static_cast<size_t>(s + i)] * inv;
+                }
+            }
+            ctl.on_stem_window(ev);
         }
 
         if (ctl.gpu_yield_ms > 0) {

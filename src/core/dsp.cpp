@@ -101,25 +101,35 @@ ComplexSpectrum stft_1d(
     out.real.resize(static_cast<size_t>(n_bins * n_frames));
     out.imag.resize(static_cast<size_t>(n_bins * n_frames));
 
-    const pocketfft::shape_t shape_in{static_cast<size_t>(n_fft)};
-    const pocketfft::stride_t stride_in{sizeof(float)};
-    const pocketfft::stride_t stride_out{sizeof(std::complex<float>)};
-    const pocketfft::shape_t axes{0};
+    // Batched 2D r2c: acquires PocketFFT's plan mutex ONCE per 64-frame chunk and unlocks multi-frame SIMD!
     const float scale = normalized ? (1.0f / std::sqrt(static_cast<float>(n_fft))) : 1.0f;
+    constexpr int kBatch = 64;
+    std::vector<float>               td_batch(static_cast<size_t>(kBatch) * static_cast<size_t>(n_fft));
+    std::vector<std::complex<float>> fd_batch(static_cast<size_t>(kBatch) * static_cast<size_t>(n_bins));
+    const pocketfft::stride_t stride_in{static_cast<ptrdiff_t>(n_fft * sizeof(float)), sizeof(float)};
+    const pocketfft::stride_t stride_out{static_cast<ptrdiff_t>(n_bins * sizeof(std::complex<float>)), sizeof(std::complex<float>)};
+    const pocketfft::shape_t  axes{1};
+    const float* pad_ptr = padded.data();
+    const float* win_ptr = window.data();
 
-    std::vector<float> frame_buf(static_cast<size_t>(n_fft));
-    std::vector<std::complex<float>> fft_out(static_cast<size_t>(n_bins));
-
-    for (int t = 0; t < n_frames; ++t) {
-        const size_t start = static_cast<size_t>(t * hop_length);
-        for (int k = 0; k < n_fft; ++k) {
-            frame_buf[static_cast<size_t>(k)] = padded[start + static_cast<size_t>(k)] * window[static_cast<size_t>(k)];
+    for (int t0 = 0; t0 < n_frames; t0 += kBatch) {
+        const int blk = std::min(kBatch, n_frames - t0);
+        for (int i = 0; i < blk; ++i) {
+            const float* src = pad_ptr + static_cast<size_t>(t0 + i) * static_cast<size_t>(hop_length);
+            float*       dst = td_batch.data() + static_cast<size_t>(i) * static_cast<size_t>(n_fft);
+            for (int k = 0; k < n_fft; ++k) dst[k] = src[k] * win_ptr[k];
         }
-        pocketfft::r2c(shape_in, stride_in, stride_out, axes, pocketfft::FORWARD, frame_buf.data(), fft_out.data(), scale);
+        const pocketfft::shape_t shape_2d{static_cast<size_t>(blk), static_cast<size_t>(n_fft)};
+        pocketfft::r2c(shape_2d, stride_in, stride_out, axes, pocketfft::FORWARD,
+                       td_batch.data(), fd_batch.data(), scale, /*nthreads=*/1);
         for (int f = 0; f < n_bins; ++f) {
-            const size_t idx = static_cast<size_t>(f * n_frames + t);
-            out.real[idx] = fft_out[static_cast<size_t>(f)].real();
-            out.imag[idx] = fft_out[static_cast<size_t>(f)].imag();
+            float* dst_re = out.real.data() + static_cast<size_t>(f * n_frames + t0);
+            float* dst_im = out.imag.data() + static_cast<size_t>(f * n_frames + t0);
+            for (int i = 0; i < blk; ++i) {
+                const auto& c = fd_batch[static_cast<size_t>(i * n_bins + f)];
+                dst_re[i] = c.real();
+                dst_im[i] = c.imag();
+            }
         }
     }
     return out;
@@ -140,26 +150,39 @@ std::vector<float> istft_1d(
     std::vector<float> y(static_cast<size_t>(out_len), 0.0f);
     std::vector<float> norm_env(static_cast<size_t>(out_len), 0.0f);
 
-    const pocketfft::shape_t shape_out{static_cast<size_t>(n_fft)};
-    const pocketfft::stride_t stride_in{sizeof(std::complex<float>)};
-    const pocketfft::stride_t stride_out{sizeof(float)};
-    const pocketfft::shape_t axes{0};
+    // Batched 2D c2r: avoids per-frame PocketFFT mutex contention during parallel stem iSTFTs!
     const float scale = normalized ? (1.0f / std::sqrt(static_cast<float>(n_fft))) : (1.0f / static_cast<float>(n_fft));
+    constexpr int kBatch = 64;
+    std::vector<std::complex<float>> fd_batch(static_cast<size_t>(kBatch) * static_cast<size_t>(n_bins));
+    std::vector<float>               td_batch(static_cast<size_t>(kBatch) * static_cast<size_t>(n_fft));
+    const pocketfft::stride_t stride_in{static_cast<ptrdiff_t>(n_bins * sizeof(std::complex<float>)), sizeof(std::complex<float>)};
+    const pocketfft::stride_t stride_out{static_cast<ptrdiff_t>(n_fft * sizeof(float)), sizeof(float)};
+    const pocketfft::shape_t  axes{1};
+    const float* win_ptr = window.data();
+    std::vector<float> win_sq(static_cast<size_t>(n_fft));
+    for (int k = 0; k < n_fft; ++k) win_sq[static_cast<size_t>(k)] = win_ptr[k] * win_ptr[k];
 
-    std::vector<std::complex<float>> fft_in(static_cast<size_t>(n_bins));
-    std::vector<float> time_frame(static_cast<size_t>(n_fft));
-
-    for (int t = 0; t < n_frames; ++t) {
+    for (int t0 = 0; t0 < n_frames; t0 += kBatch) {
+        const int blk = std::min(kBatch, n_frames - t0);
         for (int f = 0; f < n_bins; ++f) {
-            const size_t idx = static_cast<size_t>(f * n_frames + t);
-            fft_in[static_cast<size_t>(f)] = std::complex<float>(spec.real[idx], spec.imag[idx]);
+            const float* src_re = spec.real.data() + static_cast<size_t>(f * n_frames + t0);
+            const float* src_im = spec.imag.data() + static_cast<size_t>(f * n_frames + t0);
+            for (int i = 0; i < blk; ++i) {
+                fd_batch[static_cast<size_t>(i * n_bins + f)] = std::complex<float>(src_re[i], src_im[i]);
+            }
         }
-        pocketfft::c2r(shape_out, stride_in, stride_out, axes, pocketfft::BACKWARD, fft_in.data(), time_frame.data(), scale);
-        const int start = t * hop_length;
-        for (int k = 0; k < n_fft; ++k) {
-            const float w = window[static_cast<size_t>(k)];
-            y[static_cast<size_t>(start + k)] += time_frame[static_cast<size_t>(k)] * w;
-            norm_env[static_cast<size_t>(start + k)] += w * w;
+        const pocketfft::shape_t shape_2d{static_cast<size_t>(blk), static_cast<size_t>(n_fft)};
+        pocketfft::c2r(shape_2d, stride_in, stride_out, axes, pocketfft::BACKWARD,
+                       fd_batch.data(), td_batch.data(), scale, /*nthreads=*/1);
+        for (int i = 0; i < blk; ++i) {
+            const int start = (t0 + i) * hop_length;
+            const float* tf = td_batch.data() + static_cast<size_t>(i) * static_cast<size_t>(n_fft);
+            float* dst_y    = y.data() + static_cast<size_t>(start);
+            float* dst_env  = norm_env.data() + static_cast<size_t>(start);
+            for (int k = 0; k < n_fft; ++k) {
+                dst_y[k]   += tf[k] * win_ptr[k];
+                dst_env[k] += win_sq[static_cast<size_t>(k)];
+            }
         }
     }
 
@@ -240,16 +263,38 @@ std::vector<float> beat_this_log_mel(
     constexpr int kMels = 128;
     const std::vector<float> fb = mel_fb.empty() ? slaney_mel_filterbank() : mel_fb;
 
-    std::vector<float> out(static_cast<size_t>(out_frames * kMels));
+    // Precompute sparse non-zero frequency ranges per mel band (~97% zeros skipped!)
+    std::array<int, kMels> b_lo{}, b_hi{};
     for (int m = 0; m < kMels; ++m) {
         const float* fb_row = fb.data() + static_cast<size_t>(m * n_bins);
-        for (int t = 0; t < out_frames; ++t) {
-            double sum = 0.0;
-            for (int b = 0; b < n_bins; ++b) {
-                sum += static_cast<double>(fb_row[b]) * (static_cast<double>(mag[static_cast<size_t>(b * out_frames + t)]) * inv_win_norm);
+        int lo = n_bins, hi = -1;
+        for (int b = 0; b < n_bins; ++b) {
+            if (fb_row[b] != 0.0f) {
+                if (lo == n_bins) lo = b;
+                hi = b;
             }
-            const double val = std::log1p(1000.0 * std::max(0.0, sum));
-            out[static_cast<size_t>(t * kMels + m)] = static_cast<float>(val);
+        }
+        b_lo[static_cast<size_t>(m)] = lo;
+        b_hi[static_cast<size_t>(m)] = hi;
+    }
+
+    std::vector<float> out(static_cast<size_t>(out_frames * kMels));
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (out_frames >= 128)
+#endif
+    for (int t = 0; t < out_frames; ++t) {
+        float* dst = out.data() + static_cast<size_t>(t * kMels);
+        for (int m = 0; m < kMels; ++m) {
+            const int lo = b_lo[static_cast<size_t>(m)];
+            const int hi = b_hi[static_cast<size_t>(m)];
+            double sum = 0.0;
+            if (lo <= hi) {
+                const float* fb_row = fb.data() + static_cast<size_t>(m * n_bins);
+                for (int b = lo; b <= hi; ++b) {
+                    sum += static_cast<double>(fb_row[b]) * (static_cast<double>(mag[static_cast<size_t>(b * out_frames + t)]) * inv_win_norm);
+                }
+            }
+            dst[m] = static_cast<float>(std::log1p(1000.0 * std::max(0.0, sum)));
         }
     }
     return out;

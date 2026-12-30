@@ -54,21 +54,6 @@ void HarmonyTransitionCommand::undo(StemSession& session) {
     session.harmony = before_;
 }
 
-PitchTrackTransitionCommand::PitchTrackTransitionCommand(
-    StemKind       stem,
-    std::string    label,
-    StemPitchTrack before,
-    StemPitchTrack after)
-    : stem_(stem), label_(std::move(label)), before_(std::move(before)), after_(std::move(after)) {}
-
-void PitchTrackTransitionCommand::apply(StemSession& session) {
-    session.pitch_tracks[static_cast<size_t>(stem_)] = after_;
-}
-
-void PitchTrackTransitionCommand::undo(StemSession& session) {
-    session.pitch_tracks[static_cast<size_t>(stem_)] = before_;
-}
-
 void CommandHistory::push_undo(std::unique_ptr<IEditCommand> cmd) {
     if (undo_stack_.size() >= max_depth_) {
         undo_stack_.erase(undo_stack_.begin());

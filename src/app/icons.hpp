@@ -41,6 +41,8 @@ enum class Icon {
     Close,
     Palette,
     YouTube,
+    History,
+    Sparkles,
 };
 
 inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, ImU32 col) {
@@ -314,12 +316,48 @@ inline void draw_icon(ImDrawList* dl, Icon icon, ImVec2 center, float radius, Im
         case Icon::YouTube: {
             // Crisp rounded video screen with centered play triangle
             dl->AddRect(ImVec2(x - r * 0.88f, y - r * 0.62f), ImVec2(x + r * 0.88f, y + r * 0.62f),
-                        col, r * 0.30f, 0, t);
+                        col, r * 0.30f, ImDrawFlags_None, t);
             dl->AddTriangleFilled(
                 ImVec2(x - r * 0.22f, y - r * 0.32f),
                 ImVec2(x + r * 0.38f, y),
                 ImVec2(x - r * 0.22f, y + r * 0.32f),
                 col);
+            break;
+        }
+        case Icon::History: {
+            // Classic clock + counter-clockwise arrow arc ("Open Recent")
+            const float cr = r * 0.72f;
+            dl->PathClear();
+            dl->PathArcTo(ImVec2(x, y), cr, -2.20f, 2.35f, 18);
+            dl->PathStroke(col, 0, t);
+            // Arrowhead at top-left end of arc (~225 deg)
+            const float ax = x + cr * std::cos(-2.20f);
+            const float ay = y + cr * std::sin(-2.20f);
+            dl->AddLine(ImVec2(ax, ay), ImVec2(ax - r * 0.30f, ay + r * 0.08f), col, t);
+            dl->AddLine(ImVec2(ax, ay), ImVec2(ax + r * 0.06f, ay - r * 0.32f), col, t);
+            // Clock hands
+            dl->AddLine(ImVec2(x, y), ImVec2(x, y - r * 0.44f), col, t);
+            dl->AddLine(ImVec2(x, y), ImVec2(x + r * 0.34f, y + r * 0.20f), col, t);
+            break;
+        }
+        case Icon::Sparkles: {
+            // 4-point star + small accent sparkle (AI Band & Cover)
+            const float cx = x - r * 0.12f;
+            const float cy = y + r * 0.06f;
+            const float s1 = r * 0.72f;
+            const float s2 = r * 0.22f;
+            ImVec2 pts[8] = {
+                {cx, cy - s1}, {cx + s2, cy - s2},
+                {cx + s1, cy}, {cx + s2, cy + s2},
+                {cx, cy + s1}, {cx - s2, cy + s2},
+                {cx - s1, cy}, {cx - s2, cy - s2},
+            };
+            dl->AddConvexPolyFilled(pts, 8, col);
+            const float sx = x + r * 0.54f;
+            const float sy = y - r * 0.52f;
+            const float sr = r * 0.26f;
+            dl->AddLine(ImVec2(sx - sr, sy), ImVec2(sx + sr, sy), col, std::max(1.2f, t * 0.85f));
+            dl->AddLine(ImVec2(sx, sy - sr), ImVec2(sx, sy + sr), col, std::max(1.2f, t * 0.85f));
             break;
         }
     }

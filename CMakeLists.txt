@@ -76,17 +76,17 @@ add_library(stem_core STATIC
     src/core/cqt.cpp
     src/core/dsp.cpp
     src/core/harmony.cpp
-    src/core/pitch_synth.cpp
-    src/core/pitch_tracker.cpp
     src/core/sections.cpp
     src/core/time_stretch.cpp
     src/core/vk_engine.cpp
     src/core/models.cpp
     src/core/htdemucs.cpp
     src/core/roformer.cpp
+    src/core/stem_fission.cpp
     src/core/pipeline.cpp
     src/core/project.cpp
     src/core/youtube_dl.cpp
+    src/core/model_setup.cpp
 )
 
 target_include_directories(stem_core PUBLIC
@@ -135,6 +135,12 @@ endif()
 if(STEM_BUILD_CLI)
     add_executable(stem-cli src/cli/main_cli.cpp)
     target_link_libraries(stem-cli PRIVATE stem_core)
+    add_custom_command(TARGET stem-cli POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/download_models.py"
+            "$<TARGET_FILE_DIR:stem-cli>/download_models.py"
+        COMMENT "Copying download_models.py next to stem-cli binary"
+    )
 endif()
 
 # ============================================================================
@@ -209,6 +215,12 @@ endif()
 if(STEM_BUILD_GUI)
     add_executable(stem src/app/main_gui.cpp)
     target_link_libraries(stem PRIVATE stem_app)
+    add_custom_command(TARGET stem POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/download_models.py"
+            "$<TARGET_FILE_DIR:stem>/download_models.py"
+        COMMENT "Copying download_models.py next to stem binary"
+    )
 endif()
 
 # ============================================================================

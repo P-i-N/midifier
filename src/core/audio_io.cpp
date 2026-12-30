@@ -8,12 +8,20 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <random>
 #include <stdexcept>
 #include <string>
+
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 namespace stem {
 
@@ -86,76 +94,100 @@ public:
 };
 
 uint8_t flac_crc8(const uint8_t* data, size_t len) {
+    static const auto kLut = []() {
+        std::array<uint8_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            uint8_t c = static_cast<uint8_t>(i);
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 0x80u) ? static_cast<uint8_t>((c << 1) ^ 0x07u) : static_cast<uint8_t>(c << 1);
+            }
+            t[static_cast<size_t>(i)] = c;
+        }
+        return t;
+    }();
     uint8_t crc = 0;
     for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc & 0x80u) ? static_cast<uint8_t>((crc << 1) ^ 0x07u) : static_cast<uint8_t>(crc << 1);
-        }
+        crc = kLut[static_cast<size_t>(crc ^ data[i])];
     }
     return crc;
 }
 
 uint16_t flac_crc16(const uint8_t* data, size_t len) {
+    static const auto kLut = []() {
+        std::array<uint16_t, 256> t{};
+        for (int i = 0; i < 256; ++i) {
+            uint16_t c = static_cast<uint16_t>(i) << 8;
+            for (int b = 0; b < 8; ++b) {
+                c = (c & 0x8000u) ? static_cast<uint16_t>((c << 1) ^ 0x8005u) : static_cast<uint16_t>(c << 1);
+            }
+            t[static_cast<size_t>(i)] = c;
+        }
+        return t;
+    }();
     uint16_t crc = 0;
     for (size_t i = 0; i < len; ++i) {
-        crc ^= static_cast<uint16_t>(data[i]) << 8;
-        for (int b = 0; b < 8; ++b) {
-            crc = (crc & 0x8000u) ? static_cast<uint16_t>((crc << 1) ^ 0x8005u) : static_cast<uint16_t>(crc << 1);
-        }
+        crc = static_cast<uint16_t>((crc << 8) ^ kLut[static_cast<size_t>((crc >> 8) ^ data[i])]);
     }
     return crc;
 }
 
-void write_flac_subframe(FlacBitWriter& bw, const int32_t* x, int n, int bps) {
-    // Try FIXED predictor orders 0..4 and compare exact bit cost vs VERBATIM
-    int best_order = -1;
-    int best_k     = 0;
+void write_flac_subframe(
+    FlacBitWriter&        bw,
+    const int32_t*        x,
+    int                   n,
+    int                   bps,
+    std::vector<uint64_t>& folded,
+    std::vector<uint64_t>& best_folded) {
+    int best_order     = -1;
+    int best_k         = 0;
     uint64_t best_bits = static_cast<uint64_t>(n) * static_cast<uint64_t>(bps);
-    std::vector<uint64_t> best_folded;
+    folded.resize(static_cast<size_t>(n));
+    best_folded.clear();
 
-    std::vector<uint64_t> folded(static_cast<size_t>(n));
-    for (int p = 0; p <= 4; ++p) {
-        if (n <= p + 2) continue;
+    auto eval_order = [&](int p) {
+        if (n <= p + 2) return;
         const int n_res = n - p;
         uint64_t sum_u = 0;
         uint64_t max_u = 0;
-        for (int i = p; i < n; ++i) {
-            int64_t r = 0;
-            if (p == 0) r = x[i];
-            else if (p == 1) r = static_cast<int64_t>(x[i]) - x[i - 1];
-            else if (p == 2) r = static_cast<int64_t>(x[i]) - 2LL * x[i - 1] + x[i - 2];
-            else if (p == 3) r = static_cast<int64_t>(x[i]) - 3LL * x[i - 1] + 3LL * x[i - 2] - x[i - 3];
-            else             r = static_cast<int64_t>(x[i]) - 4LL * x[i - 1] + 6LL * x[i - 2] - 4LL * x[i - 3] + x[i - 4];
-
+        auto push_r = [&](int idx, int64_t r) {
             const uint64_t u = (r >= 0) ? (static_cast<uint64_t>(r) << 1)
                                         : ((static_cast<uint64_t>(-r) << 1) - 1ULL);
-            folded[static_cast<size_t>(i - p)] = u;
+            folded[static_cast<size_t>(idx)] = u;
             sum_u += u;
             if (u > max_u) max_u = u;
+        };
+        if (p == 0) {
+            for (int i = 0; i < n; ++i) push_r(i, x[i]);
+        } else if (p == 1) {
+            for (int i = 1; i < n; ++i) push_r(i - 1, static_cast<int64_t>(x[i]) - x[i - 1]);
+        } else if (p == 2) {
+            for (int i = 2; i < n; ++i) push_r(i - 2, static_cast<int64_t>(x[i]) - 2LL * x[i - 1] + x[i - 2]);
+        } else if (p == 3) {
+            for (int i = 3; i < n; ++i) push_r(i - 3, static_cast<int64_t>(x[i]) - 3LL * x[i - 1] + 3LL * x[i - 2] - x[i - 3]);
+        } else {
+            for (int i = 4; i < n; ++i) push_r(i - 4, static_cast<int64_t>(x[i]) - 4LL * x[i - 1] + 6LL * x[i - 2] - 4LL * x[i - 3] + x[i - 4]);
         }
 
-        double mean_u = static_cast<double>(sum_u) / static_cast<double>(n_res);
+        const double mean_u = static_cast<double>(sum_u) / static_cast<double>(n_res);
         int k = (mean_u > 1.0) ? static_cast<int>(std::floor(std::log2(mean_u * 0.55))) : 0;
         k = std::clamp(k, 0, 30);
-        // Ensure worst-case unary quotient stays bounded so encoding is always fast
-        while (k < 30 && (max_u >> k) > 256ULL) {
-            ++k;
-        }
-        if ((max_u >> k) > 512ULL) continue; // Fall back to VERBATIM
+        while (k < 30 && (max_u >> k) > 256ULL) ++k;
+        if ((max_u >> k) > 512ULL) return;
 
         const bool use_rice2 = (k > 14);
-        uint64_t bits = static_cast<uint64_t>(p * bps) + 2 + 4 + (use_rice2 ? 5 : 4);
+        uint64_t bits = static_cast<uint64_t>(p * bps) + 2 + 4 + (use_rice2 ? 5 : 4) +
+                        static_cast<uint64_t>(n_res) * (1ULL + static_cast<uint64_t>(k));
         for (int i = 0; i < n_res; ++i) {
-            bits += (folded[static_cast<size_t>(i)] >> k) + 1ULL + static_cast<uint64_t>(k);
+            bits += (folded[static_cast<size_t>(i)] >> k);
         }
         if (bits < best_bits) {
-            best_bits   = bits;
-            best_order  = p;
-            best_k      = k;
+            best_bits  = bits;
+            best_order = p;
+            best_k     = k;
             best_folded.assign(folded.begin(), folded.begin() + n_res);
         }
-    }
+    };
+    for (int p = 0; p <= 4; ++p) eval_order(p);
 
     if (best_order >= 0) {
         // Subframe header: 0 pad, 6-bit type (0b001000 | order), 0 wasted-bits flag
@@ -223,8 +255,11 @@ void save_flac_file(const std::filesystem::path& path, const StereoBuffer& buf, 
     std::mt19937 rng(1337u);
     std::uniform_real_distribution<double> udist(-0.5, 0.5);
 
-    std::vector<int32_t> ch_l(kBlock);
-    std::vector<int32_t> ch_r(kBlock);
+    std::vector<int32_t>  ch_l(kBlock);
+    std::vector<int32_t>  ch_r(kBlock);
+    std::vector<uint64_t> scratch_folded(kBlock);
+    std::vector<uint64_t> scratch_best;
+    scratch_best.reserve(kBlock);
 
     uint32_t frame_idx = 0;
     size_t   pos       = 0;
@@ -264,8 +299,8 @@ void save_flac_file(const std::filesystem::path& path, const StereoBuffer& buf, 
         const uint8_t crc8 = flac_crc8(bw.bytes.data() + frame_start, bw.bytes.size() - frame_start);
         bw.write_bits(crc8, 8);
 
-        write_flac_subframe(bw, ch_l.data(), blk, bps);
-        write_flac_subframe(bw, ch_r.data(), blk, bps);
+        write_flac_subframe(bw, ch_l.data(), blk, bps, scratch_folded, scratch_best);
+        write_flac_subframe(bw, ch_r.data(), blk, bps, scratch_folded, scratch_best);
         bw.align_to_byte();
 
         const uint16_t crc16 = flac_crc16(bw.bytes.data() + frame_start, bw.bytes.size() - frame_start);
@@ -280,7 +315,236 @@ void save_flac_file(const std::filesystem::path& path, const StereoBuffer& buf, 
     ofs.write(reinterpret_cast<const char*>(bw.bytes.data()), static_cast<std::streamsize>(bw.bytes.size()));
 }
 
+// ============================================================================
+// Portable MP3 Encoder: Runtime dlopen(libmp3lame.so.0) + Safe CLI Fallback
+// (Zero extra NEEDED .so link dependency -> preserves SteamOS GLIBC <= 2.38!)
+// ============================================================================
+#ifndef _WIN32
+struct LameRuntimeApi {
+    using LamePtr = void*;
+    void* handle = nullptr;
+    LamePtr (*init)() = nullptr;
+    int (*set_num_channels)(LamePtr, int) = nullptr;
+    int (*set_in_samplerate)(LamePtr, int) = nullptr;
+    int (*set_brate)(LamePtr, int) = nullptr;
+    int (*set_quality)(LamePtr, int) = nullptr;
+    int (*init_params)(LamePtr) = nullptr;
+    int (*encode_ieee_float)(LamePtr, const float*, const float*, int, unsigned char*, int) = nullptr;
+    int (*encode_flush)(LamePtr, unsigned char*, int) = nullptr;
+    size_t (*get_lametag_frame)(const void*, unsigned char*, size_t) = nullptr;
+    int (*close_fn)(LamePtr) = nullptr;
+    bool loaded = false;
+};
+
+const LameRuntimeApi& load_lame_runtime() {
+    static LameRuntimeApi api = []() {
+        LameRuntimeApi out;
+        static constexpr const char* kCandidates[] = {
+            "libmp3lame.so.0",
+            "libmp3lame.so",
+            "/usr/lib/libmp3lame.so.0",
+            "/usr/lib/x86_64-linux-gnu/libmp3lame.so.0",
+            "/usr/lib64/libmp3lame.so.0",
+        };
+        for (const char* lib : kCandidates) {
+            out.handle = ::dlopen(lib, RTLD_LAZY | RTLD_LOCAL);
+            if (out.handle) break;
+        }
+        if (!out.handle) return out;
+        auto load_sym = [&](auto& dst, const char* name) -> bool {
+            void* sym = ::dlsym(out.handle, name);
+            if (!sym) return false;
+            dst = reinterpret_cast<std::remove_reference_t<decltype(dst)>>(sym);
+            return true;
+        };
+        const bool ok =
+            load_sym(out.init, "lame_init") &&
+            load_sym(out.set_num_channels, "lame_set_num_channels") &&
+            load_sym(out.set_in_samplerate, "lame_set_in_samplerate") &&
+            load_sym(out.set_brate, "lame_set_brate") &&
+            load_sym(out.set_quality, "lame_set_quality") &&
+            load_sym(out.init_params, "lame_init_params") &&
+            load_sym(out.encode_ieee_float, "lame_encode_buffer_ieee_float") &&
+            load_sym(out.encode_flush, "lame_encode_flush") &&
+            load_sym(out.close_fn, "lame_close");
+        (void)load_sym(out.get_lametag_frame, "lame_get_lametag_frame");
+        out.loaded = ok;
+        return out;
+    }();
+    return api;
+}
+
+std::string find_executable_in_path(const char* name) {
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return {};
+    std::string dirs(path_env);
+    size_t start = 0;
+    while (start <= dirs.size()) {
+        size_t end = dirs.find(':', start);
+        if (end == std::string::npos) end = dirs.size();
+        const std::string dir = dirs.substr(start, end - start);
+        if (!dir.empty()) {
+            const auto cand = std::filesystem::path(dir) / name;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(cand, ec) && ::access(cand.c_str(), X_OK) == 0) {
+                return cand.string();
+            }
+        }
+        if (end == dirs.size()) break;
+        start = end + 1;
+    }
+    return {};
+}
+
+int run_subprocess_sync(const std::vector<std::string>& argv) {
+    if (argv.empty()) return -1;
+    const pid_t pid = ::fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        std::vector<char*> c_argv;
+        c_argv.reserve(argv.size() + 1);
+        for (const auto& s : argv) c_argv.push_back(const_cast<char*>(s.c_str()));
+        c_argv.push_back(nullptr);
+        ::execv(argv[0].c_str(), c_argv.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+#endif
+
+void save_mp3_file(const std::filesystem::path& path, const StereoBuffer& buf, int bitrate_kbps) {
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path());
+    }
+    const size_t n_frames = buf.num_frames();
+    if (n_frames == 0) {
+        throw std::runtime_error("Cannot export MP3: audio buffer is empty.");
+    }
+
+    // MPEG-1 Layer III supports 32000, 44100, and 48000 Hz cleanly; resample any exotic rate to 44100 Hz.
+    int sr = buf.sample_rate > 0 ? buf.sample_rate : 44100;
+    StereoBuffer work;
+    const StereoBuffer* src = &buf;
+    if (sr != 32000 && sr != 44100 && sr != 48000) {
+        work.sample_rate = 44100;
+        work.left        = resample_mono(buf.left, sr, 44100);
+        work.right       = resample_mono(buf.right.size() == buf.left.size() ? buf.right : buf.left, sr, 44100);
+        sr               = 44100;
+        src              = &work;
+    }
+
+#ifndef _WIN32
+    const auto& lame = load_lame_runtime();
+    if (lame.loaded) {
+        void* gfp = lame.init();
+        if (!gfp) throw std::runtime_error("MP3 encoder (libmp3lame) failed to initialize.");
+        lame.set_num_channels(gfp, 2);
+        lame.set_in_samplerate(gfp, sr);
+        lame.set_brate(gfp, bitrate_kbps);
+        lame.set_quality(gfp, 2); // High quality psychoacoustic model
+        if (lame.init_params(gfp) < 0) {
+            lame.close_fn(gfp);
+            throw std::runtime_error("MP3 encoder (libmp3lame) rejected encoding parameters.");
+        }
+
+        const size_t total = src->num_frames();
+        const bool   has_r = (src->right.size() >= total);
+        constexpr size_t kChunk = 8192;
+        std::vector<unsigned char> mp3_chunk(kChunk * 5 / 4 + 16384);
+        std::vector<uint8_t> mp3_out;
+        mp3_out.reserve(total / 2 + 16384);
+
+        size_t pos = 0;
+        while (pos < total) {
+            const int blk = static_cast<int>(std::min(kChunk, total - pos));
+            const float* pl = src->left.data() + pos;
+            const float* pr = has_r ? (src->right.data() + pos) : pl;
+            const int n_bytes = lame.encode_ieee_float(
+                gfp, pl, pr, blk, mp3_chunk.data(), static_cast<int>(mp3_chunk.size()));
+            if (n_bytes < 0) {
+                lame.close_fn(gfp);
+                throw std::runtime_error("MP3 encoding failed (libmp3lame error " + std::to_string(n_bytes) + ").");
+            }
+            if (n_bytes > 0) {
+                mp3_out.insert(mp3_out.end(), mp3_chunk.begin(), mp3_chunk.begin() + n_bytes);
+            }
+            pos += static_cast<size_t>(blk);
+        }
+
+        const int flush_bytes = lame.encode_flush(gfp, mp3_chunk.data(), static_cast<int>(mp3_chunk.size()));
+        if (flush_bytes > 0) {
+            mp3_out.insert(mp3_out.end(), mp3_chunk.begin(), mp3_chunk.begin() + flush_bytes);
+        }
+
+        // Patch final LAME Xing/Info tag header at byte 0 so players report exact sample duration & gapless metadata
+        if (lame.get_lametag_frame && !mp3_out.empty()) {
+            std::vector<unsigned char> tag_buf(4096);
+            const size_t tag_n = lame.get_lametag_frame(gfp, tag_buf.data(), tag_buf.size());
+            if (tag_n > 0 && tag_n <= tag_buf.size() && tag_n <= mp3_out.size()) {
+                std::copy_n(tag_buf.begin(), tag_n, mp3_out.begin());
+            }
+        }
+
+        lame.close_fn(gfp);
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (!ofs) throw std::runtime_error("Failed to open MP3 output file: " + path.string());
+        ofs.write(reinterpret_cast<const char*>(mp3_out.data()), static_cast<std::streamsize>(mp3_out.size()));
+        if (!ofs) throw std::runtime_error("Failed to write MP3 output file: " + path.string());
+        return;
+    }
+
+    // Fallback: invoke system `ffmpeg` or `lame` CLI safely (no shell)
+    const std::string ffmpeg_bin = find_executable_in_path("ffmpeg");
+    const std::string lame_bin   = ffmpeg_bin.empty() ? find_executable_in_path("lame") : std::string{};
+    if (!ffmpeg_bin.empty() || !lame_bin.empty()) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto tmp_wav = std::filesystem::temp_directory_path() /
+                             ("stem_mp3_tmp_" + std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(stamp) + ".wav");
+        save_audio_file(tmp_wav, *src, ExportFormat::Wav24);
+        int rc = -1;
+        if (!ffmpeg_bin.empty()) {
+            rc = run_subprocess_sync({
+                ffmpeg_bin, "-y", "-loglevel", "error",
+                "-i", tmp_wav.string(),
+                "-codec:a", "libmp3lame",
+                "-b:a", std::to_string(bitrate_kbps) + "k",
+                path.string(),
+            });
+        } else {
+            rc = run_subprocess_sync({
+                lame_bin, "--silent",
+                "-b", std::to_string(bitrate_kbps),
+                "-q", "2",
+                tmp_wav.string(),
+                path.string(),
+            });
+        }
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp_wav, rm_ec);
+        if (rc != 0 || !std::filesystem::is_regular_file(path, rm_ec)) {
+            throw std::runtime_error("External MP3 encoder exited with code " + std::to_string(rc));
+        }
+        return;
+    }
+#endif
+    throw std::runtime_error("MP3 export requires libmp3lame, lame, or ffmpeg on this system (WAV and FLAC work with zero dependencies).");
+}
+
 } // namespace
+
+bool mp3_encoder_available() {
+#ifndef _WIN32
+    if (load_lame_runtime().loaded) return true;
+    if (!find_executable_in_path("ffmpeg").empty()) return true;
+    if (!find_executable_in_path("lame").empty()) return true;
+#endif
+    return false;
+}
 
 StereoBuffer load_audio_file(const std::filesystem::path& path, int target_sr) {
     ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 2, static_cast<ma_uint32>(target_sr));
@@ -290,7 +554,14 @@ StereoBuffer load_audio_file(const std::filesystem::path& path, int target_sr) {
         throw std::runtime_error("Failed to decode audio file: " + p_str);
     }
 
-    std::vector<float> interleaved;
+    StereoBuffer out;
+    out.sample_rate = target_sr;
+    ma_uint64 est_frames = 0;
+    if (ma_decoder_get_length_in_pcm_frames(&decoder, &est_frames) == MA_SUCCESS && est_frames > 0) {
+        out.left.reserve(static_cast<size_t>(est_frames));
+        out.right.reserve(static_cast<size_t>(est_frames));
+    }
+
     constexpr ma_uint64 kChunkFrames = 16384;
     std::vector<float> chunk(kChunkFrames * 2);
 
@@ -298,23 +569,23 @@ StereoBuffer load_audio_file(const std::filesystem::path& path, int target_sr) {
         ma_uint64 frames_read = 0;
         const ma_result res = ma_decoder_read_pcm_frames(&decoder, chunk.data(), kChunkFrames, &frames_read);
         if (frames_read > 0) {
-            interleaved.insert(interleaved.end(), chunk.begin(), chunk.begin() + static_cast<size_t>(frames_read * 2));
+            const size_t base = out.left.size();
+            const size_t add  = static_cast<size_t>(frames_read);
+            out.left.resize(base + add);
+            out.right.resize(base + add);
+            float* dl = out.left.data() + base;
+            float* dr = out.right.data() + base;
+            const float* sp = chunk.data();
+            for (size_t i = 0; i < add; ++i) {
+                dl[i] = sp[i * 2];
+                dr[i] = sp[i * 2 + 1];
+            }
         }
         if (res != MA_SUCCESS || frames_read < kChunkFrames) {
             break;
         }
     }
     ma_decoder_uninit(&decoder);
-
-    const size_t n_frames = interleaved.size() / 2;
-    StereoBuffer out;
-    out.sample_rate = target_sr;
-    out.left.resize(n_frames);
-    out.right.resize(n_frames);
-    for (size_t i = 0; i < n_frames; ++i) {
-        out.left[i]  = interleaved[i * 2];
-        out.right[i] = interleaved[i * 2 + 1];
-    }
     return out;
 }
 
@@ -329,6 +600,14 @@ void save_audio_file(const std::filesystem::path& path, const StereoBuffer& buf,
     }
     if (fmt == ExportFormat::Flac24) {
         save_flac_file(path, buf, 24);
+        return;
+    }
+    if (fmt == ExportFormat::Mp3_320) {
+        save_mp3_file(path, buf, 320);
+        return;
+    }
+    if (fmt == ExportFormat::Mp3_192) {
+        save_mp3_file(path, buf, 192);
         return;
     }
 
@@ -348,41 +627,57 @@ void save_audio_file(const std::filesystem::path& path, const StereoBuffer& buf,
         throw std::runtime_error("Failed to open WAV output file: " + p_str);
     }
 
+    // Stream WAV frames in 65536-frame chunks to avoid 40-85 MB peak interleaved allocations!
+    constexpr size_t kWriteChunk = 65536;
+    const bool has_r = (buf.right.size() == n_frames);
     ma_uint64 written = 0;
     if (fmt == ExportFormat::Wav32F) {
-        std::vector<float> interleaved(n_frames * 2);
-        for (size_t i = 0; i < n_frames; ++i) {
-            interleaved[i * 2]     = buf.left[i];
-            interleaved[i * 2 + 1] = i < buf.right.size() ? buf.right[i] : buf.left[i];
+        std::vector<float> interleaved(std::min(n_frames, kWriteChunk) * 2);
+        for (size_t pos = 0; pos < n_frames; pos += kWriteChunk) {
+            const size_t blk = std::min(kWriteChunk, n_frames - pos);
+            const float* lp = buf.left.data() + pos;
+            const float* rp = has_r ? (buf.right.data() + pos) : lp;
+            for (size_t i = 0; i < blk; ++i) {
+                interleaved[i * 2]     = lp[i];
+                interleaved[i * 2 + 1] = rp[i];
+            }
+            ma_encoder_write_pcm_frames(&encoder, interleaved.data(), static_cast<ma_uint64>(blk), &written);
         }
-        ma_encoder_write_pcm_frames(&encoder, interleaved.data(), static_cast<ma_uint64>(n_frames), &written);
     } else if (fmt == ExportFormat::Wav16) {
         std::mt19937 rng(1337u);
         std::uniform_real_distribution<float> udist(-0.5f, 0.5f);
-        std::vector<int16_t> interleaved(n_frames * 2);
-        for (size_t i = 0; i < n_frames; ++i) {
-            const float l = buf.left[i];
-            const float r = i < buf.right.size() ? buf.right[i] : l;
-            const float dl = udist(rng) + udist(rng);
-            const float dr = udist(rng) + udist(rng);
-            interleaved[i * 2]     = static_cast<int16_t>(std::clamp(std::lround(l * 32767.0f + dl), -32768L, 32767L));
-            interleaved[i * 2 + 1] = static_cast<int16_t>(std::clamp(std::lround(r * 32767.0f + dr), -32768L, 32767L));
-        }
-        ma_encoder_write_pcm_frames(&encoder, interleaved.data(), static_cast<ma_uint64>(n_frames), &written);
-    } else {
-        // 24-bit signed little-endian packed PCM (3 bytes per sample)
-        std::vector<uint8_t> packed(n_frames * 2 * 3);
-        for (size_t i = 0; i < n_frames; ++i) {
-            const float vals[2] = {buf.left[i], i < buf.right.size() ? buf.right[i] : buf.left[i]};
-            for (int c = 0; c < 2; ++c) {
-                const int32_t s = static_cast<int32_t>(std::clamp(std::llround(static_cast<double>(vals[c]) * 8388607.0), -8388608LL, 8388607LL));
-                const size_t o = (i * 2 + static_cast<size_t>(c)) * 3;
-                packed[o + 0] = static_cast<uint8_t>(s & 0xFF);
-                packed[o + 1] = static_cast<uint8_t>((s >> 8) & 0xFF);
-                packed[o + 2] = static_cast<uint8_t>((s >> 16) & 0xFF);
+        std::vector<int16_t> interleaved(std::min(n_frames, kWriteChunk) * 2);
+        for (size_t pos = 0; pos < n_frames; pos += kWriteChunk) {
+            const size_t blk = std::min(kWriteChunk, n_frames - pos);
+            const float* lp = buf.left.data() + pos;
+            const float* rp = has_r ? (buf.right.data() + pos) : lp;
+            for (size_t i = 0; i < blk; ++i) {
+                const float dl = udist(rng) + udist(rng);
+                const float dr = udist(rng) + udist(rng);
+                interleaved[i * 2]     = static_cast<int16_t>(std::clamp(std::lround(lp[i] * 32767.0f + dl), -32768L, 32767L));
+                interleaved[i * 2 + 1] = static_cast<int16_t>(std::clamp(std::lround(rp[i] * 32767.0f + dr), -32768L, 32767L));
             }
+            ma_encoder_write_pcm_frames(&encoder, interleaved.data(), static_cast<ma_uint64>(blk), &written);
         }
-        ma_encoder_write_pcm_frames(&encoder, packed.data(), static_cast<ma_uint64>(n_frames), &written);
+    } else {
+        std::vector<uint8_t> packed(std::min(n_frames, kWriteChunk) * 2 * 3);
+        for (size_t pos = 0; pos < n_frames; pos += kWriteChunk) {
+            const size_t blk = std::min(kWriteChunk, n_frames - pos);
+            const float* lp = buf.left.data() + pos;
+            const float* rp = has_r ? (buf.right.data() + pos) : lp;
+            for (size_t i = 0; i < blk; ++i) {
+                const int32_t sl = static_cast<int32_t>(std::clamp(std::llround(static_cast<double>(lp[i]) * 8388607.0), -8388608LL, 8388607LL));
+                const int32_t sr = static_cast<int32_t>(std::clamp(std::llround(static_cast<double>(rp[i]) * 8388607.0), -8388608LL, 8388607LL));
+                const size_t o = i * 6;
+                packed[o + 0] = static_cast<uint8_t>(sl & 0xFF);
+                packed[o + 1] = static_cast<uint8_t>((sl >> 8) & 0xFF);
+                packed[o + 2] = static_cast<uint8_t>((sl >> 16) & 0xFF);
+                packed[o + 3] = static_cast<uint8_t>(sr & 0xFF);
+                packed[o + 4] = static_cast<uint8_t>((sr >> 8) & 0xFF);
+                packed[o + 5] = static_cast<uint8_t>((sr >> 16) & 0xFF);
+            }
+            ma_encoder_write_pcm_frames(&encoder, packed.data(), static_cast<ma_uint64>(blk), &written);
+        }
     }
     ma_encoder_uninit(&encoder);
 }
@@ -394,33 +689,50 @@ std::vector<float> resample_mono(const std::vector<float>& input, int orig_sr, i
 
     if (orig_sr == 44100 && target_sr == 22050) {
         constexpr int kHalfTaps = 32;
-        constexpr double kCutoff = 0.475;
-        std::array<double, 2 * kHalfTaps + 1> kernel{};
-        double ksum = 0.0;
-        const double pi = 3.14159265358979323846;
-        for (int k = -kHalfTaps; k <= kHalfTaps; ++k) {
-            const double sinc = (k == 0) ? 1.0 : std::sin(pi * kCutoff * k) / (pi * kCutoff * k);
-            const double win = 0.5 + 0.5 * std::cos(pi * static_cast<double>(k) / static_cast<double>(kHalfTaps));
-            const double val = kCutoff * sinc * win;
-            kernel[static_cast<size_t>(k + kHalfTaps)] = val;
-            ksum += val;
-        }
-        for (double& v : kernel) v /= ksum;
+        static const auto kKernel = []() {
+            constexpr double kCutoff = 0.475;
+            constexpr double pi      = 3.14159265358979323846;
+            std::array<float, 2 * kHalfTaps + 1> k{};
+            double ksum = 0.0;
+            for (int t = -kHalfTaps; t <= kHalfTaps; ++t) {
+                const double sinc = (t == 0) ? 1.0 : std::sin(pi * kCutoff * t) / (pi * kCutoff * t);
+                const double win  = 0.5 + 0.5 * std::cos(pi * static_cast<double>(t) / static_cast<double>(kHalfTaps));
+                const double val  = kCutoff * sinc * win;
+                k[static_cast<size_t>(t + kHalfTaps)] = static_cast<float>(val);
+                ksum += val;
+            }
+            for (float& v : k) v = static_cast<float>(v / ksum);
+            return k;
+        }();
 
-        const size_t n_in = input.size();
+        const size_t n_in  = input.size();
         const size_t n_out = (n_in + 1) / 2;
         std::vector<float> out(n_out);
-        for (size_t i = 0; i < n_out; ++i) {
+        const size_t i_lo = std::min(n_out, static_cast<size_t>((kHalfTaps + 1) / 2));
+        const size_t i_hi = (n_in > static_cast<size_t>(kHalfTaps))
+                                ? std::min(n_out, (n_in - static_cast<size_t>(kHalfTaps) + 1) / 2)
+                                : i_lo;
+        auto eval_edge = [&](size_t i) {
             const ptrdiff_t center = static_cast<ptrdiff_t>(i * 2);
-            double acc = 0.0;
+            float acc = 0.0f;
             for (int k = -kHalfTaps; k <= kHalfTaps; ++k) {
-                ptrdiff_t idx = center + k;
+                const ptrdiff_t idx = center + k;
                 if (idx >= 0 && static_cast<size_t>(idx) < n_in) {
-                    acc += static_cast<double>(input[static_cast<size_t>(idx)]) * kernel[static_cast<size_t>(k + kHalfTaps)];
+                    acc += input[static_cast<size_t>(idx)] * kKernel[static_cast<size_t>(k + kHalfTaps)];
                 }
             }
-            out[i] = static_cast<float>(acc);
+            out[i] = acc;
+        };
+        for (size_t i = 0; i < i_lo; ++i) eval_edge(i);
+        const float* inp = input.data();
+        const float* kp  = kKernel.data();
+        for (size_t i = i_lo; i < i_hi; ++i) {
+            const float* base = inp + i * 2 - kHalfTaps;
+            float acc = 0.0f;
+            for (int tap = 0; tap <= 2 * kHalfTaps; ++tap) acc += base[tap] * kp[tap];
+            out[i] = acc;
         }
+        for (size_t i = i_hi; i < n_out; ++i) eval_edge(i);
         return out;
     }
 
@@ -459,18 +771,26 @@ StereoBuffer render_studio_mixdown(
     const std::array<StemMixerState, kNumStems>&          mixers,
     const MasterPlaybackState&                            master,
     ExportPreset                                          preset,
-    const std::array<StereoBuffer, kNumStems>*            pitch_edited_stems) {
+    double                                                range_start_sec,
+    double                                                range_end_sec,
+    bool                                                  bake_fx_and_key,
+    const StereoBuffer*                                   chords_synth,
+    const ChordTrackMixerState*                           chords_mixer) {
     // Determine output length and sample rate
     size_t max_frames = 0;
     int    sr         = 44100;
     for (int i = 0; i < kNumStems; ++i) {
-        const auto& sb = (pitch_edited_stems && !(*pitch_edited_stems)[static_cast<size_t>(i)].empty())
-                             ? (*pitch_edited_stems)[static_cast<size_t>(i)]
-                             : stems[static_cast<size_t>(i)];
+        const auto& sb = stems[static_cast<size_t>(i)];
         if (sb.num_frames() > max_frames) {
             max_frames = sb.num_frames();
             sr         = sb.sample_rate;
         }
+    }
+    const bool allow_chords_track =
+        (preset == ExportPreset::CustomMix) && chords_synth && chords_mixer && !chords_synth->empty();
+    if (allow_chords_track && chords_synth->num_frames() > max_frames) {
+        max_frames = chords_synth->num_frames();
+        if (chords_synth->sample_rate > 0) sr = chords_synth->sample_rate;
     }
     if (max_frames == 0) return {};
 
@@ -513,6 +833,9 @@ StereoBuffer render_studio_mixdown(
             break;
         }
     }
+    if (allow_chords_track && chords_mixer->solo) {
+        any_solo = true;
+    }
 
     StereoBuffer mix;
     mix.sample_rate = sr;
@@ -525,9 +848,7 @@ StereoBuffer render_studio_mixdown(
     for (int s = 0; s < kNumStems; ++s) {
         const auto& mx = eff_mixers[static_cast<size_t>(s)];
         if (mx.mute || (any_solo && !mx.solo)) continue;
-        const auto& src = (pitch_edited_stems && !(*pitch_edited_stems)[static_cast<size_t>(s)].empty())
-                              ? (*pitch_edited_stems)[static_cast<size_t>(s)]
-                              : stems[static_cast<size_t>(s)];
+        const auto& src = stems[static_cast<size_t>(s)];
         if (src.empty()) continue;
 
         const size_t n = std::min(max_frames, src.num_frames());
@@ -535,7 +856,10 @@ StereoBuffer render_studio_mixdown(
         const auto& ducks = duck_regions[static_cast<size_t>(s)];
 
         StereoEq3Band eq;
-        eq.configure(static_cast<float>(sr), mx.eq);
+        const bool use_eq = bake_fx_and_key && mx.eq.enabled;
+        if (use_eq) {
+            eq.configure(static_cast<float>(sr), mx.eq);
+        }
 
         // Equal-power stereo balance/pan law (pan = 0 -> gain_l = 1.0, gain_r = 1.0)
         const float p = std::clamp(mx.pan, -1.0f, 1.0f);
@@ -551,7 +875,7 @@ StereoBuffer render_studio_mixdown(
                 l *= dg;
                 r *= dg;
             }
-            if (mx.eq.enabled) {
+            if (use_eq) {
                 eq.process_sample(l, r);
             }
             mix.left[i]  += l * gain * pan_l;
@@ -559,9 +883,29 @@ StereoBuffer render_studio_mixdown(
         }
     }
 
-    // Apply master pitch/speed if non-identity
+    // Mix Chords synth audio track if unmuted (and passes solo gate!) in CustomMix
+    if (allow_chords_track && !chords_mixer->mute && (!any_solo || chords_mixer->solo)) {
+        const size_t n   = std::min(max_frames, chords_synth->num_frames());
+        const bool has_r = (chords_synth->right.size() >= n);
+        const float g    = std::clamp(chords_mixer->gain, 0.0f, 2.0f);
+        for (size_t i = 0; i < n; ++i) {
+            mix.left[i]  += chords_synth->left[i] * g;
+            mix.right[i] += (has_r ? chords_synth->right[i] : chords_synth->left[i]) * g;
+        }
+    }
+
+    // Optional timeline range slice (e.g. Loop [L1..L2]) AFTER per-track EQ warm-up & ducking,
+    // and BEFORE master speed/transpose so timestamps match the Studio timeline exactly!
+    if (range_end_sec > range_start_sec + 0.05) {
+        const double total_dur = mix.duration_sec();
+        const double s0 = std::clamp(range_start_sec, 0.0, std::max(0.0, total_dur - 0.05));
+        const double s1 = std::clamp(range_end_sec, s0 + 0.05, total_dur);
+        mix = slice_stereo_buffer(mix, s0, s1);
+    }
+
+    // Apply master pitch/speed if baking FX and non-identity
     const float total_semi = master.transpose_semitones + master.fine_cents * 0.01f;
-    if (std::abs(master.speed - 1.0f) > 1e-4f || std::abs(total_semi) > 1e-4f) {
+    if (bake_fx_and_key && (std::abs(master.speed - 1.0f) > 1e-4f || std::abs(total_semi) > 1e-4f)) {
         mix = pitch_time_process_stereo(mix, master.speed, total_semi, master.preserve_formants, 0.0f, 0.0f);
     }
 

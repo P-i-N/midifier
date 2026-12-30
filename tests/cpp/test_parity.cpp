@@ -5,10 +5,9 @@
 #include "core/harmony.hpp"
 #include "core/htdemucs.hpp"
 #include "core/models.hpp"
-#include "core/pitch_synth.hpp"
-#include "core/pitch_tracker.hpp"
 #include "core/roformer.hpp"
 #include "core/sections.hpp"
+#include "core/stem_fission.hpp"
 #include "core/time_stretch.hpp"
 #include "core/vk_engine.hpp"
 #include "core/youtube_dl.hpp"
@@ -388,6 +387,89 @@ int main(int argc, char** argv) {
             require_cond(ha_dor.key.tonic_pc == 2 && ha_dor.key.mode == stem::ScaleMode::Dorian,
                          "Must distinguish D Dorian from C Major / A Minor!");
 
+            // (c2) Real-world chord robustness: silent-bass intro (-48 dB 58Hz A#1 separator hum)
+            // + electric-guitar 5th-harmonic D# bleed on Bm + adjacent G# bleed on F#m.
+            {
+                struct BarSpec {
+                    bool has_bass;
+                    int bass_midi;
+                    std::vector<int> notes;
+                    int bleed_midi;     // -1 if none
+                    float bleed_amp;
+                };
+                // 8-bar A Major pop song: quiet bass-less intro (bars 0..3) + full band (bars 4..7)
+                // Pattern: A -> F#m -> D -> E | A -> Bm -> D -> E
+                const std::vector<BarSpec> song = {
+                    {false, 45, {57, 61, 64}, -1, 0.0f},     // A   (intro, -48 dB A#1 bass hum!)
+                    {false, 42, {54, 57, 61}, 68, 0.07f},    // F#m (intro + G# adjacent bleed + bass hum)
+                    {false, 38, {50, 54, 57}, -1, 0.0f},     // D   (intro + bass hum)
+                    {false, 40, {52, 56, 59}, -1, 0.0f},     // E   (intro + bass hum)
+                    {true,  45, {57, 61, 64}, -1, 0.0f},     // A   (chorus)
+                    {true,  47, {59, 62, 66}, 63, 0.08f},    // Bm  (chorus + D# 5th-harmonic bleed -> must NOT become B7!)
+                    {true,  38, {50, 54, 57}, -1, 0.0f},     // D   (chorus)
+                    {true,  40, {52, 56, 59}, -1, 0.0f},     // E   (chorus)
+                };
+                const int bar_samp = kSr * 2;
+                const size_t total = song.size() * static_cast<size_t>(bar_samp);
+                std::array<stem::StereoBuffer, stem::kNumStems> st;
+                auto& gtr  = st[static_cast<size_t>(stem::StemKind::EGuitar)];
+                auto& bass = st[static_cast<size_t>(stem::StemKind::Bass)];
+                gtr.sample_rate = bass.sample_rate = kSr;
+                gtr.left.assign(total, 0.0f);  gtr.right.assign(total, 0.0f);
+                bass.left.assign(total, 0.0f); bass.right.assign(total, 0.0f);
+
+                for (size_t bi = 0; bi < song.size(); ++bi) {
+                    const auto& b = song[bi];
+                    const double fb = 440.0 * std::pow(2.0, (b.bass_midi - 69) / 12.0);
+                    for (int n = 0; n < bar_samp; ++n) {
+                        const double t = static_cast<double>(n) / kSr;
+                        // In silent-bass intro bars, inject -48 dB 58.27 Hz (A#1) separator hum!
+                        const float bv = b.has_bass
+                            ? static_cast<float>(0.42 * std::sin(2.0 * 3.14159265 * fb * t) +
+                                                 0.10 * std::sin(4.0 * 3.14159265 * fb * t))
+                            : static_cast<float>(0.004 * std::sin(2.0 * 3.14159265 * 58.27 * t));
+                        float gv = 0.0f;
+                        for (int m : b.notes) {
+                            const double fm = 440.0 * std::pow(2.0, (m - 69) / 12.0);
+                            // Rich guitar timbre with 2nd + 3rd harmonics
+                            gv += static_cast<float>(0.20 * std::sin(2.0 * 3.14159265 * fm * t) +
+                                                     0.09 * std::sin(4.0 * 3.14159265 * fm * t) +
+                                                     0.05 * std::sin(6.0 * 3.14159265 * fm * t));
+                        }
+                        if (b.bleed_midi >= 0) {
+                            const double fbl = 440.0 * std::pow(2.0, (b.bleed_midi - 69) / 12.0);
+                            gv += b.bleed_amp * static_cast<float>(std::sin(2.0 * 3.14159265 * fbl * t));
+                        }
+                        const size_t pos = bi * static_cast<size_t>(bar_samp) + static_cast<size_t>(n);
+                        bass.left[pos] = bass.right[pos] = bv;
+                        gtr.left[pos]  = gtr.right[pos]  = gv;
+                    }
+                }
+                const auto bg = stem::make_regular_beat_grid(120.0, 4, 4, 0.0, static_cast<double>(total) / kSr);
+                const auto ha_pop = stem::analyze_harmony_from_stems(st, {}, bg);
+                std::cout << "  [M2 POP]  Silent-bass+overtones -> Key=" << ha_pop.key.label() << " Chords:";
+                for (const auto& c : ha_pop.chords) std::cout << " " << c.label();
+                std::cout << "\n";
+                require_cond(ha_pop.key.tonic_pc == 9 && ha_pop.key.mode == stem::ScaleMode::Ionian,
+                             "Pop song must detect A Major despite silent-bass A#1 hum");
+                require_cond(ha_pop.chords.size() == 8, "Must detect clean 8 bar chords without glitch blips");
+                for (const auto& c : ha_pop.chords) {
+                    require_cond(c.root_pc != 10, "Must never hallucinate A# chord from -48 dB bass hum");
+                    require_cond(!(c.root_pc == 11 && c.quality == "7"),
+                                 "Must not misclassify Bm + D# harmonic bleed as non-diatonic B7");
+                    require_cond(!(c.root_pc == 6 && c.quality == "sus2"),
+                                 "Must not misclassify F#m + G# bleed as F#sus2");
+                }
+                require_cond(ha_pop.chords[0].root_pc == 9  && ha_pop.chords[0].quality == "",  "Bar 0 -> A");
+                require_cond(ha_pop.chords[1].root_pc == 6  && ha_pop.chords[1].quality == "m", "Bar 1 -> F#m");
+                require_cond(ha_pop.chords[2].root_pc == 2  && ha_pop.chords[2].quality == "",  "Bar 2 -> D");
+                require_cond(ha_pop.chords[3].root_pc == 4  && ha_pop.chords[3].quality == "",  "Bar 3 -> E");
+                require_cond(ha_pop.chords[4].root_pc == 9  && ha_pop.chords[4].quality == "",  "Bar 4 -> A");
+                require_cond(ha_pop.chords[5].root_pc == 11 && ha_pop.chords[5].quality == "m", "Bar 5 -> Bm");
+                require_cond(ha_pop.chords[6].root_pc == 2  && ha_pop.chords[6].quality == "",  "Bar 6 -> D");
+                require_cond(ha_pop.chords[7].root_pc == 4  && ha_pop.chords[7].quality == "",  "Bar 7 -> E");
+            }
+
             // (d) Song Section SSM test on 16-bar A-B-A-B contrasting form
             std::array<stem::StereoBuffer, stem::kNumStems> sec_stems;
             const size_t n16 = 16ULL * kSr * 2ULL; // 32s = 16 bars @ 120 BPM
@@ -643,361 +725,92 @@ int main(int argc, char** argv) {
                 require_cond(od_cho_txt.find("Guitar Tuning: Open D (D A D F# A d)") != std::string::npos &&
                              od_cho_txt.find("{capo: 2}") != std::string::npos,
                              "ChordPro chord chart includes Open D tuning comment and {capo: 2}");
-                std::filesystem::remove_all(tmp_dir);
-            }
-        }
 
-        // 9. M3 DSP Tests: pYIN + Viterbi Pitch Tracker, Auto-Tune Scale Lock, Formant-Preserving TD-PSOLA & Harmonies
-        {
-            constexpr int kSr = 44100;
-            // Synthesize 2.0s monophonic vocal-like phrase:
-            //   [0.00..0.85s]: A4 (440 Hz, MIDI 69.0) with natural +-20 cent 6 Hz vibrato
-            //   [0.85..1.05s]: Unvoiced consonant 's' (high-frequency noise)
-            //   [1.05..1.90s]: Flat C#5 (MIDI 72.65 = 35 cents flat of C#5=73.0)
-            stem::StereoBuffer vox;
-            vox.sample_rate = kSr;
-            vox.left.assign(kSr * 2, 0.0f);
-            vox.right.assign(kSr * 2, 0.0f);
-            double phase = 0.0;
-            uint32_t lcg = 1234567u;
-            for (int i = 0; i < kSr * 2; ++i) {
-                const double t = static_cast<double>(i) / kSr;
-                float s = 0.0f;
-                if (t >= 0.05 && t < 0.85) {
-                    const double semi = 69.0 + 0.20 * std::sin(2.0 * 3.14159265 * 6.0 * t);
-                    const double f0   = 440.0 * std::pow(2.0, (semi - 69.0) / 12.0);
-                    phase += 2.0 * 3.14159265 * f0 / kSr;
-                    const float env = static_cast<float>(std::min(1.0, std::min((t - 0.05) / 0.01, (0.85 - t) / 0.01)));
-                    s = env * static_cast<float>(0.45 * std::sin(phase) + 0.22 * std::sin(2.0 * phase) + 0.10 * std::sin(3.0 * phase));
-                } else if (t >= 0.88 && t < 1.02) {
-                    lcg = lcg * 1664525u + 1013904223u;
-                    const float n = (static_cast<float>(lcg & 0xFFFFu) / 32768.0f) - 1.0f;
-                    s = 0.06f * n;
-                } else if (t >= 1.05 && t < 1.90) {
-                    const double f0 = 440.0 * std::pow(2.0, (72.65 - 69.0) / 12.0);
-                    phase += 2.0 * 3.14159265 * f0 / kSr;
-                    const float env = static_cast<float>(std::min(1.0, std::min((t - 1.05) / 0.01, (1.90 - t) / 0.01)));
-                    s = env * static_cast<float>(0.45 * std::sin(phase) + 0.20 * std::sin(2.0 * phase));
-                }
-                vox.left[static_cast<size_t>(i)]  = s;
-                vox.right[static_cast<size_t>(i)] = s;
-            }
+                // 7) Guitar Chord Simplification (This One & All) across Standard, Capo, and Open D!
+                {
+                    stem::KeyScaleResult c_key;
+                    c_key.tonic_pc = 0; c_key.mode = stem::ScaleMode::Ionian; c_key.confidence = 0.95f;
+                    bool chg = false;
 
-            auto pt = stem::analyze_stem_pitch(vox, 65.0f, 1350.0f);
-            std::cout << "  [M3 pYIN] Detected " << pt.blobs.size() << " pitch blobs:";
-            for (const auto& b : pt.blobs) {
-                std::cout << " [" << std::fixed << std::setprecision(2) << b.detected_semi
-                          << " (" << b.start_sec << "-" << b.end_sec << "s)]";
-            }
-            std::cout << "\n";
-            require_cond(pt.blobs.size() == 2, "pYIN must segment into exactly 2 voiced blobs separated by unvoiced consonant");
-            require_cond(std::abs(pt.blobs[0].detected_semi - 69.0f) < 0.08f, "Blob 0 pitch must match A4 (69.0) within 8 cents");
-            require_cond(std::abs(pt.blobs[1].detected_semi - 72.65f) < 0.08f, "Blob 1 pitch must match 72.65 within 8 cents");
+                    // C6 -> C (classic open C instead of awkward 4-finger/barre C6!)
+                    const auto c6_in   = make_ch(0, "6");
+                    const auto c6_simp = stem::simplify_chord_for_guitar(c6_in, 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    std::cout << "  [M2 SIMP] C6 -> " << c6_simp.label(0)
+                              << " (diff " << std::fixed << std::setprecision(2)
+                              << stem::guitar_voicing_difficulty(stem::guitar_voicing_for_chord(c6_in, 0)) << " -> "
+                              << stem::guitar_voicing_difficulty(stem::guitar_voicing_for_chord(c6_simp, 0)) << ")\n";
+                    require_cond(chg && c6_simp.label(0) == "C", "C6 must simplify to open C");
+                    require_cond(stem::guitar_voicing_difficulty(stem::guitar_voicing_for_chord(c6_simp, 0)) <
+                                     stem::guitar_voicing_difficulty(stem::guitar_voicing_for_chord(c6_in, 0)),
+                                 "Simplified C6 must be strictly easier to finger");
 
-            // Test Auto-Tune snapping flat 72.65 -> exact C#5 (73.00) in A Major, plus TD-PSOLA +3 st pitch shift verification!
-            stem::HarmonicAnalysis ha_amaj;
-            ha_amaj.analyzed     = true;
-            ha_amaj.key.tonic_pc = 9; // A
-            ha_amaj.key.mode     = stem::ScaleMode::Ionian;
+                    // F barre -> open Fmaj7, Bm barre -> open Bm7, C#m7b5 -> open Em, G#dim -> open E7
+                    const auto f_simp = stem::simplify_chord_for_guitar(make_ch(5, ""), 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    require_cond(chg && f_simp.label(0) == "Fmaj7", "F barre simplifies to open Fmaj7");
+                    const auto bm_simp = stem::simplify_chord_for_guitar(make_ch(11, "m"), 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    require_cond(chg && bm_simp.label(0) == "Bm7", "Bm barre simplifies to open Bm7");
+                    const auto csm7b5_simp = stem::simplify_chord_for_guitar(make_ch(1, "m7b5"), 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    require_cond(chg && csm7b5_simp.label(0) == "Em", "C#m7b5 simplifies to open Em");
+                    const auto gsdim_simp = stem::simplify_chord_for_guitar(make_ch(8, "dim"), 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    require_cond(chg && gsdim_simp.label(0) == "E7", "G#dim simplifies to open E7");
 
-            pt.autotune.enabled         = true;
-            pt.autotune.scale_lock_mode = stem::ScaleLockMode::DetectedKey;
-            pt.autotune.retune_speed_ms = 0.0f;
-            pt.autotune.amount          = 1.0f;
-            pt.autotune.vibrato_preserve = 0.0f;
+                    // Slash chords (Am7/G -> Am7, Gsus2/A -> G)
+                    const auto am7g_simp = stem::simplify_chord_for_guitar(make_ch(9, "m7", 7), 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    require_cond(chg && am7g_simp.label(0) == "Am7", "Am7/G simplifies to open Am7");
+                    const auto gsus_simp = stem::simplify_chord_for_guitar(make_ch(7, "sus2", 9), 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                    require_cond(chg && gsus_simp.label(0) == "G", "Gsus2/A simplifies to open G");
 
-            // Also shift Blob 0 up +3 semitones (A4 69 -> C5 72) via Melodyne target_semi override? Let's test pure Auto-Tune first!
-            const auto tuned_wav = stem::synthesize_pitch_edited_stem(vox, pt, ha_amaj);
-            require_cond(tuned_wav.num_frames() == vox.num_frames(), "TD-PSOLA preserves exact frame count");
-            for (float v : tuned_wav.left) require_cond(std::isfinite(v), "TD-PSOLA output must be finite");
-
-            const auto retracked = stem::analyze_stem_pitch(tuned_wav, 65.0f, 1350.0f);
-            require_cond(retracked.blobs.size() >= 2, "Re-tracked Auto-Tuned audio keeps 2 blobs");
-            std::cout << "  [M3 PSOLA] Auto-Tuned Blob 1: " << std::fixed << std::setprecision(2)
-                      << pt.blobs[1].detected_semi << " -> " << retracked.blobs[1].detected_semi << " (target 73.00)\n";
-            require_cond(std::abs(retracked.blobs[1].detected_semi - 73.0f) < 0.15f, "Auto-Tuned TD-PSOLA must land on C#5 (73.00) within 15 cents");
-
-            // Test explicit Melodyne +3 st shift on Blob 0 (A4 69 -> C5 72) with Auto-Tune off
-            // AND verify Blob 1 (untouched) stays bit-exact & zero-click!
-            pt.autotune.enabled    = false;
-            pt.blobs[0].target_semi = 72.0f;
-            pt.blobs[0].user_edited = true;
-            const auto shifted_wav  = stem::synthesize_pitch_edited_stem(vox, pt, ha_amaj);
-            const auto retracked_sh = stem::analyze_stem_pitch(shifted_wav, 65.0f, 1350.0f);
-            std::cout << "  [M3 BLOB] Melodyne +3st Blob 0: 69.00 -> " << std::fixed << std::setprecision(2)
-                      << retracked_sh.blobs[0].detected_semi << " (target 72.00)\n";
-            require_cond(std::abs(retracked_sh.blobs[0].detected_semi - 72.0f) < 0.18f, "Melodyne +3st blob shift must land on C5 (72.00) within 18 cents");
-
-            // Check untouched region around 1.50s..1.85s is 100% bit-exact untouched original vocal!
-            double untouched_err = 0.0;
-            for (int i = static_cast<int>(1.50 * kSr); i < static_cast<int>(1.85 * kSr); ++i) {
-                untouched_err = std::max(untouched_err, std::abs(static_cast<double>(shifted_wav.left[i] - vox.left[i])));
-            }
-            require_cond(untouched_err < 1e-6, "Untouched vocal spans must bypass pitch processing bit-for-bit");
-
-            // Test pitch DOWN -5 semitones (A4 69 -> E4 64) with zero clicks/cracks (max sample step check!)
-            pt.blobs[0].target_semi = 64.0f;
-            const auto down_wav = stem::synthesize_pitch_edited_stem(vox, pt, ha_amaj);
-            const auto retracked_dn = stem::analyze_stem_pitch(down_wav, 65.0f, 1350.0f);
-            float max_step_in = 0.0f, max_step_dn = 0.0f;
-            size_t max_step_i = 0;
-            for (size_t i = 1; i < down_wav.left.size(); ++i) {
-                max_step_in = std::max(max_step_in, std::abs(vox.left[i] - vox.left[i - 1]));
-                const float st = std::abs(down_wav.left[i] - down_wav.left[i - 1]);
-                if (st > max_step_dn) { max_step_dn = st; max_step_i = i; }
-            }
-            std::cout << "  [M3 DOWN] Melodyne -5st Blob 0: 69.00 -> " << std::fixed << std::setprecision(2)
-                      << retracked_dn.blobs[0].detected_semi << " (target 64.00, max_step=" << max_step_dn
-                      << " @ " << (static_cast<double>(max_step_i) / kSr) << "s vs in=" << max_step_in << ")\n";
-            require_cond(std::abs(retracked_dn.blobs[0].detected_semi - 64.0f) < 0.22f, "Melodyne -5st blob shift must land on E4 (64.00) within 22 cents");
-            require_cond(max_step_dn <= max_step_in * 1.6f + 0.04f, "Pitch-down vocal synthesis must have zero cracks or discontinuities");
-
-            // Test Group Pitch Shift (-2st on both blobs) + Group Proportional Time-Stretch (0.85x)
-            auto pt_grp = pt;
-            pt_grp.blobs[0].target_semi = pt_grp.blobs[0].detected_semi - 2.0f;
-            pt_grp.blobs[1].target_semi = pt_grp.blobs[1].detected_semi - 2.0f;
-            const double g_t0 = pt_grp.blobs[0].start_sec;
-            for (auto& b : pt_grp.blobs) {
-                const double ns = g_t0 + (b.start_sec - g_t0) * 0.85;
-                const double ne = g_t0 + (b.end_sec - g_t0) * 0.85;
-                b.time_offset_start = ns - b.start_sec;
-                b.time_offset_end   = ne - b.end_sec;
-                b.user_edited       = true;
-            }
-            const auto grp_wav = stem::synthesize_pitch_edited_stem(vox, pt_grp, ha_amaj);
-            require_cond(grp_wav.num_frames() == vox.num_frames(), "Group stretch preserves frame count");
-            float max_step_grp = 0.0f;
-            for (size_t i = 1; i < grp_wav.left.size(); ++i) {
-                require_cond(std::isfinite(grp_wav.left[i]), "Group stretch output must be finite");
-                max_step_grp = std::max(max_step_grp, std::abs(grp_wav.left[i] - grp_wav.left[i - 1]));
-            }
-            const auto retracked_grp = stem::analyze_stem_pitch(grp_wav, 65.0f, 1350.0f);
-            require_cond(retracked_grp.blobs.size() >= 2, "Group pitch+stretch keeps 2 clean blobs");
-            std::cout << "  [M3 GRP]  Group -2st & 0.85x stretch: Blob0=" << std::fixed << std::setprecision(2)
-                      << retracked_grp.blobs[0].detected_semi << " Blob1=" << retracked_grp.blobs[1].detected_semi
-                      << " end1=" << retracked_grp.blobs[1].end_sec << "s (orig " << pt.blobs[1].end_sec << "s)\n";
-            require_cond(std::abs(retracked_grp.blobs[0].detected_semi - (pt.blobs[0].detected_semi - 2.0f)) < 0.25f, "Group Blob 0 shifted -2st");
-            require_cond(std::abs(retracked_grp.blobs[1].detected_semi - (pt.blobs[1].detected_semi - 2.0f)) < 0.25f, "Group Blob 1 shifted -2st");
-            require_cond(retracked_grp.blobs[1].end_sec < pt.blobs[1].end_sec - 0.15, "Group 0.85x stretch compressed Blob 1 end time");
-            require_cond(max_step_grp <= max_step_in * 1.8f + 0.05f, "Group pitch+stretch must have zero clicks/cracks");
-
-            // Test Diatonic Harmony interval helper in C Major: C(60)+2 -> E(64), D(62)+2 -> F(65)
-            const uint16_t cmaj_mask = stem::scale_mode_pitch_mask(0, stem::ScaleMode::Ionian);
-            require_cond(std::abs(stem::shift_midi_diatonic(60.0f, 2, cmaj_mask) - 64.0f) < 1e-4f, "C + diatonic 3rd = E");
-            require_cond(std::abs(stem::shift_midi_diatonic(62.0f, 2, cmaj_mask) - 65.0f) < 1e-4f, "D + diatonic 3rd = F");
-
-            // Test Blob Split & Glue
-            const int split_id = stem::split_pitch_blob(pt, pt.blobs[0].id, 0.45);
-            require_cond(split_id >= 0 && pt.blobs.size() == 3, "Split blob creates 3rd blob");
-            const int glued_id = stem::glue_pitch_blobs(pt, pt.blobs[0].id, split_id);
-            require_cond(glued_id >= 0 && pt.blobs.size() == 2, "Glue blob restores 2 blobs");
-
-            // 8b. State-of-the-Art Tony 3-State HMM + SuperFlux Note Segmentation Stress Tests
-            auto synth_vocal = [&](double dur_s, auto f0_and_amp_fn) -> stem::StereoBuffer {
-                stem::StereoBuffer sb;
-                sb.sample_rate = kSr;
-                const size_t nf = static_cast<size_t>(std::llround(dur_s * kSr));
-                sb.left.assign(nf, 0.0f);
-                sb.right.assign(nf, 0.0f);
-                double ph = 0.0;
-                for (size_t i = 0; i < nf; ++i) {
-                    const double t = static_cast<double>(i) / kSr;
-                    double midi = 69.0, amp = 0.0;
-                    f0_and_amp_fn(t, midi, amp);
-                    const double hz = 440.0 * std::pow(2.0, (midi - 69.0) / 12.0);
-                    ph += 2.0 * M_PI * hz / kSr;
-                    // Harmonic-rich vocal-like timbre (fundamental + 2nd + 3rd + 4th harmonic)
-                    const float v = static_cast<float>(amp * (0.48 * std::sin(ph) + 0.28 * std::sin(2.0 * ph) +
-                                                              0.15 * std::sin(3.0 * ph) + 0.09 * std::sin(4.0 * ph)));
-                    sb.left[i]  = v;
-                    sb.right[i] = v;
-                }
-                return sb;
-            };
-
-            // (1) Expressive Wide Vibrato (A4 +/- 0.85 st @ 5.8 Hz) -> MUST remain 1 single clean note blob!
-            {
-                const auto vib_wav = synth_vocal(1.2, [](double t, double& m, double& a) {
-                    if (t >= 0.10 && t < 1.10) {
-                        const double env = std::min(1.0, (t - 0.10) / 0.015) * std::min(1.0, (1.10 - t) / 0.015);
-                        m = 69.0 + 0.85 * std::sin(2.0 * M_PI * 5.8 * (t - 0.10));
-                        a = 0.55 * env;
+                    // Already easy open chords stay unchanged!
+                    for (const auto& easy : {make_ch(4, "m"), make_ch(0, ""), make_ch(7, ""), make_ch(9, "m")}) {
+                        const auto stay = stem::simplify_chord_for_guitar(easy, 0, 0, stem::GuitarTuning::Standard, &c_key, &chg);
+                        require_cond(!chg && stay.label(0) == easy.label(0),
+                                     "Already-easy open chord " + easy.label(0) + " stays unchanged");
                     }
-                });
-                const auto vt = stem::analyze_stem_pitch(vib_wav, 65.0f, 1350.0f);
-                std::cout << "  [M3 SEG1] Wide Vibrato (+/-0.85st @ 5.8Hz): " << vt.blobs.size()
-                          << " blob(s), pitch=" << std::fixed << std::setprecision(2)
-                          << (vt.blobs.empty() ? 0.0f : vt.blobs[0].detected_semi) << "\n";
-                require_cond(vt.blobs.size() == 1, "Wide vibrato must stay 1 single note blob");
-                require_cond(std::abs(vt.blobs[0].detected_semi - 69.0f) < 0.15f, "Wide vibrato center pitch must land on A4 (69.00)");
-            }
 
-            // (2) Repeated Same-Pitch Legato Syllables (A4 - A4 - A4 with soft amplitude dip + re-attack, zero silence!)
-            {
-                const auto rep_wav = synth_vocal(1.6, [](double t, double& m, double& a) {
-                    m = 69.0;
-                    if (t >= 0.10 && t < 1.45) {
-                        double env = std::min(1.0, (t - 0.10) / 0.015) * std::min(1.0, (1.45 - t) / 0.015);
-                        // Two soft legato syllable dips at t=0.55s and t=1.00s (-12 dB dip + consonant brightness)
-                        for (double dip_t : {0.55, 1.00}) {
-                            const double dt = (t - dip_t) / 0.025;
-                            env *= (1.0 - 0.78 * std::exp(-dt * dt));
+                    // Capo & Open D aware simplification: Eb6 @ Capo 3 (=C6 shape) -> Eb (open C shape);
+                    // Bb6 @ Capo 3 (=2-finger open G6 {3,2,0,0,0,0}) is already effortless; D6 in Open D -> all-open D!
+                    const auto eb6_simp = stem::simplify_chord_for_guitar(make_ch(3, "6"), 0, 3, stem::GuitarTuning::Standard, nullptr, &chg);
+                    require_cond(chg && eb6_simp.label(0) == "D#", "Eb6 @ Capo 3 (=C6 shape) simplifies to Eb (open C shape)");
+                    const auto bb6_g6_d = stem::guitar_voicing_difficulty(stem::guitar_voicing_for_chord(make_ch(10, "6"), -3));
+                    require_cond(bb6_g6_d < 0.6, "Bb6 @ Capo 3 (2-finger open G6) is already effortless");
+                    const auto d6_od = stem::simplify_chord_for_guitar(make_ch(2, "6"), 0, 0, stem::GuitarTuning::OpenD, nullptr, &chg);
+                    require_cond(chg && d6_od.label(0) == "D", "D6 in Open D simplifies to all-open D");
+
+                    // Batch Simplify All leaves easy chords intact and simplifies complex ones
+                    auto ha_batch = make_ha(0, stem::ScaleMode::Ionian, {
+                        {0, "6",  0.0,  2.0}, // C6 -> C
+                        {4, "m",  2.0,  4.0}, // Em -> unchanged
+                        {5, "",   4.0,  6.0}, // F  -> Fmaj7
+                        {7, "",   6.0,  8.0}, // G  -> unchanged
+                    });
+                    const int n_simp = stem::simplify_all_chords_for_guitar(ha_batch, 0, 0, stem::GuitarTuning::Standard);
+                    std::cout << "  [M2 SIMP] Batch Simplify All (C6-Em-F-G) -> " << n_simp << " changed:";
+                    for (const auto& c : ha_batch.chords) std::cout << " " << c.label(0);
+                    std::cout << "\n";
+                    require_cond(n_simp == 2 && ha_batch.chords[0].label(0) == "C" && ha_batch.chords[1].label(0) == "Em" &&
+                                 ha_batch.chords[2].label(0) == "Fmaj7" && ha_batch.chords[3].label(0) == "G",
+                                 "Simplify All simplifies only C6 and F while preserving Em and G");
+                }
+
+                // 8) Boundary-safe find_chord_index_at (exact boundary + sub-sample rounding tolerance)
+                {
+                    const auto ha_bnd = make_ha(0, stem::ScaleMode::Ionian, {
+                        {0, "", 0.000000, 0.5002918369},
+                        {9, "m", 0.5002918369, 1.0005836738},
+                        {5, "", 1.0005836738, 1.5008755107},
+                        {7, "", 1.5008755107, 2.0011673476},
+                    });
+                    for (size_t i = 0; i < ha_bnd.chords.size(); ++i) {
+                        const double t0 = ha_bnd.chords[i].start_sec;
+                        require_cond(stem::find_chord_index_at(ha_bnd.chords, t0) == static_cast<int>(i),
+                                     "Exact chord start selects chord i (never i-1)");
+                        if (i > 0) {
+                            require_cond(stem::find_chord_index_at(ha_bnd.chords, t0 - 1.5e-5) == static_cast<int>(i),
+                                         "Sub-sample -15us boundary jitter still selects chord i");
                         }
-                        a = 0.55 * env;
                     }
-                });
-                const auto rt = stem::analyze_stem_pitch(rep_wav, 65.0f, 1350.0f);
-                std::cout << "  [M3 SEG2] Repeated Same-Pitch Legato (3x A4): " << rt.blobs.size() << " blob(s)\n";
-                require_cond(rt.blobs.size() == 3, "Repeated same-pitch legato syllables must split into 3 blobs");
-                for (const auto& b : rt.blobs) {
-                    require_cond(std::abs(b.detected_semi - 69.0f) < 0.15f, "Repeated A4 syllables must all pitch at 69.00");
                 }
-            }
-
-            // (3) Vocal Attack Scoop (-2.5 st upward scoop over 75 ms into sustained C5 = 72.0) -> 1 clean blob at 72.00!
-            {
-                const auto scoop_wav = synth_vocal(1.1, [](double t, double& m, double& a) {
-                    if (t >= 0.10 && t < 0.95) {
-                        const double env = std::min(1.0, (t - 0.10) / 0.015) * std::min(1.0, (0.95 - t) / 0.015);
-                        const double u   = std::clamp((t - 0.10) / 0.075, 0.0, 1.0);
-                        m = 69.5 + 2.5 * (1.0 - (1.0 - u) * (1.0 - u));
-                        a = 0.55 * env;
-                    }
-                });
-                const auto st = stem::analyze_stem_pitch(scoop_wav, 65.0f, 1350.0f);
-                std::cout << "  [M3 SEG3] Vocal Attack Scoop (+2.5st -> C5): " << st.blobs.size()
-                          << " blob(s), pitch=" << std::fixed << std::setprecision(2)
-                          << (st.blobs.empty() ? 0.0f : st.blobs[0].detected_semi) << "\n";
-                require_cond(st.blobs.size() == 1, "Vocal attack scoop must absorb into 1 single note blob");
-                require_cond(std::abs(st.blobs[0].detected_semi - 72.0f) < 0.15f, "Attack scoop note pitch must reflect stable core C5 (72.00)");
-            }
-
-            // (4) Slow Portamento Glide (C4 60 -> 160ms glide -> G4 67) -> exactly 2 blobs, zero staircase garbage!
-            {
-                const auto port_wav = synth_vocal(1.4, [](double t, double& m, double& a) {
-                    if (t >= 0.10 && t < 1.30) {
-                        const double env = std::min(1.0, (t - 0.10) / 0.015) * std::min(1.0, (1.30 - t) / 0.015);
-                        if (t < 0.60) m = 60.0;
-                        else if (t < 0.76) m = 60.0 + 7.0 * ((t - 0.60) / 0.16);
-                        else m = 67.0;
-                        a = 0.55 * env;
-                    }
-                });
-                const auto gt = stem::analyze_stem_pitch(port_wav, 65.0f, 1350.0f);
-                std::cout << "  [M3 SEG4] Portamento Glide (C4 -> G4, 160ms): " << gt.blobs.size() << " blob(s)";
-                for (const auto& b : gt.blobs) std::cout << " [" << b.detected_semi << " (" << b.start_sec << "-" << b.end_sec << ")]";
-                std::cout << "\n";
-                require_cond(gt.blobs.size() == 2, "Portamento C4->G4 must decode into exactly 2 notes (no staircase blobs)");
-                require_cond(std::abs(gt.blobs[0].detected_semi - 60.0f) < 0.18f, "Portamento note 0 = C4 (60)");
-                require_cond(std::abs(gt.blobs[1].detected_semi - 67.0f) < 0.18f, "Portamento note 1 = G4 (67)");
-            }
-
-            // (5) Fast Semitone Legato Melody (C4 -> C#4 -> D4 -> C#4, 170ms each, zero silence) -> 4 discrete blobs!
-            {
-                const auto leg_wav = synth_vocal(0.95, [](double t, double& m, double& a) {
-                    if (t >= 0.08 && t < 0.76) {
-                        const double env = std::min(1.0, (t - 0.08) / 0.012) * std::min(1.0, (0.76 - t) / 0.012);
-                        const int step   = std::clamp(static_cast<int>((t - 0.08) / 0.17), 0, 3);
-                        static constexpr double kNotes[4] = {60.0, 61.0, 62.0, 61.0};
-                        m = kNotes[step];
-                        a = 0.55 * env;
-                    }
-                });
-                const auto lt = stem::analyze_stem_pitch(leg_wav, 65.0f, 1350.0f);
-                std::cout << "  [M3 SEG5] Fast Semitone Legato (C4-C#4-D4-C#4): " << lt.blobs.size() << " blob(s)";
-                for (const auto& b : lt.blobs) std::cout << " [" << b.detected_semi << "]";
-                std::cout << "\n";
-                require_cond(lt.blobs.size() == 4, "Fast semitone legato must cleanly separate all 4 notes");
-                require_cond(std::abs(lt.blobs[0].detected_semi - 60.0f) < 0.18f &&
-                             std::abs(lt.blobs[1].detected_semi - 61.0f) < 0.18f &&
-                             std::abs(lt.blobs[2].detected_semi - 62.0f) < 0.18f &&
-                             std::abs(lt.blobs[3].detected_semi - 61.0f) < 0.18f,
-                             "Semitone legato blob pitches must match 60, 61, 62, 61");
-            }
-
-            // (6) Brief 20ms Breathy/Unvoiced Flicker inside Held Note -> MUST stay 1 single bridged blob!
-            {
-                auto drop_wav = synth_vocal(1.0, [](double t, double& m, double& a) {
-                    m = 64.0;
-                    if (t >= 0.10 && t < 0.90) {
-                        const double env = std::min(1.0, (t - 0.10) / 0.012) * std::min(1.0, (0.90 - t) / 0.012);
-                        a = (t >= 0.48 && t < 0.50) ? 0.0 : (0.55 * env);
-                    }
-                });
-                // Fill the 20ms breathy flicker with soft aperiodic breath noise (realistic vocal flutter, not a hard zero cut)
-                uint32_t rng = 0x13579BDFu;
-                for (size_t i = static_cast<size_t>(0.48 * kSr); i < static_cast<size_t>(0.50 * kSr); ++i) {
-                    rng = rng * 1664525u + 1013904223u;
-                    const float nval = (static_cast<float>((rng >> 8) & 0xFFFF) / 32768.0f - 1.0f) * 0.22f;
-                    drop_wav.left[i] = drop_wav.right[i] = nval;
-                }
-                const auto dt = stem::analyze_stem_pitch(drop_wav, 65.0f, 1350.0f);
-                std::cout << "  [M3 SEG6] 20ms Breathy Unvoiced Bridge (E4): " << dt.blobs.size() << " blob(s)\n";
-                require_cond(dt.blobs.size() == 1, "20ms breathy flicker inside held note must stay bridged as 1 blob");
-                require_cond(std::abs(dt.blobs[0].detected_semi - 64.0f) < 0.15f, "Bridged E4 pitch accurate");
-            }
-
-            // 8c. Incremental Dirty-Region Patching & Multi-Threaded Pitch Synthesis Speed Benchmark (20s vocal track)
-            {
-                const auto long_vox = synth_vocal(20.0, [](double t, double& m, double& a) {
-                    const double sec_in_bar = std::fmod(t, 1.0);
-                    const int note_idx      = static_cast<int>(std::floor(t));
-                    if (sec_in_bar >= 0.08 && sec_in_bar < 0.86) {
-                        const double env = std::min(1.0, (sec_in_bar - 0.08) / 0.015) * std::min(1.0, (0.86 - sec_in_bar) / 0.015);
-                        static constexpr double kScale[5] = {60.0, 62.0, 64.0, 67.0, 69.0};
-                        m = kScale[note_idx % 5] - 0.25; // Slightly flat so Auto-Tune actively processes whole 20s track!
-                        a = 0.50 * env;
-                    }
-                });
-                auto long_pt = stem::analyze_stem_pitch(long_vox, 65.0f, 1350.0f);
-                require_cond(long_pt.blobs.size() >= 18, "20s vocal track detected >= 18 notes");
-                long_pt.autotune.enabled         = true;
-                long_pt.autotune.retune_speed_ms = 20.0f;
-                long_pt.autotune.amount          = 1.0f;
-
-                stem::HarmonicAnalysis ha_cmaj;
-                ha_cmaj.analyzed     = true;
-                ha_cmaj.key.tonic_pc = 0;
-                ha_cmaj.key.mode     = stem::ScaleMode::Ionian;
-
-                const auto t_full0 = std::chrono::steady_clock::now();
-                stem::StereoBuffer edited = stem::synthesize_pitch_edited_stem(long_vox, long_pt, ha_cmaj);
-                const double full_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_full0).count();
-
-                // Save snapshot of untouched region (t = 1.0..3.0s), then edit ONE blob near t = 10s by +3st!
-                std::vector<float> untouched_snap(edited.left.begin() + kSr, edited.left.begin() + 3 * kSr);
-                auto& b_mid = long_pt.blobs[10];
-                const double dirty_t0 = b_mid.start_sec;
-                const double dirty_t1 = b_mid.end_sec;
-                const float orig_semi = b_mid.detected_semi;
-                b_mid.target_semi     = orig_semi + 3.0f;
-                b_mid.user_edited     = true;
-
-                const auto t_patch0 = std::chrono::steady_clock::now();
-                const bool ok_patch = stem::patch_pitch_edited_stem(long_vox, edited, long_pt, ha_cmaj, dirty_t0, dirty_t1);
-                const double patch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_patch0).count();
-                require_cond(ok_patch, "Incremental dirty-region pitch patch succeeded");
-
-                std::cout << "  [M3 FAST] 20s Auto-Tuned track: full MT=" << std::fixed << std::setprecision(1) << full_ms
-                          << " ms | single-note dirty patch=" << patch_ms << " ms ("
-                          << std::setprecision(1) << (full_ms / std::max(0.1, patch_ms)) << "x faster)\n";
-
-                // Verify bit-exact untouched region outside patch window
-                double outside_err = 0.0;
-                for (size_t i = 0; i < untouched_snap.size(); ++i) {
-                    outside_err = std::max(outside_err, std::abs(static_cast<double>(edited.left[kSr + i] - untouched_snap[i])));
-                }
-                require_cond(outside_err == 0.0, "Incremental patch must leave distant track audio bit-exact");
-
-                // Verify the patched note itself shifted accurately!
-                const auto patched_slice = stem::slice_stereo_buffer(edited, std::max(0.0, dirty_t0 - 0.05), std::min(20.0, dirty_t1 + 0.05));
-                const auto check_pt      = stem::analyze_stem_pitch(patched_slice, 65.0f, 1350.0f);
-                require_cond(!check_pt.blobs.empty(), "Patched slice tracks cleanly");
-                const float expected_tgt = std::round(orig_semi + 3.0f); // Auto-Tune snaps patched +3st to nearest scale note
-                require_cond(std::abs(check_pt.blobs[0].detected_semi - expected_tgt) < 1.25f &&
-                             check_pt.blobs[0].detected_semi > orig_semi + 2.0f,
-                             "Incrementally patched note landed at shifted pitch");
-                require_cond(patch_ms < 80.0, "Incremental single-note patch must complete well under 80 ms");
+                std::filesystem::remove_all(tmp_dir);
             }
         }
 
@@ -1273,7 +1086,267 @@ int main(int argc, char** argv) {
 #endif
         }
 
-        std::cout << "[stem_test_core] ALL CORE VULKAN & M1/M2/M3 DSP TESTS PASSED!\n";
+        // =====================================================================
+        // Export Loop / Whole Song to MP3 (320/192 kbps) & WAV Respecting Per-Track Mixer Settings
+        // =====================================================================
+        {
+            const auto exp_tmp = std::filesystem::temp_directory_path() / "stem_export_mp3_loop_test";
+            std::filesystem::remove_all(exp_tmp);
+            std::filesystem::create_directories(exp_tmp);
+
+            const int sr = 44100;
+            const size_t n4s = static_cast<size_t>(sr * 4);
+            std::array<stem::StereoBuffer, stem::kNumStems> stems;
+            std::array<std::vector<stem::DuckRegion>, stem::kNumStems> ducks;
+            std::array<stem::StemMixerState, stem::kNumStems> mixers;
+            stem::MasterPlaybackState master;
+            master.master_gain     = 1.0f;
+            master.limiter_enabled = true;
+
+            auto fill_tone = [&](stem::StemKind k, float hz, float amp) {
+                auto& sb = stems[static_cast<size_t>(k)];
+                sb.sample_rate = sr;
+                sb.left.resize(n4s);
+                sb.right.resize(n4s);
+                for (size_t i = 0; i < n4s; ++i) {
+                    const float v = amp * std::sin(2.0f * 3.14159265f * hz * static_cast<float>(i) / static_cast<float>(sr));
+                    sb.left[i]  = v;
+                    sb.right[i] = v;
+                }
+            };
+            fill_tone(stem::StemKind::Drums,  220.0f, 0.35f);
+            fill_tone(stem::StemKind::Bass,   330.0f, 0.25f);
+            fill_tone(stem::StemKind::Vocals, 880.0f, 0.30f);
+
+            // Per-track mixer state: Drums Muted, Bass Soloed + Hard Left (-1.0) + Gain 1.4 + Duck in [2.0..3.0s], Vocals un-soloed!
+            mixers[static_cast<size_t>(stem::StemKind::Drums)].mute = true;
+            auto& bmx = mixers[static_cast<size_t>(stem::StemKind::Bass)];
+            bmx.solo  = true;
+            bmx.pan   = -1.0f; // Hard Left -> Right channel must be silent!
+            bmx.gain  = 1.4f;
+            ducks[static_cast<size_t>(stem::StemKind::Bass)].push_back(stem::DuckRegion{2.0, 3.0, -60.0f, 20.0f});
+
+            // 1. Export Loop [1.0s .. 2.5s] (1.5s duration) -> respects Solo, Mute, Pan, Gain, and Duck timing!
+            const auto loop_mix = stem::render_studio_mixdown(
+                stems, ducks, mixers, master, stem::ExportPreset::CustomMix, 1.0, 2.5, true);
+            require_cond(std::abs(static_cast<int>(loop_mix.num_frames()) - static_cast<int>(sr * 1.5)) <= 4,
+                         "Loop mixdown slices exact [1.0..2.5s] duration (1.50s)");
+
+            auto rms_range = [](const std::vector<float>& ch, size_t a, size_t b) {
+                double s = 0.0;
+                for (size_t i = a; i < b && i < ch.size(); ++i) s += static_cast<double>(ch[i]) * ch[i];
+                return 20.0 * std::log10(std::sqrt(s / std::max<size_t>(1, b - a)) + 1e-12);
+            };
+            const double l_active_db = rms_range(loop_mix.left,  static_cast<size_t>(0.1 * sr), static_cast<size_t>(0.8 * sr));
+            const double r_active_db = rms_range(loop_mix.right, static_cast<size_t>(0.1 * sr), static_cast<size_t>(0.8 * sr));
+            const double l_ducked_db = rms_range(loop_mix.left,  static_cast<size_t>(1.1 * sr), static_cast<size_t>(1.4 * sr));
+            require_cond(l_active_db > -15.0 && r_active_db < -90.0,
+                         "CustomMix Loop respects Solo, Mute, Gain, and Hard-Left Pan (L loud, R silent)");
+            require_cond(l_ducked_db < l_active_db - 30.0,
+                         "CustomMix Loop evaluates Duck regions at exact timeline timestamps ([2.0..3.0s] -> [1.0..1.5s] in loop)");
+
+            // 2. Save Loop to WAV 24-bit and reload -> exact match
+            const auto loop_wav = exp_tmp / "loop_mix.wav";
+            stem::save_audio_file(loop_wav, loop_mix, stem::ExportFormat::Wav24);
+            const auto reloaded_wav = stem::load_audio_file(loop_wav, sr);
+            require_cond(reloaded_wav.num_frames() == loop_mix.num_frames(),
+                         "WAV 24-bit loop export round-trips exact sample count");
+
+            // 3. Save Whole Song & Loop to MP3 320 kbps & MP3 192 kbps and verify real audio decode via miniaudio!
+            require_cond(stem::mp3_encoder_available(), "Native MP3 encoder (libmp3lame / CLI) available on Linux/SteamOS");
+
+            // Stereo L=440Hz, R=660Hz test buffer for MP3 stereo separation & duration verification
+            stem::StereoBuffer mp3_ref;
+            mp3_ref.sample_rate = sr;
+            mp3_ref.left.resize(sr * 2);
+            mp3_ref.right.resize(sr * 2);
+            for (size_t i = 0; i < mp3_ref.left.size(); ++i) {
+                mp3_ref.left[i]  = 0.40f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / sr);
+                mp3_ref.right[i] = 0.05f * std::sin(2.0f * 3.14159265f * 660.0f * static_cast<float>(i) / sr);
+            }
+            for (auto mfmt : {stem::ExportFormat::Mp3_320, stem::ExportFormat::Mp3_192}) {
+                const auto mp3_p = exp_tmp / (mfmt == stem::ExportFormat::Mp3_320 ? "out_320.mp3" : "out_192.mp3");
+                stem::save_audio_file(mp3_p, mp3_ref, mfmt);
+                require_cond(std::filesystem::is_regular_file(mp3_p) && std::filesystem::file_size(mp3_p) > 8000,
+                             "MP3 file written with non-trivial valid size");
+                const auto dec = stem::load_audio_file(mp3_p, sr);
+                require_cond(std::abs(dec.duration_sec() - 2.0) < 0.09,
+                             "Decoded MP3 preserves expected duration");
+                const double dl = rms_range(dec.left,  static_cast<size_t>(0.2 * sr), static_cast<size_t>(1.8 * sr));
+                const double dr = rms_range(dec.right, static_cast<size_t>(0.2 * sr), static_cast<size_t>(1.8 * sr));
+                require_cond(dl > -14.0 && dl > dr + 12.0,
+                             "Decoded MP3 preserves stereo L/R balance cleanly");
+            }
+
+            // 4. Save Loop Mixdown to MP3 320 kbps
+            const auto loop_mp3 = exp_tmp / "loop_mix.mp3";
+            stem::save_audio_file(loop_mp3, loop_mix, stem::ExportFormat::Mp3_320);
+            const auto dec_loop = stem::load_audio_file(loop_mp3, sr);
+            require_cond(std::abs(dec_loop.duration_sec() - 1.5) < 0.09,
+                         "Loop MP3 export preserves 1.50s loop duration");
+
+            std::cout << "  [EXPORT]  MP3 (320/192 kbps) + WAV + Loop [1.0..2.5s] + Solo/Mute/Pan/Duck verified!\n";
+            std::filesystem::remove_all(exp_tmp);
+        }
+
+        // =====================================================================
+        // Synthesized Chords Audio Track (Sine / Triangle) & Mixer/Solo Respect
+        // =====================================================================
+        {
+            const stem::BeatGrid cbg = stem::make_regular_beat_grid(120.0, 4, 4, 0.0, 8.0);
+            stem::HarmonicAnalysis cha;
+            cha.analyzed       = true;
+            cha.key.tonic_pc   = 0;
+            cha.key.mode       = stem::ScaleMode::Ionian;
+            cha.key.confidence = 0.95f;
+            cha.chords = {
+                {0.0, 2.0, 0, "",  0, 0.95f, false}, // C
+                {2.0, 4.0, 9, "m", 9, 0.95f, false}, // Am
+                {4.0, 6.0, 5, "",  5, 0.95f, false}, // F
+                {6.0, 8.0, 7, "",  7, 0.95f, false}, // G
+            };
+
+            stem::StereoBuffer ch_st;
+            for (auto wf : {stem::ChordSynthWave::SineTriangle, stem::ChordSynthWave::Sine, stem::ChordSynthWave::Triangle}) {
+                stem::ChordSynthOptions copts;
+                copts.waveform      = wf;
+                copts.beat_pulse    = true;
+                copts.target_rms_db = -16.0f;
+                const auto buf = stem::synthesize_chords_track(cha, cbg, 8.0, 44100, copts);
+                require_cond(buf.num_frames() == static_cast<size_t>(44100 * 8), "Chords synth matches exact duration");
+                const float db = stem::compute_stereo_rms_db(buf);
+                require_cond(db > -20.0f && db < -12.0f, "Chords synth normalized cleanly near -16 dBFS");
+                if (wf == stem::ChordSynthWave::SineTriangle) ch_st = buf;
+            }
+
+            // Round-trip chord recognition on synthesized sine/triangle waveform -> must recover C Major & C-Am-F-G!
+            std::array<stem::StereoBuffer, stem::kNumStems> empty_stems{};
+            const auto rec = stem::analyze_harmony_from_stems(empty_stems, ch_st, cbg);
+            require_cond(rec.analyzed && rec.key.tonic_pc == 0 && rec.key.mode == stem::ScaleMode::Ionian,
+                         "Synthesized Chords waveform round-trips cleanly back to C Major");
+            require_cond(rec.chords.size() >= 4, "Synthesized Chords waveform yields >=4 clear chord regions");
+
+            // Verify default ChordTrackMixerState is MUTED, and Solo/Unmute works in render_studio_mixdown!
+            stem::ChordTrackMixerState cmx;
+            require_cond(cmx.mute && !cmx.solo, "Chords audio track is muted by default");
+            std::array<std::vector<stem::DuckRegion>, stem::kNumStems> no_ducks{};
+            std::array<stem::StemMixerState, stem::kNumStems> stem_mx{};
+            stem::MasterPlaybackState mst;
+            mst.master_gain = 1.0f;
+            const auto muted_mix = stem::render_studio_mixdown(
+                empty_stems, no_ducks, stem_mx, mst, stem::ExportPreset::CustomMix, 0.0, -1.0, true, &ch_st, &cmx);
+            require_cond(stem::compute_stereo_rms_db(muted_mix) < -100.0f, "Muted Chords track stays completely silent in mixdown");
+
+            cmx.mute = false;
+            cmx.solo = true;
+            const auto solo_mix = stem::render_studio_mixdown(
+                empty_stems, no_ducks, stem_mx, mst, stem::ExportPreset::CustomMix, 0.0, -1.0, true, &ch_st, &cmx);
+            require_cond(stem::compute_stereo_rms_db(solo_mix) > -24.0f, "Unmuted/Soloed Chords track sounds clearly in mixdown");
+
+            std::cout << "  [CHORDS]  Sine/Triangle Chords audio track synth + C-Am-F-G round-trip + default-muted mixer PASSED!\n";
+        }
+
+        // =====================================================================
+        // Meta FAIR Stem Fission (Quantized Q8_0 Vulkan Engine: Small, Large, De-Reverb)
+        // =====================================================================
+        {
+            require_cond(std::string(stem::separator_kind_slug(stem::SeparatorKind::StemFissionSmall)) == "fission_small",
+                         "StemFissionSmall slug matches");
+            require_cond(std::string(stem::separator_kind_slug(stem::SeparatorKind::StemFissionLarge)) == "fission_large",
+                         "StemFissionLarge slug matches");
+            require_cond(std::string(stem::separator_kind_slug(stem::SeparatorKind::StemFissionHybrid)) == "fission_hybrid",
+                         "StemFissionHybrid slug matches");
+
+            // Build a 2.5s musical harmonic + percussive test clip at 44.1 kHz
+            stem::StereoBuffer sf_mix;
+            sf_mix.sample_rate = 44100;
+            const size_t n_sf  = static_cast<size_t>(44100 * 2.5);
+            sf_mix.left.resize(n_sf, 0.0f);
+            sf_mix.right.resize(n_sf, 0.0f);
+            for (size_t i = 0; i < n_sf; ++i) {
+                const double t   = static_cast<double>(i) / 44100.0;
+                const double vox = 0.25 * std::sin(2.0 * M_PI * 440.0 * t) + 0.12 * std::sin(2.0 * M_PI * 880.0 * t);
+                const double bas = 0.22 * std::sin(2.0 * M_PI * 110.0 * t);
+                const double bph = std::fmod(t, 0.5);
+                const double drm = (bph < 0.06) ? 0.30 * std::exp(-bph * 60.0) * std::sin(2.0 * M_PI * 75.0 * bph) : 0.0;
+                const float  val = static_cast<float>(vox + bas + drm);
+                sf_mix.left[i]   = val;
+                sf_mix.right[i]  = val * 0.95f;
+            }
+
+            const auto prod_models = golden_dir.parent_path().parent_path() / "models";
+            const auto sf_small_p  = prod_models / "stem-fission-v1-small-q8_0.gguf";
+            const auto sf_large_p  = prod_models / "stem-fission-v1-large-q8_0.gguf";
+            const auto sf_derev_p  = prod_models / "stem-fission-dereverb-v1-large-q8_0.gguf";
+
+            if (std::filesystem::is_regular_file(sf_small_p)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                stem::StemFissionSeparator sf_s(vk_engine, sf_small_p);
+                require_cond(sf_s.variant() == "v1-small" && !sf_s.is_large() && !sf_s.is_dereverb(),
+                             "v1-Small metadata parsed cleanly");
+                stem::JobControl ctl;
+                ctl.separation_overlap = 0.25f;
+                const auto out = sf_s.separate(sf_mix, ctl);
+                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                for (stem::StemKind sk : {stem::StemKind::Drums, stem::StemKind::Bass, stem::StemKind::Vocals, stem::StemKind::Keys}) {
+                    const auto& b = out[static_cast<size_t>(sk)];
+                    require_cond(b.num_frames() == n_sf, "v1-Small preserves exact frame length");
+                    for (size_t i = 0; i < n_sf; i += 64) {
+                        require_cond(std::isfinite(b.left[i]) && std::isfinite(b.right[i]), "v1-Small outputs finite");
+                    }
+                }
+                const float v_db = stem::compute_rms_db(out[static_cast<size_t>(stem::StemKind::Vocals)]);
+                const float b_db = stem::compute_rms_db(out[static_cast<size_t>(stem::StemKind::Bass)]);
+                const float d_db = stem::compute_rms_db(out[static_cast<size_t>(stem::StemKind::Drums)]);
+                require_cond(std::max({v_db, b_db, d_db}) > -40.0f, "v1-Small produces active separated stems");
+                std::cout << "  [FISSION] v1-Small Q8_0 (2.5s): " << std::fixed << std::setprecision(2) << dt
+                          << "s | V=" << v_db << "dB B=" << b_db << "dB D=" << d_db << "dB\n";
+            }
+
+            if (std::filesystem::is_regular_file(sf_large_p)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                stem::StemFissionSeparator sf_l(vk_engine, sf_large_p);
+                require_cond(sf_l.variant() == "v1-large" && sf_l.is_large() && sf_l.num_submodels() == 3,
+                             "v1-Large metadata parsed cleanly (3 specialist submodels)");
+                // Test fast single-stem extraction (Vocals only -> skips Drums & Bass submodels = 3x faster!)
+                stem::JobControl ctl;
+                ctl.separation_overlap = 0.25f; // 1-pass medium
+                ctl.stem_decode_mask   = static_cast<uint16_t>(1u << static_cast<int>(stem::StemKind::Vocals));
+                const auto out_v = sf_l.separate(sf_mix, ctl);
+                const double dt  = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                const auto& vb   = out_v[static_cast<size_t>(stem::StemKind::Vocals)];
+                require_cond(vb.num_frames() == n_sf, "v1-Large single-stem preserves exact frame length");
+                for (size_t i = 0; i < n_sf; i += 64) {
+                    require_cond(std::isfinite(vb.left[i]) && std::isfinite(vb.right[i]), "v1-Large outputs finite");
+                }
+                std::cout << "  [FISSION] v1-Large Q8_0 single-stem Vocals (2.5s, 1-pass): " << std::fixed << std::setprecision(2)
+                          << dt << "s | V=" << stem::compute_rms_db(vb) << "dB\n";
+            }
+
+            if (std::filesystem::is_regular_file(sf_derev_p)) {
+                const auto t0 = std::chrono::steady_clock::now();
+                stem::StemFissionSeparator sf_d(vk_engine, sf_derev_p);
+                require_cond(sf_d.variant() == "dereverb-v1-large" && sf_d.is_dereverb(),
+                             "dereverb-v1-Large metadata parsed cleanly");
+                stem::JobControl ctl;
+                ctl.separation_overlap = 0.25f;
+                const auto [dry, rev] = sf_d.dereverb_vocals(sf_mix, ctl);
+                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                require_cond(dry.num_frames() == n_sf && rev.num_frames() == n_sf,
+                             "dereverb-v1-Large preserves exact frame length");
+                double max_res_err = 0.0;
+                for (size_t i = 0; i < n_sf; ++i) {
+                    require_cond(std::isfinite(dry.left[i]) && std::isfinite(rev.left[i]), "dereverb outputs finite");
+                    max_res_err = std::max(max_res_err, std::abs(static_cast<double>(sf_mix.left[i] - (dry.left[i] + rev.left[i]))));
+                }
+                require_cond(max_res_err < 1e-4, "dereverb-v1-Large lossless residual (input == dry + reverb)");
+                std::cout << "  [FISSION] dereverb-v1-Large Q8_0 (2.5s): " << std::fixed << std::setprecision(2) << dt
+                          << "s | Dry=" << stem::compute_rms_db(dry) << "dB Rev=" << stem::compute_rms_db(rev)
+                          << "dB max_res_err=" << std::scientific << max_res_err << std::fixed << "\n";
+            }
+        }
+
+        std::cout << "[stem_test_core] ALL CORE VULKAN, STEM FISSION, BPM & HARMONY TESTS PASSED!\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "[stem_test_core] FAILED: " << e.what() << "\n";

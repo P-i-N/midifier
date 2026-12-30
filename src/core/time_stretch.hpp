@@ -37,6 +37,9 @@ TimeWarpMap build_tempo_warp_map(
     double          target_bpm,
     double          in_duration_sec);
 
+// Compute integrated stereo RMS in dBFS (-120 dB for silence).
+float compute_stereo_rms_db(const StereoBuffer& buf);
+
 // Build the exact constant-BPM BeatGrid corresponding to the warped audio timeline.
 BeatGrid build_straightened_beat_grid(
     const BeatGrid&    original_grid,

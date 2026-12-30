@@ -220,6 +220,15 @@ BeatThisTracker::BeatThisTracker(const VulkanEngine& engine, const std::filesyst
             register_folded_bn(weights_, engine_, p, 1e-5f, "aux.fb" + std::to_string(b) + ".s", "aux.fb" + std::to_string(b) + ".b", true);
         }
     }
+    weights_.release_host_file_bytes();
+    work_allocr_ = ggml_gallocr_new(engine_.buffer_type());
+}
+
+BeatThisTracker::~BeatThisTracker() {
+    if (work_allocr_) {
+        ggml_gallocr_free(work_allocr_);
+        work_allocr_ = nullptr;
+    }
 }
 
 std::pair<std::vector<float>, std::vector<float>> BeatThisTracker::eval_chunk(
@@ -375,8 +384,7 @@ std::pair<std::vector<float>, std::vector<float>> BeatThisTracker::eval_chunk(
     ggml_build_forward_expand(gf, beat_out);
     ggml_build_forward_expand(gf, downbeat_out);
 
-    ggml_gallocr_t allocr = ggml_gallocr_new(engine_.buffer_type());
-    ggml_gallocr_alloc_graph(allocr, gf);
+    ggml_gallocr_alloc_graph(work_allocr_, gf);
     ggml_backend_tensor_set(inp, log_mel_t_128.data(), 0, ggml_nbytes(inp));
     ggml_backend_graph_compute(engine_.backend(), gf);
 
@@ -385,7 +393,6 @@ std::pair<std::vector<float>, std::vector<float>> BeatThisTracker::eval_chunk(
     ggml_backend_tensor_get(beat_out, b_vec.data(), 0, ggml_nbytes(beat_out));
     ggml_backend_tensor_get(downbeat_out, d_vec.data(), 0, ggml_nbytes(downbeat_out));
 
-    ggml_gallocr_free(allocr);
     ggml_free(ctx);
     return {b_vec, d_vec};
 }
@@ -402,63 +409,7 @@ BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo, con
         return build_tempo_grid({}, {}, mix.duration_sec(), dynamic_tempo);
     }
 
-    constexpr int kChunkSize = 1500;
-    constexpr int kBorder    = 6;
-    std::vector<float> full_beat(static_cast<size_t>(total_frames), -1000.0f);
-    std::vector<float> full_down(static_cast<size_t>(total_frames), -1000.0f);
-
-    if (total_frames <= kChunkSize - 2 * kBorder) {
-        const int pad_len = total_frames + 2 * kBorder;
-        std::vector<float> chunk(static_cast<size_t>(pad_len * 128), 0.0f);
-        std::copy(mel.begin(), mel.end(), chunk.begin() + kBorder * 128);
-        auto [b_pred, d_pred] = eval_chunk(chunk, pad_len);
-        std::copy(b_pred.begin() + kBorder, b_pred.begin() + kBorder + total_frames, full_beat.begin());
-        std::copy(d_pred.begin() + kBorder, d_pred.begin() + kBorder + total_frames, full_down.begin());
-    } else {
-        std::vector<int> starts;
-        for (int s = -kBorder; s < total_frames - kBorder; s += (kChunkSize - 2 * kBorder)) {
-            starts.push_back(s);
-        }
-        starts.back() = total_frames - (kChunkSize - kBorder);
-
-        // Process in reverse order matching beat_this overlap_mode="keep_first"
-        size_t done_chunks = 0;
-        for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
-            ctl.check_cancelled();
-            const int s = *it;
-            std::vector<float> chunk(static_cast<size_t>(kChunkSize * 128), 0.0f);
-            const int src_lo = std::max(0, s);
-            const int src_hi = std::min(total_frames, s + kChunkSize);
-            const int dst_lo = std::max(0, -s);
-            if (src_hi > src_lo) {
-                std::copy(mel.begin() + static_cast<ptrdiff_t>(src_lo * 128),
-                          mel.begin() + static_cast<ptrdiff_t>(src_hi * 128),
-                          chunk.begin() + static_cast<ptrdiff_t>(dst_lo * 128));
-            }
-            auto [b_pred, d_pred] = eval_chunk(chunk, kChunkSize);
-            ++done_chunks;
-            if (ctl.on_update) {
-                char det[96];
-                std::snprintf(det, sizeof(det), "Roformer chunk %zu / %zu", done_chunks, starts.size());
-                ctl.on_update(static_cast<float>(done_chunks) / static_cast<float>(starts.size()),
-                              "Tracking Beats & Downbeats (beat_this)",
-                              det,
-                              false);
-            }
-            if (ctl.gpu_yield_ms > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(ctl.gpu_yield_ms));
-            }
-            for (int i = kBorder; i < kChunkSize - kBorder; ++i) {
-                const int dst_f = s + i;
-                if (dst_f >= 0 && dst_f < total_frames) {
-                    full_beat[static_cast<size_t>(dst_f)] = b_pred[static_cast<size_t>(i)];
-                    full_down[static_cast<size_t>(dst_f)] = d_pred[static_cast<size_t>(i)];
-                }
-            }
-        }
-    }
-
-    // Compute 50-fps RMS dB envelope so dead-silence intro/outro border artifacts are ignored
+    // Compute 50-fps RMS dB envelope up front so both live partial previews and final grid ignore intro/outro silence
     std::vector<float> rms_db_50fps(static_cast<size_t>(total_frames), -120.0f);
     const int rms_hop = std::max(1, mix.sample_rate / 50);
     for (int f = 0; f < total_frames; ++f) {
@@ -472,6 +423,122 @@ BeatGrid BeatThisTracker::track(const StereoBuffer& mix, bool dynamic_tempo, con
         }
         const double rms = std::sqrt(sq / static_cast<double>(std::max<size_t>(1, i1 - i0)));
         rms_db_50fps[static_cast<size_t>(f)] = (rms > 1e-6) ? static_cast<float>(20.0 * std::log10(rms)) : -120.0f;
+    }
+
+    constexpr int kChunkSize = 1500;
+    constexpr int kBorder    = 6;
+    std::vector<float> full_beat(static_cast<size_t>(total_frames), -1000.0f);
+    std::vector<float> full_down(static_cast<size_t>(total_frames), -1000.0f);
+
+    if (total_frames <= kChunkSize - 2 * kBorder) {
+        if (ctl.on_beat_chunk) {
+            LiveBeatChunkEvent pre;
+            pre.active_start_sec = 0.0;
+            pre.active_end_sec   = mix.duration_sec();
+            ctl.on_beat_chunk(pre);
+        }
+        const int pad_len = total_frames + 2 * kBorder;
+        std::vector<float> chunk(static_cast<size_t>(pad_len * 128), 0.0f);
+        std::copy(mel.begin(), mel.end(), chunk.begin() + kBorder * 128);
+        auto [b_pred, d_pred] = eval_chunk(chunk, pad_len);
+        std::copy(b_pred.begin() + kBorder, b_pred.begin() + kBorder + total_frames, full_beat.begin());
+        std::copy(d_pred.begin() + kBorder, d_pred.begin() + kBorder + total_frames, full_down.begin());
+        const auto picked = pick_beats_and_downbeats_scored(full_beat, full_down, 50.0);
+        auto grid = build_tempo_grid(
+            picked.beats_sec, picked.beat_probs,
+            picked.downbeats_sec, picked.downbeat_probs,
+            mix.duration_sec(), dynamic_tempo, 120.0,
+            &rms_db_50fps, 50.0);
+        if (ctl.on_beat_chunk) {
+            LiveBeatChunkEvent ev;
+            ev.t_start_sec         = 0.0;
+            ev.t_end_sec           = mix.duration_sec();
+            ev.has_completed_range = true;
+            ev.has_grid            = true;
+            ev.partial_grid        = grid;
+            ctl.on_beat_chunk(ev);
+        }
+        return grid;
+    }
+
+    std::vector<int> starts;
+    for (int s = -kBorder; s < total_frames - kBorder; s += (kChunkSize - 2 * kBorder)) {
+        starts.push_back(s);
+    }
+    starts.back() = total_frames - (kChunkSize - kBorder);
+
+    // Process forward left-to-right while preserving exact beat_this overlap_mode="keep_first"
+    // (earlier chunks win on the final-chunk overlap via `written[]`, 100% bit-identical to reverse overwrite!)
+    std::vector<uint8_t> written(static_cast<size_t>(total_frames), 0);
+    int max_written_frame = 0;
+    size_t done_chunks    = 0;
+    for (int s : starts) {
+        ctl.check_cancelled();
+        const int    val_lo   = std::max(0, s + kBorder);
+        const int    val_hi   = std::min(total_frames, s + kChunkSize - kBorder);
+        const double chunk_t0 = static_cast<double>(val_lo) / 50.0;
+        const double chunk_t1 = std::min(mix.duration_sec(), static_cast<double>(val_hi) / 50.0);
+
+        if (ctl.on_beat_chunk) {
+            LiveBeatChunkEvent pre;
+            pre.active_start_sec = chunk_t0;
+            pre.active_end_sec   = chunk_t1;
+            ctl.on_beat_chunk(pre);
+        }
+
+        std::vector<float> chunk(static_cast<size_t>(kChunkSize * 128), 0.0f);
+        const int src_lo = std::max(0, s);
+        const int src_hi = std::min(total_frames, s + kChunkSize);
+        const int dst_lo = std::max(0, -s);
+        if (src_hi > src_lo) {
+            std::copy(mel.begin() + static_cast<ptrdiff_t>(src_lo * 128),
+                      mel.begin() + static_cast<ptrdiff_t>(src_hi * 128),
+                      chunk.begin() + static_cast<ptrdiff_t>(dst_lo * 128));
+        }
+        auto [b_pred, d_pred] = eval_chunk(chunk, kChunkSize);
+        ++done_chunks;
+
+        for (int i = kBorder; i < kChunkSize - kBorder; ++i) {
+            const int dst_f = s + i;
+            if (dst_f >= 0 && dst_f < total_frames && !written[static_cast<size_t>(dst_f)]) {
+                full_beat[static_cast<size_t>(dst_f)] = b_pred[static_cast<size_t>(i)];
+                full_down[static_cast<size_t>(dst_f)] = d_pred[static_cast<size_t>(i)];
+                written[static_cast<size_t>(dst_f)]   = 1;
+                if (dst_f + 1 > max_written_frame) max_written_frame = dst_f + 1;
+            }
+        }
+
+        if (ctl.on_update) {
+            char det[96];
+            std::snprintf(det, sizeof(det), "Scanning %.1fs – %.1fs (chunk %zu / %zu)",
+                          chunk_t0, chunk_t1, done_chunks, starts.size());
+            ctl.on_update(static_cast<float>(done_chunks) / static_cast<float>(starts.size()),
+                          "Tracking Beats & Downbeats (beat_this)",
+                          det,
+                          false);
+        }
+        if (ctl.on_beat_chunk && max_written_frame > 25) {
+            std::vector<float> sub_b(full_beat.begin(), full_beat.begin() + max_written_frame);
+            std::vector<float> sub_d(full_down.begin(), full_down.begin() + max_written_frame);
+            const auto part_picked = pick_beats_and_downbeats_scored(sub_b, sub_d, 50.0);
+            const double part_dur  = std::min(mix.duration_sec(), static_cast<double>(max_written_frame) / 50.0);
+            LiveBeatChunkEvent ev;
+            ev.t_start_sec         = chunk_t0;
+            ev.t_end_sec           = chunk_t1;
+            ev.has_completed_range = true;
+            ev.has_grid            = !part_picked.beats_sec.empty();
+            if (ev.has_grid) {
+                ev.partial_grid = build_tempo_grid(
+                    part_picked.beats_sec, part_picked.beat_probs,
+                    part_picked.downbeats_sec, part_picked.downbeat_probs,
+                    part_dur, dynamic_tempo, 120.0,
+                    &rms_db_50fps, 50.0);
+            }
+            ctl.on_beat_chunk(ev);
+        }
+        if (ctl.gpu_yield_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(ctl.gpu_yield_ms));
+        }
     }
 
     const auto picked = pick_beats_and_downbeats_scored(full_beat, full_down, 50.0);
@@ -742,6 +809,7 @@ DeFormerSeparator::DeFormerSeparator(const VulkanEngine& engine, const std::file
             prep_band_up("upsamplers." + std::to_string(n_up_shared) + ".slots." + std::to_string(k));
         }
     }
+    weights_.release_host_file_bytes();
 }
 
 std::vector<float> DeFormerSeparator::eval_tiny_graph(
@@ -1502,12 +1570,7 @@ void DeFormerSeparator::separate_single_window_production(
 std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuffer& mix, const JobControl& ctl) {
     ctl.check_cancelled();
     std::array<StereoBuffer, kNumStems> result;
-    const size_t n_orig = mix.num_frames();
-    for (auto& st : result) {
-        st.sample_rate = sample_rate_;
-        st.left.assign(n_orig, 0.0f);
-        st.right.assign(n_orig, 0.0f);
-    }
+    // Leave unextracted/unmasked stem slots `.empty()` instead of pre-filling all 12 with zeros!
     if (mix.empty()) return result;
 
     std::vector<float> in_l = mix.left;
@@ -1638,6 +1701,17 @@ std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuff
             win_mask = static_cast<uint16_t>(ctl.window_stem_mask_fn(t_start, t_end, base_mask) & kStemMaskAll12);
         }
 
+        if (ctl.on_stem_window && win_mask != 0) {
+            LiveStemWindowEvent pre;
+            pre.active_start_sec = t_start;
+            pre.active_end_sec   = t_end;
+            pre.sample_rate      = sample_rate_;
+            pre.start_frame      = static_cast<size_t>(s);
+            pre.total_frames     = static_cast<size_t>(n_in);
+            pre.stem_mask        = 0;
+            ctl.on_stem_window(pre);
+        }
+
         if (win_mask == 0 || window_is_silent(wi)) {
             for (int k = 0; k < kNumStems; ++k) {
                 win_l[static_cast<size_t>(k)].assign(static_cast<size_t>(segment_samples_), 0.0f);
@@ -1703,10 +1777,38 @@ std::array<StereoBuffer, kNumStems> DeFormerSeparator::separate(const StereoBuff
                 acc_r[static_cast<size_t>(k)][static_cast<size_t>(s + i)] += win_r[static_cast<size_t>(k)][static_cast<size_t>(i)] * w;
             }
         }
+        if (ctl.on_stem_window) {
+            const int emit_len = std::max(0, std::min(segment_samples_, n_in - s));
+            const uint16_t emit_mask = (win_mask != 0) ? win_mask : static_cast<uint16_t>(0);
+            if (emit_len > 0 && emit_mask != 0) {
+                LiveStemWindowEvent ev;
+                ev.t_start_sec  = t_start;
+                ev.t_end_sec    = t_end;
+                ev.sample_rate  = sample_rate_;
+                ev.start_frame  = static_cast<size_t>(s);
+                ev.total_frames = static_cast<size_t>(n_in);
+                ev.stem_mask    = emit_mask;
+                for (int k = 0; k < kNumStems; ++k) {
+                    if ((emit_mask & (1u << k)) == 0) continue;
+                    auto& sb       = ev.window_stems[static_cast<size_t>(k)];
+                    sb.sample_rate = sample_rate_;
+                    sb.left.resize(static_cast<size_t>(emit_len));
+                    sb.right.resize(static_cast<size_t>(emit_len));
+                    for (int i = 0; i < emit_len; ++i) {
+                        const float inv = 1.0f / std::max(1e-8f, norm_w[static_cast<size_t>(s + i)]);
+                        sb.left[static_cast<size_t>(i)]  = acc_l[static_cast<size_t>(k)][static_cast<size_t>(s + i)] * inv;
+                        sb.right[static_cast<size_t>(i)] = acc_r[static_cast<size_t>(k)][static_cast<size_t>(s + i)] * inv;
+                    }
+                }
+                ctl.on_stem_window(ev);
+            }
+        }
     }
 
     const int keep = std::min(n_in, padded_total);
+    const uint16_t final_mask = active_ctl.stem_decode_mask;
     for (int k = 0; k < kNumStems; ++k) {
+        if ((final_mask & (1u << k)) == 0) continue;
         result[static_cast<size_t>(k)].sample_rate = sample_rate_;
         result[static_cast<size_t>(k)].left.resize(static_cast<size_t>(keep));
         result[static_cast<size_t>(k)].right.resize(static_cast<size_t>(keep));

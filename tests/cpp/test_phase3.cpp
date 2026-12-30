@@ -4,18 +4,21 @@
 #include "core/audio_io.hpp"
 #include "core/beat_grid.hpp"
 #include "core/dsp.hpp"
+#include "core/model_setup.hpp"
 #include "core/pipeline.hpp"
-#include "core/pitch_synth.hpp"
-#include "core/pitch_tracker.hpp"
 #include "core/project.hpp"
 
 #include "imgui.h"
+#include "imgui_internal.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -32,6 +35,7 @@ int main(int argc, char** argv) {
         const std::filesystem::path models_dir = (argc >= 3) ? std::filesystem::path(argv[2]) : "models";
         const auto clip_path                   = golden_dir / "golden_clip.wav";
         const auto tmp_dir                     = std::filesystem::temp_directory_path() / "stem_studio_suite";
+        std::filesystem::remove_all(tmp_dir);
         std::filesystem::create_directories(tmp_dir);
 
         // 1. Run StemPipeline Stage 1 + Stage 2 (HTDemucs 6s) on golden_clip.wav
@@ -41,13 +45,134 @@ int main(int argc, char** argv) {
         cfg.separation_overlap  = 0.25f;
         stem::StemPipeline pipeline(cfg);
 
-        auto session = pipeline.analyze_audio_file(clip_path);
+        int live_audio_decoded_calls = 0;
+        int live_beat_active_calls   = 0;
+        int live_beat_done_calls     = 0;
+        int live_beat_grid_calls     = 0;
+        stem::PipelineLiveCallbacks beat_live_cb;
+        beat_live_cb.on_audio_decoded = [&](const stem::StereoBuffer& wav, const std::filesystem::path&) {
+            if (!wav.empty()) ++live_audio_decoded_calls;
+        };
+        beat_live_cb.on_beat_chunk = [&](const stem::LiveBeatChunkEvent& ev) {
+            if (ev.active_end_sec > ev.active_start_sec) ++live_beat_active_calls;
+            if (ev.has_completed_range && ev.t_end_sec > ev.t_start_sec) ++live_beat_done_calls;
+            if (ev.has_grid && !ev.partial_grid.bar_pivots.empty()) ++live_beat_grid_calls;
+        };
+
+        auto session = pipeline.analyze_audio_file(clip_path, nullptr, 2, {}, &beat_live_cb);
         require(session.workflow_stage == stem::WorkflowStage::BeatSetup, "Stage 1 should be BeatSetup");
         require(session.beat_grid.median_bpm > 40.0 && session.beat_grid.median_bpm < 240.0, "Valid detected BPM");
+        require(live_audio_decoded_calls == 1, "Live on_audio_decoded fired once before beat tracking");
+        require(live_beat_active_calls >= 1 && live_beat_done_calls >= 1 && live_beat_grid_calls >= 1,
+                "Live on_beat_chunk streamed active window, completed range, and partial tempo grid");
 
-        pipeline.separate_stems(session);
+        int live_stem_active_calls = 0;
+        int live_stem_done_calls   = 0;
+        uint16_t live_stem_seen_mask = 0;
+        int live_harmony_calls     = 0;
+        stem::PipelineLiveCallbacks sep_live_cb;
+        sep_live_cb.on_stem_window = [&](const stem::LiveStemWindowEvent& ev) {
+            if (ev.active_end_sec > ev.active_start_sec) ++live_stem_active_calls;
+            if (ev.stem_mask != 0 && ev.t_end_sec > ev.t_start_sec) {
+                ++live_stem_done_calls;
+                live_stem_seen_mask |= ev.stem_mask;
+            }
+        };
+        sep_live_cb.on_live_harmony = [&](const stem::HarmonicAnalysis& ha) {
+            if (ha.analyzed && !ha.chords.empty()) ++live_harmony_calls;
+        };
+
+        pipeline.separate_stems(session, nullptr, 2, {}, &sep_live_cb);
         require(session.workflow_stage == stem::WorkflowStage::Studio, "Stage 2 should reach Studio");
         require(!session.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].empty(), "Drums stem populated");
+        require(session.used_separator_kind == stem::SeparatorKind::HTDemucs6, "Records used_separator_kind");
+        constexpr uint16_t kExpectedHt6Mask =
+            (1u << static_cast<int>(stem::StemKind::Drums))   |
+            (1u << static_cast<int>(stem::StemKind::Bass))    |
+            (1u << static_cast<int>(stem::StemKind::Vocals))  |
+            (1u << static_cast<int>(stem::StemKind::Piano))   |
+            (1u << static_cast<int>(stem::StemKind::EGuitar)) |
+            (1u << static_cast<int>(stem::StemKind::Keys));
+        require(session.extracted_stem_mask == kExpectedHt6Mask, "HTDemucs6 sets exact 6-stem extracted_stem_mask");
+        require(live_stem_active_calls >= 1 && live_stem_done_calls >= 1 && live_stem_seen_mask == kExpectedHt6Mask,
+                "Live on_stem_window streamed active window and all 6 HTDemucs stems");
+        require(live_harmony_calls >= 1, "Live on_live_harmony streamed detected chords during stem extraction");
+
+        // 1b. Verify single-stem backend resolution across all separator algorithms
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::DeFormer12, stem::StemKind::Sitar) ==
+                    stem::SeparatorKind::DeFormer12,
+                "DeFormer12 single-stem keeps DeFormer12");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::Hybrid, stem::StemKind::Drums) ==
+                    stem::SeparatorKind::HTDemucs6,
+                "Hybrid single-stem routes direct-4 to HTDemucs6");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::Hybrid, stem::StemKind::Strings) ==
+                    stem::SeparatorKind::DeFormer12,
+                "Hybrid single-stem routes 12-stem instruments to DeFormer12");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::HTDemucs6, stem::StemKind::Strings) ==
+                    stem::SeparatorKind::DeFormer12,
+                "HTDemucs6 falls back to DeFormer12 for 12-stem-only skipped tracks");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::HTDemucs6, stem::StemKind::Bass) ==
+                    stem::SeparatorKind::HTDemucs6,
+                "HTDemucs6 handles its 6 native tracks directly");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::RoFormerKaraoke, stem::StemKind::Vocals) ==
+                    stem::SeparatorKind::RoFormerKaraoke,
+                "RoFormerKaraoke keeps RoFormer for Vocals");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::RoFormerKaraoke, stem::StemKind::Drums) ==
+                    stem::SeparatorKind::HTDemucs6,
+                "RoFormerKaraoke routes Drums to HTDemucs6");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::RoFormerHybrid, stem::StemKind::Vocals) ==
+                    stem::SeparatorKind::RoFormerKaraoke,
+                "RoFormerHybrid routes Vocals to RoFormer");
+        require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::RoFormerHybrid, stem::StemKind::AcGuitar) ==
+                    stem::SeparatorKind::DeFormer12,
+                "RoFormerHybrid routes AcGuitar to DeFormer12");
+        if (pipeline.has_fission_small()) {
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionSmall, stem::StemKind::Vocals) ==
+                        stem::SeparatorKind::StemFissionSmall,
+                    "StemFissionSmall keeps StemFissionSmall for Vocals");
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionSmall, stem::StemKind::Piano) ==
+                        stem::SeparatorKind::HTDemucs6,
+                    "StemFissionSmall routes Piano to HTDemucs6");
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionSmall, stem::StemKind::Strings) ==
+                        stem::SeparatorKind::DeFormer12,
+                    "StemFissionSmall routes Strings to DeFormer12");
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionHybrid, stem::StemKind::Drums) ==
+                        stem::SeparatorKind::StemFissionSmall,
+                    "StemFissionHybrid routes Drums to StemFissionSmall");
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionHybrid, stem::StemKind::EGuitar) ==
+                        stem::SeparatorKind::HTDemucs6,
+                    "StemFissionHybrid routes EGuitar to HTDemucs6");
+        }
+        if (pipeline.has_fission_large()) {
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionLarge, stem::StemKind::Bass) ==
+                        stem::SeparatorKind::StemFissionLarge,
+                    "StemFissionLarge keeps StemFissionLarge for Bass");
+            require(pipeline.resolve_single_stem_backend(stem::SeparatorKind::StemFissionLarge, stem::StemKind::Piano) ==
+                        stem::SeparatorKind::HTDemucs6,
+                    "StemFissionLarge routes Piano to HTDemucs6");
+        }
+
+        // 1c. Verify non-destructive Vocal De-Reverb Dry / Original Wet A/B toggle on StemSession
+        {
+            stem::StemSession dv_sess = session;
+            const size_t vi = static_cast<size_t>(stem::StemKind::Vocals);
+            const auto orig_vox = dv_sess.stems_audio[vi];
+            stem::StereoBuffer fake_dry = orig_vox;
+            for (float& s : fake_dry.left) s *= 0.5f;
+            for (float& s : fake_dry.right) s *= 0.5f;
+            dv_sess.vocals_pre_dereverb_audio = orig_vox;
+            dv_sess.vocals_dereverb_audio     = fake_dry;
+            dv_sess.vocals_reverb_audio       = fake_dry;
+            dv_sess.set_vocals_dereverb_active(true);
+            require(dv_sess.has_dereverb_vocals() && dv_sess.vocals_dereverbed,
+                    "Dry vocal toggle activates de-reverbed vocals");
+            require(std::abs(dv_sess.stems_audio[vi].left[100] - fake_dry.left[100]) < 1e-6f,
+                    "Dry vocal buffer swapped into Vocals slot");
+            dv_sess.set_vocals_dereverb_active(false);
+            require(!dv_sess.vocals_dereverbed &&
+                        std::abs(dv_sess.stems_audio[vi].left[100] - orig_vox.left[100]) < 1e-6f,
+                    "Wet vocal toggle restores exact original Vocals buffer");
+        }
 
         // 2. Test DuckRegion + BeatGrid Undo/Redo via CommandHistory
         stem::CommandHistory hist;
@@ -88,6 +213,59 @@ int main(int argc, char** argv) {
         require(loaded_json.ui.guitar_capo_fret == 3 && loaded_json.ui.guitar_tuning == 6 && !loaded_json.ui.show_guitar_chords_track,
                 ".json preserves guitar capo, tuning & track toggle");
         require(loaded_json.session.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].size() == 1, ".json preserves ducks");
+        require(loaded_bin.session.used_separator_kind == stem::SeparatorKind::HTDemucs6 &&
+                    loaded_bin.session.extracted_stem_mask == kExpectedHt6Mask,
+                ".stem preserves used_separator_kind & extracted_stem_mask");
+        require(loaded_json.session.used_separator_kind == stem::SeparatorKind::HTDemucs6 &&
+                    loaded_json.session.extracted_stem_mask == kExpectedHt6Mask,
+                ".json preserves used_separator_kind & extracted_stem_mask");
+
+        // 3b. Test On-Demand Single-Stem Extraction (runs AI algo for 1 skipped track & drops the rest!)
+        {
+            auto single_sess = loaded_bin.session;
+            const auto orig_drums = single_sess.stems_audio[static_cast<size_t>(stem::StemKind::Drums)];
+            const auto orig_bass  = single_sess.stems_audio[static_cast<size_t>(stem::StemKind::Bass)];
+            const uint16_t orig_mask = single_sess.extracted_stem_mask;
+            constexpr int kStrIdx = static_cast<int>(stem::StemKind::Strings);
+            require((orig_mask & (1u << kStrIdx)) == 0, "Strings initially skipped under HTDemucs6");
+
+            int single_live_wins = 0;
+            uint16_t single_live_mask = 0;
+            stem::PipelineLiveCallbacks single_cb;
+            single_cb.on_stem_window = [&](const stem::LiveStemWindowEvent& ev) {
+                if (ev.stem_mask != 0) {
+                    ++single_live_wins;
+                    single_live_mask |= ev.stem_mask;
+                }
+            };
+            pipeline.extract_single_stem(single_sess, stem::StemKind::Strings, nullptr, 2, {}, &single_cb);
+            require(single_live_wins >= 1 && single_live_mask == static_cast<uint16_t>(1u << kStrIdx),
+                    "Single-stem live callback streams ONLY the target stem");
+            require(single_sess.extracted_stem_mask == static_cast<uint16_t>(orig_mask | (1u << kStrIdx)),
+                    "Single-stem extraction sets ONLY target stem bit in extracted_stem_mask");
+            require(!single_sess.stems_audio[static_cast<size_t>(kStrIdx)].empty() &&
+                        single_sess.stems_audio[static_cast<size_t>(kStrIdx)].num_frames() == single_sess.trimmed_source_audio.num_frames(),
+                    "Extracted Strings stem matches trimmed audio length");
+            require(single_sess.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].left == orig_drums.left &&
+                        single_sess.stems_audio[static_cast<size_t>(stem::StemKind::Bass)].left == orig_bass.left,
+                    "Single-stem extraction drops all other outputs and preserves existing stems bit-for-bit");
+            require(single_sess.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].size() == 1,
+                    "Single-stem extraction preserves existing duck regions");
+            require((single_sess.extracted_stem_mask & (1u << static_cast<int>(stem::StemKind::Sitar))) == 0,
+                    "Other skipped stems remain un-extracted");
+
+            // Also verify re-extracting a skipped native HTDemucs6 slot keeps all other stems bit-for-bit identical!
+            constexpr int kPianoIdx = static_cast<int>(stem::StemKind::Piano);
+            single_sess.extracted_stem_mask &= static_cast<uint16_t>(~(1u << kPianoIdx));
+            single_sess.stems_audio[static_cast<size_t>(kPianoIdx)] = {};
+            pipeline.extract_single_stem(single_sess, stem::StemKind::Piano);
+            require((single_sess.extracted_stem_mask & (1u << kPianoIdx)) != 0,
+                    "Single-stem HTDemucs6 extraction sets Piano bit");
+            require(!single_sess.stems_audio[static_cast<size_t>(kPianoIdx)].empty(),
+                    "Single-stem HTDemucs6 extraction populates Piano audio");
+            require(single_sess.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].left == orig_drums.left,
+                    "Single-stem HTDemucs6 extraction drops other 5 stems and leaves Drums untouched");
+        }
 
         // 4. Test Karaoke & Acapella Mixdown Export (WAV 24 + FLAC 16)
         const auto karaoke_flac = tmp_dir / "karaoke.flac";
@@ -98,6 +276,30 @@ int main(int argc, char** argv) {
         // 5. Test AudioEngine real-time playback (normal, speed 0.8x + transpose +3st, A/B Original, Count-In)
         stem::AudioEngine engine(44100);
         engine.load_session(loaded_bin.session);
+
+        // 5a. Regression test: seeking to exact fractional chord boundaries must NEVER land in the previous chord!
+        {
+            std::vector<stem::ChordEvent> bnd_chords;
+            const double step = 60.0 / 119.93; // Non-integer sample count per beat (~22062.87 frames)
+            for (int i = 0; i < 8; ++i) {
+                stem::ChordEvent c;
+                c.start_sec = i * step;
+                c.end_sec   = (i + 1) * step;
+                c.root_pc   = (i * 2) % 12;
+                c.bass_pc   = c.root_pc;
+                bnd_chords.push_back(c);
+            }
+            for (int i = 0; i < static_cast<int>(bnd_chords.size()); ++i) {
+                engine.seek_seconds(bnd_chords[static_cast<size_t>(i)].start_sec);
+                const double pos = engine.position_seconds();
+                require(pos >= bnd_chords[static_cast<size_t>(i)].start_sec,
+                        "AudioEngine::seek_seconds must not round down before chord start_sec");
+                require(stem::find_chord_index_at(bnd_chords, pos) == i,
+                        "Clicking chord i must always highlight chord i (never chord i-1)");
+            }
+            engine.seek_seconds(0.0);
+        }
+
         engine.set_speed(0.80f);
         engine.set_transpose(3.0f, 0.0f);
         engine.play();
@@ -110,144 +312,8 @@ int main(int argc, char** argv) {
         }
         require(peak > 1e-4f && peak <= 1.0f, "AudioEngine speed+transpose renders clean finite audio");
 
-        // 5b. Test Real-Time Melodyne Drag Audition (Mode A: SustainMiddle Pitch Loop & Mode B: LoopWholeNote Stretch)
-        {
-            stem::StereoBuffer note_clip;
-            note_clip.sample_rate = 44100;
-            const size_t cn = static_cast<size_t>(0.35 * 44100); // 350 ms A4 (440 Hz) vocal note
-            note_clip.left.resize(cn);
-            note_clip.right.resize(cn);
-            double ph = 0.0;
-            for (size_t i = 0; i < cn; ++i) {
-                const double t   = static_cast<double>(i) / 44100.0;
-                const double env = std::min(1.0, t / 0.015) * std::min(1.0, (0.35 - t) / 0.015);
-                ph += 2.0 * M_PI * 440.0 / 44100.0;
-                const float s = static_cast<float>(0.50 * env * (0.55 * std::sin(ph) + 0.30 * std::sin(2.0 * ph) + 0.15 * std::sin(3.0 * ph)));
-                note_clip.left[i] = note_clip.right[i] = s;
-            }
-
-            stem::AudioEngine aud_eng(44100);
-            // Mode A: SustainMiddle pitch drag (+3st A4->C5 for 0.8s, then live shift to +7st E5 for 0.8s!)
-            aud_eng.start_note_audition(stem::NoteAuditionMode::SustainMiddle, note_clip, 440.0f, +3.0f, 0.0f, true, 1.0f, 1.0f);
-            stem::StereoBuffer out_mid;
-            out_mid.sample_rate = 44100;
-            const size_t half_n = 70 * 512; // ~0.813 s exact block boundary
-            std::vector<float> blk(512 * 2, 0.0f);
-            bool shifted = false;
-            for (size_t done = 0; done < half_n * 2; done += 512) {
-                if (!shifted && done >= half_n) {
-                    shifted = true;
-                    aud_eng.update_note_audition(+7.0f, 0.0f, 1.0f, 1.0f); // Live mid-drag shift to E5!
-                }
-                aud_eng.render_frames(blk.data(), 512);
-                for (size_t i = 0; i < 512; ++i) {
-                    require(std::isfinite(blk[i * 2]) && std::isfinite(blk[i * 2 + 1]), "SustainMiddle audition finite");
-                    out_mid.left.push_back(blk[i * 2]);
-                    out_mid.right.push_back(blk[i * 2 + 1]);
-                }
-            }
-            // Verify continuous sustained energy in middle of both halves (4x longer than 350ms source clip!)
-            float rms1 = 0.0f, rms2 = 0.0f;
-            for (size_t i = 4410; i < half_n - 2205; ++i) rms1 += out_mid.left[i] * out_mid.left[i];
-            for (size_t i = half_n + 6615; i < half_n * 2 - 2205; ++i) rms2 += out_mid.left[i] * out_mid.left[i];
-            require(rms1 > 50.0f && rms2 > 50.0f, "SustainMiddle loops continuously far beyond original note length");
-
-            const auto s1 = stem::slice_stereo_buffer(out_mid, 0.15, 0.72);
-            const auto s2 = stem::slice_stereo_buffer(out_mid, 0.95, 1.52);
-            const auto pt1 = stem::analyze_stem_pitch(s1, 65.0f, 1350.0f);
-            const auto pt2 = stem::analyze_stem_pitch(s2, 65.0f, 1350.0f);
-            require(!pt1.blobs.empty() && std::abs(pt1.blobs[0].detected_semi - 72.0f) < 0.30f,
-                    "SustainMiddle live +3st pitch preview lands on C5 (72)");
-            require(!pt2.blobs.empty() && std::abs(pt2.blobs[0].detected_semi - 76.0f) < 0.30f,
-                    "SustainMiddle live update to +7st immediately lands on E5 (76)");
-
-            // Mode B: LoopWholeNote stretch drag (2.0x stretch -> ~0.70s note + 0.15s gap repeated!)
-            aud_eng.start_note_audition(stem::NoteAuditionMode::LoopWholeNote, note_clip, 440.0f, 0.0f, 0.0f, true, 2.0f, 1.0f);
-            stem::StereoBuffer out_str;
-            out_str.sample_rate = 44100;
-            const size_t str_n  = static_cast<size_t>(1.85 * 44100);
-            for (size_t done = 0; done < str_n; done += 512) {
-                aud_eng.render_frames(blk.data(), 512);
-                for (size_t i = 0; i < 512; ++i) {
-                    require(std::isfinite(blk[i * 2]), "LoopWholeNote audition finite");
-                    out_str.left.push_back(blk[i * 2]);
-                    out_str.right.push_back(blk[i * 2 + 1]);
-                }
-            }
-            const auto pt_str = stem::analyze_stem_pitch(out_str, 65.0f, 1350.0f);
-            require(pt_str.blobs.size() >= 2, "LoopWholeNote repeats stretched note with clear gap between repeats");
-            require(pt_str.blobs[0].duration() > 0.50, "LoopWholeNote 2.0x stretch visibly lengthens auditioned note (> 0.50s vs 0.35s orig)");
-
-            // Smooth stop fade-out to silence
-            aud_eng.stop_note_audition();
-            for (int k = 0; k < 6; ++k) aud_eng.render_frames(blk.data(), 512);
-            float tail_pk = 0.0f;
-            for (float v : blk) tail_pk = std::max(tail_pk, std::abs(v));
-            require(tail_pk < 1e-4f, "stop_note_audition fades smoothly to complete silence");
-
-            // Mode C: Multi-note whole-phrase loop with live +3st pitch shift (A4 -> C5 and C5 -> D#5)
-            stem::StereoBuffer phrase_clip;
-            phrase_clip.sample_rate = 44100;
-            const size_t pn = static_cast<size_t>(0.75 * 44100);
-            phrase_clip.left.assign(pn, 0.0f);
-            phrase_clip.right.assign(pn, 0.0f);
-            double ph2 = 0.0;
-            for (size_t i = 0; i < pn; ++i) {
-                const double t = static_cast<double>(i) / 44100.0;
-                double hz = 0.0, env = 0.0;
-                if (t >= 0.02 && t < 0.32) {
-                    hz  = 440.0; // A4 (69)
-                    env = std::min(1.0, (t - 0.02) / 0.015) * std::min(1.0, (0.32 - t) / 0.015);
-                } else if (t >= 0.42 && t < 0.72) {
-                    hz  = 523.251; // C5 (72)
-                    env = std::min(1.0, (t - 0.42) / 0.015) * std::min(1.0, (0.72 - t) / 0.015);
-                }
-                if (hz > 0.0) {
-                    ph2 += 2.0 * M_PI * hz / 44100.0;
-                    const float s = static_cast<float>(0.50 * env * (0.55 * std::sin(ph2) + 0.30 * std::sin(2.0 * ph2) + 0.15 * std::sin(3.0 * ph2)));
-                    phrase_clip.left[i] = phrase_clip.right[i] = s;
-                }
-            }
-            aud_eng.start_note_audition(stem::NoteAuditionMode::LoopWholeNote, phrase_clip, 440.0f, +3.0f, 0.0f, true, 1.0f, 1.0f);
-            stem::StereoBuffer out_grp;
-            out_grp.sample_rate = 44100;
-            const size_t grp_n  = static_cast<size_t>(1.80 * 44100);
-            for (size_t done = 0; done < grp_n; done += 512) {
-                aud_eng.render_frames(blk.data(), 512);
-                for (size_t i = 0; i < 512; ++i) {
-                    out_grp.left.push_back(blk[i * 2]);
-                    out_grp.right.push_back(blk[i * 2 + 1]);
-                }
-            }
-            aud_eng.stop_note_audition();
-            const auto pt_grp = stem::analyze_stem_pitch(out_grp, 65.0f, 1350.0f);
-            require(pt_grp.blobs.size() >= 3, "Multiselect LoopWholeNote repeats whole multi-note phrase");
-            require(std::abs(pt_grp.blobs[0].detected_semi - 72.0f) < 0.35f &&
-                    std::abs(pt_grp.blobs[1].detected_semi - 75.0f) < 0.35f,
-                    "Multiselect LoopWholeNote shifts both notes in phrase live by +3st (A4->C5, C5->D#5)");
-
-            // Verify moving a pitch blob back to original position cleanly restores untouched state & dry audio!
-            auto pt_ret = stem::analyze_stem_pitch(phrase_clip, 65.0f, 1350.0f);
-            require(pt_ret.blobs.size() == 2 && !pt_ret.has_active_edits(), "Fresh phrase track has no active edits");
-            pt_ret.blobs[0].target_semi += 3.0f;
-            pt_ret.blobs[0].sync_edited_state();
-            require(pt_ret.blobs[0].user_edited && pt_ret.has_active_edits(), "Edited blob marked active");
-            stem::HarmonicAnalysis empty_ha;
-            stem::StereoBuffer edited_ret = stem::synthesize_pitch_edited_stem(phrase_clip, pt_ret, empty_ha);
-            require(!edited_ret.empty(), "Synthesized edited stem");
-            // Move blob 0 back to its original detected pitch
-            pt_ret.blobs[0].target_semi = pt_ret.blobs[0].detected_semi + 0.005f;
-            pt_ret.blobs[0].time_offset_start = 0.001;
-            pt_ret.blobs[0].sync_edited_state();
-            require(!pt_ret.blobs[0].user_edited && !pt_ret.has_active_edits(),
-                    "Moving note back to original clears user_edited and has_active_edits");
-            require(stem::patch_pitch_edited_stem(phrase_clip, edited_ret, pt_ret, empty_ha,
-                                                  pt_ret.blobs[0].start_sec, pt_ret.blobs[0].end_sec) &&
-                    edited_ret.empty(),
-                    "Patching returned-to-original sole note clears pitch_edited_stem back to dry untouched audio");
-        }
-
-        // 6. Test ImGui WorkstationUI headless frames across all 4 studio tabs + all 7 themes
+        // 6. Test ImGui WorkstationUI headless frames across full-height Studio + Export Modal + all 18 Dark & Light themes
+        //    AND assert ZERO unwanted vertical scroll overflow (ScrollMax.y == 0) + NoScrollWithMouse on every fixed chrome panel!
         IMGUI_CHECKVERSION();
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
@@ -258,17 +324,192 @@ int main(int argc, char** argv) {
         io.Fonts->GetTexDataAsRGBA32(&px, &fw, &fh);
         io.Fonts->SetTexID((ImTextureID)(uintptr_t)1);
 
+        // Verify balanced catalog of both Dark and Light themes (>= 10 dark, >= 8 light)
+        {
+            int n_dark = 0, n_light = 0;
+            for (const auto& pal : stem::daw_theme_catalog()) {
+                require(pal.slug && pal.slug[0] != '\0' && pal.name && pal.name[0] != '\0', "Every theme has slug & name");
+                require(stem::daw_theme_from_slug(pal.slug) == pal.id, "Theme slug round-trips cleanly");
+                if (pal.is_light) ++n_light;
+                else ++n_dark;
+            }
+            require(n_dark >= 10 && n_light >= 8, "Theme catalog provides rich Dark (>=10) and Light (>=8) themes");
+        }
+
+        // Helper: verify fixed chrome panels NEVER overflow vertically or accept mouse-wheel scroll!
+        auto assert_fixed_panels_clean = [&](const char* ctx_label) {
+            ImGuiContext* g = ImGui::GetCurrentContext();
+            static const char* kFixedTokens[] = {
+                "##StemRoot", "##StemWorkspaceBody", "##TopToolbar", "##LiveProgressBar", "##StatusBar",
+                "##WelcomeHero", "##BeatControls", "##BeatCanvasWrap",
+                "##StudioTools", "##StemTracksArea",
+            };
+            for (int wi = 0; wi < g->Windows.Size; ++wi) {
+                ImGuiWindow* w = g->Windows[wi];
+                if (!w || !w->WasActive) continue;
+                const std::string wn(w->Name);
+                const size_t slash     = wn.rfind('/');
+                const std::string leaf = (slash == std::string::npos) ? wn : wn.substr(slash + 1);
+                if (leaf.rfind("##GpuPipelineProgressHUD", 0) == 0) {
+                    throw std::runtime_error("Legacy blocking modal HUD should no longer appear!");
+                }
+                if (leaf.rfind("##BottomStudioRack", 0) == 0) {
+                    throw std::runtime_error("Removed BottomStudioRack should no longer appear!");
+                }
+                for (const char* tok : kFixedTokens) {
+                    if (leaf.rfind(tok, 0) == 0) {
+                        if ((w->Flags & ImGuiWindowFlags_NoScrollWithMouse) == 0) {
+                            throw std::runtime_error(std::string("Fixed panel missing NoScrollWithMouse [") + ctx_label + "]: " + wn);
+                        }
+                        if (w->ScrollMax.y > 0.5f || w->ScrollMax.x > 0.5f) {
+                            throw std::runtime_error(std::string("Fixed panel overflows [") + ctx_label + "]: " + wn +
+                                                     " ScrollMax=(" + std::to_string(w->ScrollMax.x) + ", " +
+                                                     std::to_string(w->ScrollMax.y) + ")");
+                        }
+                    }
+                }
+                if (leaf.rfind("##StemRowsScroll", 0) == 0 && w->ScrollMax.x > 0.5f) {
+                    throw std::runtime_error(std::string("Scrollable panel overflows horizontally [") + ctx_label +
+                                             "]: " + wn + " ScrollMax.x=" + std::to_string(w->ScrollMax.x));
+                }
+            }
+        };
+
         stem::WorkstationUI ui(engine, models_dir, 0, false);
+
+        // 6a. Welcome Landing zero-overflow check at both 1280x720 (Steam Deck) and 1600x960
+        for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+            io.DisplaySize = sz;
+            for (int f = 0; f < 3; ++f) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                ui.render_frame();
+                ImGui::Render();
+            }
+            assert_fixed_panels_clean("Welcome");
+        }
+
+        // 6b. Stage 1 Beat & Warp zero-overflow check (zoomed out & zoomed in with horizontal scrollbar!)
+        {
+            stem::StemProject beat_proj = loaded_bin;
+            beat_proj.session.workflow_stage = stem::WorkflowStage::BeatSetup;
+            ui.set_project(beat_proj);
+            for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+                io.DisplaySize = sz;
+                for (int f = 0; f < 3; ++f) {
+                    io.DeltaTime = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    ui.render_frame();
+                    ImGui::Render();
+                }
+                assert_fixed_panels_clean("Stage1_BeatSetup");
+            }
+        }
+
+        // 6c. Full-Height Stage 2 Studio across ALL 18 themes, "All" on/off, zoomed in/out, and 1280x720 + 1600x960
         ui.set_project(loaded_bin, bin_path);
         for (int t = 0; t < stem::kNumDawThemes; ++t) {
+            io.DisplaySize = (t % 3 == 0) ? ImVec2(1280.0f, 720.0f) : ImVec2(1600.0f, 960.0f);
             ui.set_theme(static_cast<stem::DawThemeId>(t), false);
-            ui.set_bottom_tab(static_cast<stem::StudioBottomTab>(t % 4));
+            ui.project().ui.show_silent_stems   = (t % 2 == 1);
+            ui.project().ui.timeline_px_per_sec = (t % 2 == 0) ? 140.0f : 380.0f; // Exercise both no-hscroll & active hscroll!
+            for (int f = 0; f < 2; ++f) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                ui.render_frame();
+                ImGui::Render();
+            }
+            require(ImGui::GetDrawData()->TotalVtxCount > 200, "Non-trivial ImGui geometry on every theme");
+            assert_fixed_panels_clean(stem::daw_theme_catalog()[static_cast<size_t>(t)].slug);
+        }
+        // 6d. Live Non-Blocking Processing UI check: top progress strip + live Stage 1 & Stage 2 + Cancel rollback
+        {
+            stem::AudioEngine live_eng(44100);
+            stem::WorkstationUI live_ui(live_eng, models_dir, 0, false);
+
+            // Live Beat Analysis (Stage 1) with zero-overflow ##LiveProgressBar at 1280x720
+            io.DisplaySize = ImVec2(1280.0f, 720.0f);
+            // Warm up 1 frame at the new DisplaySize so ImGui updates cached ContentSize after 1600x960 -> 1280x720 resize
             io.DeltaTime = 1.0f / 60.0f;
             ImGui::NewFrame();
-            ui.render_frame();
+            live_ui.render_frame();
             ImGui::Render();
-            require(ImGui::GetDrawData()->TotalVtxCount > 200, "Non-trivial ImGui geometry on every theme/tab");
+
+            live_ui.start_open_audio_async(clip_path);
+            bool saw_busy_beat_frame  = false;
+            bool saw_live_beat_stage1 = false;
+            int  busy_beat_frames     = 0;
+            while (live_ui.is_busy()) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                live_ui.render_frame();
+                ImGui::Render();
+                if (live_ui.is_busy()) {
+                    saw_busy_beat_frame = true;
+                    ++busy_beat_frames;
+                    if (busy_beat_frames >= 2) {
+                        assert_fixed_panels_clean("LiveBeatScan_1280x720");
+                    }
+                    if (live_ui.active_view_stage() == stem::WorkflowStage::BeatSetup) {
+                        saw_live_beat_stage1 = true;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            }
+            // Drain frames to adopt completed_session_ and settle layout
+            for (int f = 0; f < 2; ++f) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                live_ui.render_frame();
+                ImGui::Render();
+            }
+            assert_fixed_panels_clean("PostLiveBeatScan");
+            require(saw_busy_beat_frame, "Rendered at least one live beat-analysis progress frame");
+            require(saw_live_beat_stage1 || live_ui.active_view_stage() == stem::WorkflowStage::BeatSetup,
+                    "Live beat analysis displays Stage 1 waveform directly without modal");
+            require(live_ui.active_view_stage() == stem::WorkflowStage::BeatSetup, "Completed beat analysis stays in BeatSetup");
+
+            // Live Stem Extraction (Stage 2) immediately shows Studio track list + zero-overflow top strip, and Cancel rolls back cleanly!
+            const double saved_bpm = live_ui.project().session.source_beat_grid.median_bpm;
+            io.DisplaySize = ImVec2(1600.0f, 960.0f);
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            live_ui.render_frame();
+            ImGui::Render();
+
+            live_ui.start_separate_stems_async();
+            require(live_ui.active_view_stage() == stem::WorkflowStage::Studio,
+                    "Clicking Decompose immediately switches to Stage 2 Studio track list (no modal!)");
+            bool saw_busy_sep_frame = false;
+            for (int f = 0; f < 6 && live_ui.is_busy(); ++f) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                live_ui.render_frame();
+                ImGui::Render();
+                if (live_ui.is_busy()) {
+                    saw_busy_sep_frame = true;
+                    if (f >= 1) {
+                        assert_fixed_panels_clean("LiveStemExtract_1600x960");
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            require(saw_busy_sep_frame, "Rendered live Studio extraction frames with docked ##LiveProgressBar");
+            live_ui.cancel_active_job();
+            live_ui.wait_for_worker();
+            for (int f = 0; f < 2; ++f) {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                live_ui.render_frame();
+                ImGui::Render();
+            }
+            assert_fixed_panels_clean("PostCancelSeparateRollback");
+            require(live_ui.active_view_stage() == stem::WorkflowStage::BeatSetup,
+                    "Cancelling live stem extraction cleanly rolls back to Stage 1 BeatSetup");
+            require(std::abs(live_ui.project().session.source_beat_grid.median_bpm - saved_bpm) < 1e-3,
+                    "Cancel rollback preserves original Stage 1 beat grid");
         }
+        io.DisplaySize = ImVec2(1600.0f, 960.0f);
 
         // 7. Test Last-State Persistence & Restore across simulated app restarts (Stage 1 + Stage 2 + deleted source)
         const auto state_dir = tmp_dir / "app_state";
@@ -314,24 +555,14 @@ int main(int argc, char** argv) {
             require(!ui_b.project().session.source_audio.empty(), "Restored Stage 1 source audio from disk");
         }
         {
-            // 7b. Stage 2 (Studio) full session + Pitch blob edits + Pan/EQ/Duck/Loop/Tab + missing original file resilience
+            // 7b. Stage 2 (Studio) full session + Pan/EQ/Duck/Loop/Capo/Tuning + missing original file resilience
             auto s2_proj = loaded_bin;
             s2_proj.session.source_path = tmp_dir / "deleted_original_file_that_no_longer_exists.mp3";
             s2_proj.session.track_mixer[static_cast<size_t>(stem::StemKind::Bass)].pan = -0.45f;
-            s2_proj.session.analyze_pitch_for_stem(stem::StemKind::Bass);
-            auto& b_pt = s2_proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Bass)];
-            b_pt.autotune.enabled               = true;
-            b_pt.autotune.whole_stem_shift_semi = 2.0f;
-            if (!b_pt.blobs.empty()) {
-                b_pt.blobs[0].target_semi = b_pt.blobs[0].detected_semi + 2.0f;
-                b_pt.blobs[0].user_edited = true;
-            }
-            s2_proj.session.rerender_pitch_stem(stem::StemKind::Bass);
             s2_proj.ui.loop_enabled        = true;
             s2_proj.ui.loop_start_sec      = 0.5;
             s2_proj.ui.loop_end_sec        = 2.0;
             s2_proj.ui.timeline_px_per_sec = 175.0f;
-            s2_proj.ui.bottom_tab          = stem::StudioBottomTab::PitchEditor;
             s2_proj.ui.selected_stem       = stem::StemKind::Bass;
 
             stem::AudioEngine eng_a(44100);
@@ -349,7 +580,6 @@ int main(int argc, char** argv) {
             ui_b.enable_state_persistence(state_dir);
             require(ui_b.restore_last_state(true), "Stage 2 last state restored even with missing source_path");
             require(ui_b.active_view_stage() == stem::WorkflowStage::Studio, "Restored Stage 2 Studio view");
-            require(ui_b.project().ui.bottom_tab == stem::StudioBottomTab::PitchEditor, "Restored Pitch Editor tab");
             require(ui_b.project().ui.selected_stem == stem::StemKind::Bass, "Restored selected stem");
             require(std::abs(ui_b.project().ui.timeline_px_per_sec - 175.0f) < 1e-3f, "Restored exact zoom");
             require(std::abs(ui_b.project().ui.timeline_scroll_s - 0.45f) < 1e-3f, "Restored exact scroll");
@@ -359,11 +589,9 @@ int main(int argc, char** argv) {
                     "Restored stem pan");
             require(!ui_b.project().session.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].empty(),
                     "Restored separated Drums stem from audio cache");
-            const auto& r_pt = ui_b.project().session.pitch_tracks[static_cast<size_t>(stem::StemKind::Bass)];
-            require(r_pt.analyzed && !r_pt.frames.empty() && r_pt.autotune.enabled,
-                    "Restored pitch frames & Auto-Tune state");
-            require(!ui_b.project().session.pitch_edited_stems[static_cast<size_t>(stem::StemKind::Bass)].empty(),
-                    "Automatically re-synthesized pitch-edited Bass stem on restore");
+            require(ui_b.project().session.used_separator_kind == stem::SeparatorKind::HTDemucs6 &&
+                        ui_b.project().session.extracted_stem_mask == kExpectedHt6Mask,
+                    "Restored used_separator_kind and extracted_stem_mask from last_state.json");
 
             // Render a frame on restored UI to ensure zero ImGui/cache glitches
             io.DeltaTime = 1.0f / 60.0f;
@@ -396,6 +624,477 @@ int main(int argc, char** argv) {
             ui_c.render_frame();
             ImGui::Render();
             require(ImGui::GetDrawData()->TotalVtxCount > 150, "Empty Landing with disabled YouTube Download renders cleanly");
+        }
+
+        // 8. Test Automatic Per-Song Backups (`~/.stem/<song_name>`) & "Open recent..." Library
+        {
+            const auto backup_root = tmp_dir / "dot_stem_backups";
+            const auto src_dir_a   = tmp_dir / "ext_album_a";
+            const auto src_dir_b   = tmp_dir / "ext_album_b";
+            std::filesystem::create_directories(src_dir_a);
+            std::filesystem::create_directories(src_dir_b);
+
+            // 8a. Filename sanitization & collision resolution
+            require(stem::sanitize_song_backup_name("  Artist / Track: *Live* ?  ") == "Artist _ Track_ _Live_ _",
+                    "Sanitizes unsafe filesystem characters cleanly");
+            require(stem::sanitize_song_backup_name("...") == "untitled_song", "Empty/dot-only name falls back safely");
+
+            const auto song_a_path = src_dir_a / "Neon Synth Jam.wav";
+            const auto song_b_path = src_dir_b / "Neon Synth Jam.wav"; // Same basename, different folder!
+            std::filesystem::copy_file(clip_path, song_a_path, std::filesystem::copy_options::overwrite_existing);
+            std::filesystem::copy_file(clip_path, song_b_path, std::filesystem::copy_options::overwrite_existing);
+
+            stem::AudioEngine bk_eng(44100);
+            stem::WorkstationUI bk_ui(bk_eng, models_dir, 0, false);
+            bk_ui.enable_song_backup(backup_root);
+
+            // Open Song A -> Stage 1 Beat Analysis should auto-backup source copy + session.json
+            bk_ui.start_open_audio_async(song_a_path);
+            bk_ui.wait_for_worker();
+            bk_ui.wait_for_song_backup_writer();
+            const auto song_a_bk_dir = backup_root / "Neon Synth Jam";
+            require(bk_ui.active_song_backup_dir() == song_a_bk_dir, "Active backup dir matches ~/.stem/<song_name>");
+            require(std::filesystem::is_regular_file(song_a_bk_dir / "Neon Synth Jam.wav"),
+                    "Source audio automatically copied into ~/.stem/<song_name>");
+            require(std::filesystem::is_regular_file(song_a_bk_dir / "session.json"),
+                    "Session metadata automatically saved into ~/.stem/<song_name>/session.json");
+
+            // Separate Stems on Song A -> should auto-backup extracted stem WAVs + source_mix.wav + chords.md!
+            bk_ui.start_separate_stems_async();
+            bk_ui.wait_for_worker();
+            bk_ui.wait_for_song_backup_writer();
+            require(std::filesystem::is_regular_file(song_a_bk_dir / "stems" / "source_mix.wav"),
+                    "Trimmed source_mix.wav backed up under stems/");
+            require(std::filesystem::is_regular_file(song_a_bk_dir / "stems" / "00_drums.wav") &&
+                        std::filesystem::is_regular_file(song_a_bk_dir / "stems" / "01_bass.wav"),
+                    "Extracted stem WAVs backed up under stems/");
+            require(std::filesystem::is_regular_file(song_a_bk_dir / "chords.md"),
+                    "Chord sheet chords.md backed up alongside stems");
+
+            // Make studio edits (mixer gain, capo, tuning, duck) and flush metadata
+            bk_ui.project().session.track_mixer[static_cast<size_t>(stem::StemKind::Bass)].gain = 1.42f;
+            bk_ui.project().ui.guitar_capo_fret                                                 = 2;
+            bk_ui.project().ui.guitar_tuning                                                    = 3; // Drop D
+            bk_ui.project().session.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].push_back(
+                stem::DuckRegion{0.4, 1.2, -24.0f, 30.0f});
+            bk_ui.save_last_state(nullptr, true);
+
+            // Same-basename distinct file from Album B must get disambiguated folder `Neon Synth Jam_2`!
+            const auto resolved_b = stem::resolve_song_backup_dir(backup_root, song_b_path);
+            require(resolved_b == backup_root / "Neon Synth Jam_2",
+                    "Distinct song with duplicate filename gets disambiguated folder");
+            // Re-resolving original Song A reuses `Neon Synth Jam`!
+            require(stem::resolve_song_backup_dir(backup_root, song_a_path) == song_a_bk_dir,
+                    "Same source file reuses its existing backup folder");
+
+            // Open Song B (Stage 1 only) so we have 2 entries in Open Recent
+            bk_ui.start_open_audio_async(song_b_path);
+            bk_ui.wait_for_worker();
+            bk_ui.wait_for_song_backup_writer();
+            bk_ui.refresh_recent_song_backups();
+            const auto& recs = bk_ui.recent_song_backups();
+            require(recs.size() == 2, "Recent backups lists both processed songs from ~/.stem");
+
+            // Delete original external Song A file completely — backup MUST still restore full audio + stems + edits!
+            std::filesystem::remove(song_a_path);
+            require(!std::filesystem::exists(song_a_path), "Original external Song A file deleted");
+
+            bk_ui.start_open_recent_backup_async(song_a_bk_dir);
+            bk_ui.wait_for_worker();
+            require(bk_ui.active_view_stage() == stem::WorkflowStage::Studio,
+                    "Opening recent backup restores Studio stage directly without re-separating");
+            require(!bk_ui.project().session.source_audio.empty(),
+                    "Opening recent backup restores full source audio from backup copy even after original deleted");
+            require(!bk_ui.project().session.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].empty(),
+                    "Opening recent backup restores separated stems");
+            require(std::abs(bk_ui.project().session.track_mixer[static_cast<size_t>(stem::StemKind::Bass)].gain - 1.42f) < 1e-3f,
+                    "Opening recent backup restores mixer gain");
+            require(bk_ui.project().ui.guitar_capo_fret == 2 && bk_ui.project().ui.guitar_tuning == 3,
+                    "Opening recent backup restores capo & guitar tuning");
+            require(bk_ui.project().session.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].size() == 1,
+                    "Opening recent backup restores duck regions");
+
+            // Render frames at both 1280x720 and 1600x960 to verify TopToolbar with Open Recent button has ZERO overflow!
+            for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+                io.DisplaySize = sz;
+                for (int f = 0; f < 3; ++f) {
+                    io.DeltaTime = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    bk_ui.render_frame();
+                    ImGui::Render();
+                }
+                assert_fixed_panels_clean("WithOpenRecentToolbar");
+            }
+        }
+
+        // 9. Test First-Run Model Setup: colocated download_models.py, missing-Python error, & automatic bootstrap
+        {
+            // 9a. Verify download_models.py is copied right next to the compiled binary (in build/)
+            const auto colocated_script = stem::current_executable_dir() / "download_models.py";
+            require(std::filesystem::is_regular_file(colocated_script),
+                    "download_models.py must be copied next to the final binary");
+            require(stem::find_model_downloader_script() == std::filesystem::weakly_canonical(colocated_script),
+                    "find_model_downloader_script() prefers download_models.py right next to the binary");
+
+            // 9b. Missing models + Python NOT available -> reports clear error to user (no crash, no hang, zero UI overflow!)
+            const auto empty_models_dir = tmp_dir / "empty_models_first_run";
+            std::filesystem::create_directories(empty_models_dir);
+            {
+                stem::AudioEngine no_py_eng(44100);
+                stem::WorkstationUI no_py_ui(no_py_eng, empty_models_dir, 0, false);
+                const bool ready = no_py_ui.check_and_bootstrap_models_on_startup(
+                    "/nonexistent/python3", colocated_script, /*allow_system_python=*/false);
+                require(!ready, "First-run check returns false when models are missing");
+                require(!no_py_ui.is_busy(), "Must not launch downloader when Python is unavailable");
+                require(!no_py_ui.model_setup_status().python.available, "Python correctly reported unavailable");
+                require(no_py_ui.model_setup_error().find("Python") != std::string::npos,
+                        "Missing-Python error message clearly tells the user Python is unavailable");
+
+                for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+                    io.DisplaySize = sz;
+                    for (int f = 0; f < 3; ++f) {
+                        io.DeltaTime = 1.0f / 60.0f;
+                        ImGui::NewFrame();
+                        no_py_ui.render_frame();
+                        ImGui::Render();
+                    }
+                    require(ImGui::GetDrawData()->TotalVtxCount > 150, "Missing-Python error UI renders cleanly");
+                    assert_fixed_panels_clean("FirstRunMissingPythonError");
+                }
+            }
+
+            // 9c. Missing models + Python available -> tells user and runs download_models.py automatically!
+            const auto mock_script = tmp_dir / "mock_download_models.py";
+            {
+                std::ofstream ofs(mock_script);
+                ofs << "#!/usr/bin/env python3\n"
+                    << "import argparse, json, time\n"
+                    << "from pathlib import Path\n"
+                    << "p = argparse.ArgumentParser()\n"
+                    << "p.add_argument('--output', type=Path, required=True)\n"
+                    << "p.add_argument('--clean-cache', action='store_true')\n"
+                    << "args = p.parse_args()\n"
+                    << "args.output.mkdir(parents=True, exist_ok=True)\n"
+                    << "print('[1/2] CPJKU BeatThis! (final0)', flush=True)\n"
+                    << "time.sleep(0.05)\n"
+                    << "print('  ...  50% (38.0 MiB / 77.3 MiB)', flush=True)\n"
+                    << "print('  [gguf]   Converting beat_this -> beat-this-final0-f16.gguf', flush=True)\n"
+                    << "print('  [done]   Wrote beat-this-final0-f16.gguf', flush=True)\n"
+                    << "print('[2/2] Meta HTDemucs 6-Stem', flush=True)\n"
+                    << "time.sleep(0.05)\n"
+                    << "print('  ... 100% (52.4 MiB / 52.4 MiB)', flush=True)\n"
+                    << "print('  [done]   Wrote htdemucs-6s-f16.gguf', flush=True)\n"
+                    << "(args.output / 'manifest.json').write_text(json.dumps({'schema_version': 2, 'files': {}}))\n";
+            }
+            {
+                const auto boot_models_dir = tmp_dir / "bootstrapped_models";
+                stem::AudioEngine boot_eng(44100);
+                stem::WorkstationUI boot_ui(boot_eng, boot_models_dir, 0, false);
+
+                io.DisplaySize = ImVec2(1280.0f, 720.0f);
+                io.DeltaTime   = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                boot_ui.render_frame();
+                ImGui::Render();
+
+                const bool ready = boot_ui.check_and_bootstrap_models_on_startup({}, mock_script, true);
+                require(!ready, "Starts downloading when target models dir is empty");
+                require(boot_ui.model_setup_status().python.ready(), "Detects Python + NumPy runtime cleanly");
+                require(boot_ui.is_busy(), "Automatically starts download_models.py on first run");
+
+                bool saw_downloading_frame = false;
+                int  dl_frames             = 0;
+                while (boot_ui.is_busy()) {
+                    io.DeltaTime = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    boot_ui.render_frame();
+                    ImGui::Render();
+                    if (boot_ui.is_busy()) {
+                        saw_downloading_frame = true;
+                        if (++dl_frames >= 2) assert_fixed_panels_clean("FirstRunDownloadingModels");
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+                boot_ui.wait_for_worker();
+                for (int f = 0; f < 2; ++f) {
+                    io.DeltaTime = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    boot_ui.render_frame();
+                    ImGui::Render();
+                }
+                assert_fixed_panels_clean("PostFirstRunDownloadReady");
+                require(saw_downloading_frame, "Rendered live First-Run Model Setup download UI");
+                require(boot_ui.model_setup_status().models_ready, "Marks models_ready once script creates manifest.json");
+                require(std::filesystem::is_regular_file(boot_models_dir / "manifest.json"),
+                        "Auto-bootstrap script created manifest.json in target models directory");
+                require(boot_ui.model_setup_error().empty(), "No error after successful auto-bootstrap");
+            }
+        }
+
+        // 10. Test Synthesized Chords Audio Track Live Playback (Muted by Default, Unmute Audition)
+        {
+            const int sr = 44100;
+            stem::StemProject ch_proj = loaded_bin;
+            ch_proj.session.harmony.analyzed = true;
+            ch_proj.session.harmony.key      = {0, stem::ScaleMode::Ionian, 0.95f, 0.0f, false};
+            ch_proj.session.harmony.chords   = {
+                {0.0, 2.0, 0, "", 0, 0.95f, false},
+                {2.0, 4.0, 7, "", 7, 0.95f, false},
+            };
+            ch_proj.session.chords_synth_audio = {};
+            ch_proj.session.chords_mixer       = stem::ChordTrackMixerState{};
+            ch_proj.session.master.speed               = 1.0f;
+            ch_proj.session.master.transpose_semitones = 0.0f;
+            ch_proj.session.master.ab_original_mix     = false;
+
+            stem::AudioEngine ch_eng(sr);
+            stem::WorkstationUI ch_ui(ch_eng, models_dir, 0, true);
+            ch_ui.set_project(ch_proj, bin_path);
+            require(ch_ui.project().session.chords_mixer.mute, "Chords track starts muted by default in Studio session");
+
+            for (auto& mx : ch_ui.project().session.track_mixer) mx.mute = true;
+            ch_eng.sync_track_mixers(ch_ui.project().session.track_mixer);
+            ch_eng.sync_chords_mixer(ch_ui.project().session.chords_mixer);
+            ch_eng.seek_seconds(0.2);
+            ch_eng.play();
+
+            std::vector<float> lr_buf(2048 * 2, 0.0f);
+            ch_eng.render_frames(lr_buf.data(), 2048);
+            float pk_muted = 0.0f;
+            for (float v : lr_buf) pk_muted = std::max(pk_muted, std::abs(v));
+            require(pk_muted < 1e-5f, "Default-muted Chords track outputs silence when all stems are muted");
+
+            ch_ui.project().session.chords_mixer.mute = false;
+            ch_eng.sync_chords_mixer(ch_ui.project().session.chords_mixer);
+            ch_eng.render_frames(lr_buf.data(), 2048);
+            float pk_unmuted = 0.0f;
+            for (float v : lr_buf) pk_unmuted = std::max(pk_unmuted, std::abs(v));
+            require(pk_unmuted > 0.01f && ch_eng.chords_meter_level() > 0.01f,
+                    "Unmuted Chords track plays audible sine/triangle chord waveform through AudioEngine");
+            ch_eng.pause();
+        }
+
+        // 11. Test Relocated Export Modal Dialog: Whole Song & Loop Export to MP3/WAV + Chord Chart .md + Zero UI Overflow
+        {
+            const auto exp_ui_dir = tmp_dir / "studio_export_ui";
+            std::filesystem::create_directories(exp_ui_dir);
+
+            stem::AudioEngine exp_eng(44100);
+            stem::WorkstationUI exp_ui(exp_eng, models_dir, 0, true);
+            exp_ui.set_project(loaded_bin, bin_path);
+            require(exp_ui.export_preset() == stem::ExportPreset::CustomMix,
+                    "Export modal defaults to Custom Studio Mix (respects per-track Mute/Solo/Pan/EQ/Duck)");
+
+            // Configure Loop [0.5s .. 2.0s] + Solo Bass + Hard Right Pan (+1.0)
+            exp_ui.project().ui.loop_enabled   = true;
+            exp_ui.project().ui.loop_start_sec = 0.5;
+            exp_ui.project().ui.loop_end_sec   = 2.0;
+            const size_t i_bass = static_cast<size_t>(stem::StemKind::Bass);
+            exp_ui.project().session.track_mixer[i_bass].solo = true;
+            exp_ui.project().session.track_mixer[i_bass].pan  = 1.0f; // Hard Right!
+
+            // Open Export Modal and render across WholeSong/Loop & MP3/WAV at both 1280x720 and 1600x960!
+            exp_ui.open_export_modal();
+            for (auto range : {stem::ExportRange::WholeSong, stem::ExportRange::Loop}) {
+                exp_ui.set_export_range(range);
+                for (auto fmt : {stem::ExportFormat::Mp3_320, stem::ExportFormat::Wav24}) {
+                    exp_ui.set_export_format(fmt);
+                    for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+                        io.DisplaySize = sz;
+                        for (int f = 0; f < 3; ++f) {
+                            io.DeltaTime = 1.0f / 60.0f;
+                            ImGui::NewFrame();
+                            exp_ui.render_frame();
+                            ImGui::Render();
+                        }
+                        require(exp_ui.is_export_modal_open(), "Export modal popup stays open and renders cleanly");
+                        assert_fixed_panels_clean(range == stem::ExportRange::Loop ? "ExportModalLoop" : "ExportModalWhole");
+                    }
+                }
+            }
+
+            // Suggested filename reflects Loop + Format extension
+            exp_ui.set_export_range(stem::ExportRange::Loop);
+            exp_ui.set_export_format(stem::ExportFormat::Mp3_320);
+            require(exp_ui.suggested_export_filename().find("_loop.mp3") != std::string::npos,
+                    "Suggested export filename uses _loop.mp3 for Loop MP3 export");
+
+            // Export Loop to MP3 (no extension -> auto-appends .mp3!) and Whole Song to WAV!
+            const auto loop_mp3_noext = exp_ui_dir / "chorus_loop";
+            require(exp_ui.export_mixdown_file(loop_mp3_noext, stem::ExportPreset::CustomMix, stem::ExportFormat::Mp3_320, stem::ExportRange::Loop),
+                    "Studio UI exports Loop to MP3 320 kbps");
+            const auto loop_mp3_path = exp_ui_dir / "chorus_loop.mp3";
+            require(std::filesystem::is_regular_file(loop_mp3_path), "Auto-appended .mp3 extension on Loop MP3 export");
+            const auto dec_loop_mp3 = stem::load_audio_file(loop_mp3_path, 44100);
+            require(std::abs(dec_loop_mp3.duration_sec() - 1.5) < 0.09, "Exported Loop MP3 duration matches [0.5..2.0s]");
+
+            const auto whole_wav_path = exp_ui_dir / "full_mix.wav";
+            require(exp_ui.export_mixdown_file(whole_wav_path, stem::ExportPreset::CustomMix, stem::ExportFormat::Wav24, stem::ExportRange::WholeSong),
+                    "Studio UI exports Whole Song to WAV 24-bit");
+            const auto dec_whole_wav = stem::load_audio_file(whole_wav_path, 44100);
+            require(std::abs(dec_whole_wav.duration_sec() - exp_ui.project().session.active_duration_sec()) < 0.05,
+                    "Exported Whole Song WAV matches full song duration");
+
+            // Verify Hard-Right Pan (+1.0) on Solo Bass made Left silent and Right loud in the exported WAV!
+            double sum_l = 0.0, sum_r = 0.0;
+            for (size_t i = 0; i < dec_whole_wav.num_frames(); ++i) {
+                sum_l += static_cast<double>(dec_whole_wav.left[i]) * dec_whole_wav.left[i];
+                sum_r += static_cast<double>(dec_whole_wav.right[i]) * dec_whole_wav.right[i];
+            }
+            require(sum_r > 1e-3 && sum_l < sum_r * 1e-6,
+                    "Whole Song CustomMix WAV respects Solo and Hard-Right Pan");
+
+            // Export Chord Chart (.md) directly from WorkstationUI
+            const auto chord_md_path = exp_ui_dir / "song_chords.md";
+            require(exp_ui.export_chord_chart_file(chord_md_path, false) &&
+                        std::filesystem::is_regular_file(chord_md_path) &&
+                        std::filesystem::file_size(chord_md_path) > 40,
+                    "Studio UI exports Markdown Chord Chart (.md)");
+            // Close Export modal cleanly before starting next UI test on the shared ImGui context
+            io.AddKeyEvent(ImGuiKey_Escape, true);
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            exp_ui.render_frame();
+            ImGui::Render();
+            io.AddKeyEvent(ImGuiKey_Escape, false);
+        }
+
+        // 12. Test Color Theme Selector Live Hover Preview, Click-to-Confirm & Cancel-on-Dismiss (Esc / Click Outside)
+        {
+#ifndef _WIN32
+            const char* old_xdg_raw = std::getenv("XDG_CONFIG_HOME");
+            const std::string old_xdg = old_xdg_raw ? std::string(old_xdg_raw) : std::string{};
+            const auto test_xdg = tmp_dir / "theme_xdg";
+            setenv("XDG_CONFIG_HOME", test_xdg.c_str(), 1);
+#endif
+            const ImGuiConfigFlags saved_cfg_flags = io.ConfigFlags;
+            io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+            stem::AudioEngine th_eng(44100);
+            stem::WorkstationUI th_ui(th_eng, models_dir, 0, true);
+            th_ui.set_project(loaded_bin, bin_path);
+            th_ui.set_theme(stem::DawThemeId::MidnightStudio, true);
+            io.DisplaySize = ImVec2(1600.0f, 960.0f);
+
+            auto pump_frame = [&]() {
+                io.DeltaTime = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                th_ui.render_frame();
+                ImGui::Render();
+            };
+
+            auto find_theme_popup = [&]() -> ImGuiWindow* {
+                ImGuiContext* g = ImGui::GetCurrentContext();
+                for (int i = g->Windows.Size - 1; i >= 0; --i) {
+                    ImGuiWindow* w = g->Windows[i];
+                    if (w && w->WasActive && (w->Flags & ImGuiWindowFlags_Popup) != 0 &&
+                        std::string(w->Name).rfind("##Popup_", 0) == 0 && w->Size.x > 380.0f) {
+                        return w;
+                    }
+                }
+                return nullptr;
+            };
+
+            // Warm up with mouse parked safely away from toolbar
+            io.AddMousePosEvent(100.0f, 400.0f);
+            pump_frame();
+
+            // 12a. Open theme picker -> hover a Light theme row (column 2, row 0) -> immediately previews!
+            th_ui.open_theme_picker();
+            pump_frame();
+            pump_frame();
+            ImGuiWindow* pop = find_theme_popup();
+            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker popup opened");
+
+            // Point inside Light column (right half of popup), row 0 (Paper Studio)
+            const ImVec2 light_row0_pt(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            io.AddMousePosEvent(light_row0_pt.x, light_row0_pt.y);
+            pump_frame();
+            pump_frame();
+            const stem::DawThemeId previewed_light = stem::current_daw_theme().id;
+            require(previewed_light != stem::DawThemeId::MidnightStudio &&
+                        stem::current_daw_theme().is_light,
+                    "Hovering a Light theme row immediately applies the hovered theme");
+            require(stem::load_ui_theme_preference() == stem::DawThemeId::MidnightStudio,
+                    "Hover preview must NOT overwrite persisted theme preference on disk");
+
+            // 12b. Leave via Escape -> cancels preview and restores MidnightStudio!
+            io.AddKeyEvent(ImGuiKey_Escape, true);
+            pump_frame();
+            io.AddKeyEvent(ImGuiKey_Escape, false);
+            pump_frame();
+            require(!th_ui.is_theme_picker_open(), "Escape closes theme picker popup");
+            require(stem::current_daw_theme().id == stem::DawThemeId::MidnightStudio,
+                    "Escaping theme picker cancels preview and restores previous theme");
+
+            // 12c. Open again -> hover Light row -> click OUTSIDE popup -> cancels and restores MidnightStudio!
+            io.AddMousePosEvent(100.0f, 400.0f);
+            pump_frame();
+            th_ui.open_theme_picker();
+            pump_frame();
+            pump_frame();
+            pop = find_theme_popup();
+            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker reopened");
+            io.AddMousePosEvent(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            pump_frame();
+            pump_frame();
+            require(stem::current_daw_theme().id == previewed_light, "Re-hovering Light row applies preview again");
+
+            // Click outside popup (left side of screen)
+            io.AddMousePosEvent(40.0f, 400.0f);
+            pump_frame();
+            io.AddMouseButtonEvent(0, true);
+            pump_frame();
+            io.AddMouseButtonEvent(0, false);
+            pump_frame();
+            require(!th_ui.is_theme_picker_open(), "Clicking outside closes theme picker popup");
+            require(stem::current_daw_theme().id == stem::DawThemeId::MidnightStudio,
+                    "Clicking outside theme picker cancels preview and restores previous theme");
+
+            // 12c2. Open again -> hover Light row -> OS window focus lost -> cancels & restores MidnightStudio!
+            io.AddMousePosEvent(100.0f, 400.0f);
+            pump_frame();
+            th_ui.open_theme_picker();
+            pump_frame();
+            pump_frame();
+            pop = find_theme_popup();
+            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker reopened for focus-loss cancel");
+            io.AddMousePosEvent(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            pump_frame();
+            pump_frame();
+            require(stem::current_daw_theme().id == previewed_light, "Re-hovering Light row applies preview before focus loss");
+            io.AddFocusEvent(false);
+            pump_frame();
+            io.AddFocusEvent(true);
+            pump_frame();
+            require(!th_ui.is_theme_picker_open(), "Window focus loss closes theme picker popup");
+            require(stem::current_daw_theme().id == stem::DawThemeId::MidnightStudio,
+                    "Window focus loss cancels theme preview and restores previous theme");
+
+            // 12d. Open again -> hover Light row -> CLICK row -> confirms & persists selection!
+            th_ui.open_theme_picker();
+            pump_frame();
+            pump_frame();
+            pop = find_theme_popup();
+            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker reopened for click confirm");
+            const ImVec2 confirm_pt(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            io.AddMousePosEvent(confirm_pt.x, confirm_pt.y);
+            pump_frame();
+            io.AddMouseButtonEvent(0, true);
+            pump_frame();
+            io.AddMouseButtonEvent(0, false);
+            pump_frame();
+            pump_frame();
+            require(!th_ui.is_theme_picker_open(), "Clicking theme row closes theme picker popup");
+            require(stem::current_daw_theme().id == previewed_light,
+                    "Clicking theme row confirms and keeps selected theme");
+            require(stem::load_ui_theme_preference() == previewed_light,
+                    "Clicking theme row persists confirmed theme to disk");
+
+            io.ConfigFlags = saved_cfg_flags;
+#ifndef _WIN32
+            if (old_xdg_raw) setenv("XDG_CONFIG_HOME", old_xdg.c_str(), 1);
+            else unsetenv("XDG_CONFIG_HOME");
+#endif
         }
 
         ImGui::DestroyContext();

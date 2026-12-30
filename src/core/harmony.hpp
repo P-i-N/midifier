@@ -16,7 +16,9 @@ HarmonicAnalysis analyze_harmony_from_stems(
     const StereoBuffer&                        fallback_mix,
     const BeatGrid&                            beat_grid);
 
-// Lookup active chord at time `t_sec` (returns nullptr if none).
+// Lookup active chord index / pointer at time `t_sec` (returns -1 / nullptr if none).
+// Uses boundary-safe half-open lookup biased slightly forward so exact border seeks always select the clicked chord.
+int find_chord_index_at(const std::vector<ChordEvent>& chords, double t_sec);
 const ChordEvent* find_chord_at(const std::vector<ChordEvent>& chords, double t_sec);
 
 // Return 12-bit pitch class mask of tones belonging to a ChordEvent (for Piano/Guitar voicing & Auto-Tune chord lock).
@@ -72,6 +74,49 @@ GuitarCapoSuggestion suggest_guitar_capo(
     int                     max_capo_fret  = 7,
     GuitarTuning            tuning         = GuitarTuning::Standard);
 
+// Evaluate physical guitar fingering difficulty for a 6-string voicing (0.0 = all open, higher = harder).
+double guitar_voicing_difficulty(const std::array<int, 6>& frets);
+
+// Find a musically fitting, easier-to-play guitar chord variation for `chord` under the active transpose,
+// capo, and tuning. Returns the simplified ChordEvent (unchanged if already simple or no easier fit exists)
+// and optionally sets `*changed_out`.
+ChordEvent simplify_chord_for_guitar(
+    const ChordEvent&     chord,
+    int                   transpose_semi = 0,
+    int                   capo_fret      = 0,
+    GuitarTuning          tuning         = GuitarTuning::Standard,
+    const KeyScaleResult* key_hint       = nullptr,
+    bool*                 changed_out    = nullptr);
+
+// Simplify all hard/complex chords across a HarmonicAnalysis in place. Returns count of modified chords.
+int simplify_all_chords_for_guitar(
+    HarmonicAnalysis& harmony,
+    int               transpose_semi = 0,
+    int               capo_fret      = 0,
+    GuitarTuning      tuning         = GuitarTuning::Standard);
+
+// Synthesize the Chords track into a beat-synced stereo Sine / Triangle audio waveform
+// (voice-led close-position chords + root/slash bass + gentle beat articulation).
+// Used both for live Chords track playback (muted by default) and as a clean harmonic audio guide for AI covers!
+struct ChordSynthOptions {
+    ChordSynthWave waveform      = ChordSynthWave::SineTriangle;
+    int            transpose_semi = 0;
+    bool           beat_pulse    = true;   // Subtle rhythmic re-articulation on beats & downbeats
+    float          target_rms_db = -16.0f; // Consistent studio level for playback & AI conditioning
+};
+
+std::vector<int> chord_synth_voicing_midi(
+    const ChordEvent& chord,
+    int               transpose_semi = 0,
+    float             prev_centroid  = 62.0f);
+
+StereoBuffer synthesize_chords_track(
+    const HarmonicAnalysis&  harmony,
+    const BeatGrid&          beat_grid,
+    double                   duration_sec,
+    int                      sample_rate = 44100,
+    const ChordSynthOptions& opts        = {});
+
 // Export readable Chord Chart (Markdown or ChordPro format) aligned by bars & song sections.
 void export_chord_chart(
     const std::filesystem::path& path,
@@ -81,6 +126,7 @@ void export_chord_chart(
     int                          transpose_semi = 0,
     bool                         chordpro_fmt   = false,
     int                          capo_fret      = 0,
-    GuitarTuning                 tuning         = GuitarTuning::Standard);
+    GuitarTuning                 tuning         = GuitarTuning::Standard,
+    bool                         roman_numerals = false);
 
 } // namespace stem

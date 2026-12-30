@@ -2,11 +2,13 @@
 #include "core/audio_io.hpp"
 #include "core/beat_grid.hpp"
 #include "core/dsp.hpp"
-#include "core/pitch_tracker.hpp"
+#include "core/harmony.hpp"
 
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -20,7 +22,7 @@ namespace stem {
 namespace {
 
 constexpr char     kBundleMagic[8] = {'S', 'T', 'E', 'M', 'P', 'J', '0', '2'};
-constexpr uint32_t kFormatVersion  = 3;
+constexpr uint32_t kFormatVersion  = 2;
 
 void write_u32(std::ostream& os, uint32_t v) {
     os.write(reinterpret_cast<const char*>(&v), sizeof(v));
@@ -37,51 +39,6 @@ uint64_t read_u64(std::istream& is) {
     uint64_t v = 0;
     if (!is.read(reinterpret_cast<char*>(&v), sizeof(v))) throw std::runtime_error("Unexpected EOF in .stem project");
     return v;
-}
-
-struct PackedPitchFrame {
-    double  time_sec   = 0.0;
-    float   f0_hz      = 0.0f;
-    float   midi_semi  = 0.0f;
-    float   confidence = 0.0f;
-    uint8_t voiced     = 0;
-    uint8_t pad[3]     = {0, 0, 0};
-};
-
-void write_pitch_frames_chunk(std::ostream& os, const std::vector<PitchFrame>& frames) {
-    write_u64(os, static_cast<uint64_t>(frames.size()));
-    if (frames.empty()) return;
-    std::vector<PackedPitchFrame> packed(frames.size());
-    for (size_t i = 0; i < frames.size(); ++i) {
-        packed[i].time_sec   = frames[i].time_sec;
-        packed[i].f0_hz      = frames[i].f0_hz;
-        packed[i].midi_semi  = frames[i].midi_semi;
-        packed[i].confidence = frames[i].confidence;
-        packed[i].voiced     = frames[i].voiced ? 1u : 0u;
-    }
-    os.write(reinterpret_cast<const char*>(packed.data()),
-             static_cast<std::streamsize>(packed.size() * sizeof(PackedPitchFrame)));
-}
-
-std::vector<PitchFrame> read_pitch_frames_chunk(std::istream& is) {
-    const uint64_t n = read_u64(is);
-    std::vector<PitchFrame> out;
-    if (n == 0) return out;
-    if (n > 20000000ull) throw std::runtime_error("Invalid pitch frame count in project");
-    std::vector<PackedPitchFrame> packed(static_cast<size_t>(n));
-    if (!is.read(reinterpret_cast<char*>(packed.data()),
-                 static_cast<std::streamsize>(packed.size() * sizeof(PackedPitchFrame)))) {
-        throw std::runtime_error("Truncated pitch frame chunk");
-    }
-    out.resize(static_cast<size_t>(n));
-    for (size_t i = 0; i < out.size(); ++i) {
-        out[i].time_sec   = packed[i].time_sec;
-        out[i].f0_hz      = packed[i].f0_hz;
-        out[i].midi_semi  = packed[i].midi_semi;
-        out[i].confidence = packed[i].confidence;
-        out[i].voiced     = packed[i].voiced != 0;
-    }
-    return out;
 }
 
 nlohmann::json beat_grid_to_json(const BeatGrid& g) {
@@ -148,9 +105,11 @@ nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems,
     j["workflow_stage"] = static_cast<int>(s.workflow_stage);
     j["source_path"]    = absolutize_path_string(s.source_path);
     j["gpu_device"]     = s.gpu_device_name;
-    j["used_vulkan"]    = s.used_vulkan;
-    j["dynamic_tempo"]  = s.dynamic_tempo;
-    j["sample_rate"]    = s.sample_rate;
+    j["used_vulkan"]         = s.used_vulkan;
+    j["dynamic_tempo"]       = s.dynamic_tempo;
+    j["used_separator_kind"] = static_cast<int>(s.used_separator_kind);
+    j["extracted_stem_mask"] = static_cast<int>(s.extracted_stem_mask);
+    j["sample_rate"]         = s.sample_rate;
     j["duration_sec"]   = s.duration_sec;
     j["song_start_sec"] = s.song_start_sec;
     j["song_end_sec"]   = s.song_end_sec;
@@ -198,14 +157,8 @@ nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems,
         {"timeline_tool", proj.ui.timeline_tool},
         {"duck_paint_gain_db", proj.ui.duck_paint_gain_db},
         {"duck_paint_fade_ms", proj.ui.duck_paint_fade_ms},
-        {"bottom_rack_height", proj.ui.bottom_rack_height},
-        {"show_bottom_rack", proj.ui.show_bottom_rack},
-        {"bottom_tab", static_cast<int>(proj.ui.bottom_tab)},
         {"show_silent_stems", proj.ui.show_silent_stems},
         {"snap_to_grid", proj.ui.snap_to_grid},
-        {"pitch_tool", proj.ui.pitch_tool},
-        {"pitch_view_center_midi", proj.ui.pitch_view_center_midi},
-        {"pitch_row_height_px", proj.ui.pitch_row_height_px},
         {"separator_model_mode", proj.ui.separator_model_mode},
         {"separation_speed_mode", proj.ui.separation_speed_mode},
         {"auto_prune_silent", proj.ui.auto_prune_silent},
@@ -240,7 +193,7 @@ nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems,
         {"sections", secs_j},
     };
 
-    // Per-stem metadata (mixer, EQ, duck regions, pitch blobs & autotune)
+    // Per-stem metadata (mixer, EQ, duck regions)
     nlohmann::json stems_j = nlohmann::json::array();
     for (int i = 0; i < kNumStems; ++i) {
         const size_t idx = static_cast<size_t>(i);
@@ -248,23 +201,6 @@ nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems,
         nlohmann::json ducks = nlohmann::json::array();
         for (const auto& d : s.stem_duck_regions[idx]) {
             ducks.push_back({{"t0", d.start_sec}, {"t1", d.end_sec}, {"db", d.gain_db}, {"fade", d.fade_ms}});
-        }
-
-        const auto& pt = s.pitch_tracks[idx];
-        nlohmann::json blobs = nlohmann::json::array();
-        for (const auto& b : pt.blobs) {
-            blobs.push_back({
-                {"id", b.id}, {"t0", b.start_sec}, {"t1", b.end_sec},
-                {"det", b.detected_semi}, {"tgt", b.target_semi},
-                {"ctr", b.pitch_center_pct}, {"vib", b.vibrato_scale},
-                {"db", b.gain_db}, {"fmt", b.formant_semi},
-                {"dt0", b.time_offset_start}, {"dt1", b.time_offset_end}, {"ed", b.user_edited},
-            });
-        }
-        nlohmann::json harms = nlohmann::json::array();
-        for (const auto& h : pt.harmonies) {
-            harms.push_back({{"en", h.enabled}, {"int", h.interval_diatonic},
-                             {"g", h.gain}, {"pan", h.pan}, {"fmt", h.formant_shift}});
         }
 
         stems_j.push_back({
@@ -275,20 +211,6 @@ nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems,
                 {"eq", {{"en", mx.eq.enabled}, {"lo", mx.eq.low_db}, {"mid", mx.eq.mid_db}, {"hi", mx.eq.high_db}}},
             }},
             {"ducks", ducks},
-            {"pitch", {
-                {"analyzed", pt.analyzed},
-                {"hop_sec", pt.hop_sec},
-                {"next_blob_id", pt.next_blob_id},
-                {"blobs", blobs},
-                {"autotune", {
-                    {"en", pt.autotune.enabled}, {"mode", static_cast<int>(pt.autotune.scale_lock_mode)},
-                    {"mask", pt.autotune.custom_pitch_mask}, {"spd", pt.autotune.retune_speed_ms},
-                    {"amt", pt.autotune.amount}, {"vib", pt.autotune.vibrato_preserve},
-                    {"pfmt", pt.autotune.preserve_formants}, {"fsh", pt.autotune.formant_shift_semi},
-                    {"wsh", pt.autotune.whole_stem_shift_semi}, {"wf", pt.autotune.whole_stem_fine_cents},
-                }},
-                {"harmonies", harms},
-            }},
         });
     }
     j["stems"] = stems_j;
@@ -301,9 +223,11 @@ StemProject deserialize_project_json(const nlohmann::json& j) {
     s.workflow_stage = static_cast<WorkflowStage>(std::clamp(j.value("workflow_stage", 0), 0, 2));
     s.source_path    = j.value("source_path", std::string{});
     s.gpu_device_name = j.value("gpu_device", std::string{});
-    s.used_vulkan    = j.value("used_vulkan", true);
-    s.dynamic_tempo  = j.value("dynamic_tempo", true);
-    s.sample_rate    = j.value("sample_rate", 44100);
+    s.used_vulkan         = j.value("used_vulkan", true);
+    s.dynamic_tempo       = j.value("dynamic_tempo", true);
+    s.used_separator_kind = static_cast<SeparatorKind>(std::clamp(j.value("used_separator_kind", 0), 0, kNumSeparatorKinds - 1));
+    s.extracted_stem_mask = static_cast<uint16_t>(j.value("extracted_stem_mask", 0) & kStemMaskAll12);
+    s.sample_rate         = j.value("sample_rate", 44100);
     s.duration_sec   = j.value("duration_sec", 0.0);
     s.song_start_sec = j.value("song_start_sec", 0.0);
     s.song_end_sec   = j.value("song_end_sec", s.duration_sec);
@@ -351,15 +275,9 @@ StemProject deserialize_project_json(const nlohmann::json& j) {
         proj.ui.timeline_tool          = std::clamp(u.value("timeline_tool", 0), 0, 1);
         proj.ui.duck_paint_gain_db     = std::clamp(u.value("duck_paint_gain_db", -96.0f), -96.0f, 0.0f);
         proj.ui.duck_paint_fade_ms     = std::clamp(u.value("duck_paint_fade_ms", 35.0f), 2.0f, 500.0f);
-        proj.ui.bottom_rack_height     = std::clamp(u.value("bottom_rack_height", 280.0f), 120.0f, 650.0f);
-        proj.ui.show_bottom_rack       = u.value("show_bottom_rack", true);
-        proj.ui.bottom_tab             = static_cast<StudioBottomTab>(std::clamp(u.value("bottom_tab", 1), 0, 3));
         proj.ui.show_silent_stems      = u.value("show_silent_stems", false);
         proj.ui.snap_to_grid           = u.value("snap_to_grid", true);
-        proj.ui.pitch_tool             = std::clamp(u.value("pitch_tool", 0), 0, 1);
-        proj.ui.pitch_view_center_midi = std::clamp(u.value("pitch_view_center_midi", 64.0f), 24.0f, 96.0f);
-        proj.ui.pitch_row_height_px    = std::clamp(u.value("pitch_row_height_px", 14.0f), 9.0f, 28.0f);
-        proj.ui.separator_model_mode   = std::clamp(u.value("separator_model_mode", 0), 0, 4);
+        proj.ui.separator_model_mode   = std::clamp(u.value("separator_model_mode", 0), 0, kNumSeparatorKinds - 1);
         proj.ui.separation_speed_mode  = std::clamp(u.value("separation_speed_mode", 1), 0, 2);
         proj.ui.auto_prune_silent      = u.value("auto_prune_silent", true);
         proj.ui.stem_decode_mask       = static_cast<uint16_t>(u.value("stem_decode_mask", static_cast<int>(kStemMaskDefault10)));
@@ -427,43 +345,6 @@ StemProject deserialize_project_json(const nlohmann::json& j) {
                                                         d.value("db", -96.0f), d.value("fade", 35.0f)});
                 }
             }
-            if (st.contains("pitch") && st["pitch"].is_object()) {
-                const auto& p = st["pitch"];
-                auto& pt = s.pitch_tracks[idx];
-                pt.analyzed     = p.value("analyzed", false);
-                pt.hop_sec      = p.value("hop_sec", 0.01);
-                pt.next_blob_id = p.value("next_blob_id", 1);
-                if (p.contains("blobs") && p["blobs"].is_array()) {
-                    for (const auto& b : p["blobs"]) {
-                        pt.blobs.push_back({
-                            b.value("id", 0), b.value("t0", 0.0), b.value("t1", 0.0),
-                            b.value("det", 60.0f), b.value("tgt", 60.0f),
-                            b.value("ctr", 0.0f), b.value("vib", 1.0f),
-                            b.value("db", 0.0f), b.value("fmt", 0.0f),
-                            b.value("dt0", 0.0), b.value("dt1", 0.0), b.value("ed", false),
-                        });
-                    }
-                }
-                if (p.contains("autotune")) {
-                    const auto& a = p["autotune"];
-                    pt.autotune.enabled               = a.value("en", false);
-                    pt.autotune.scale_lock_mode       = static_cast<ScaleLockMode>(std::clamp(a.value("mode", 0), 0, 3));
-                    pt.autotune.custom_pitch_mask     = static_cast<uint16_t>(a.value("mask", 0x0FFFu));
-                    pt.autotune.retune_speed_ms       = a.value("spd", 35.0f);
-                    pt.autotune.amount                = a.value("amt", 0.85f);
-                    pt.autotune.vibrato_preserve      = a.value("vib", 0.65f);
-                    pt.autotune.preserve_formants     = a.value("pfmt", true);
-                    pt.autotune.formant_shift_semi    = a.value("fsh", 0.0f);
-                    pt.autotune.whole_stem_shift_semi = a.value("wsh", 0.0f);
-                    pt.autotune.whole_stem_fine_cents = a.value("wf", 0.0f);
-                }
-                if (p.contains("harmonies") && p["harmonies"].is_array()) {
-                    for (const auto& h : p["harmonies"]) {
-                        pt.harmonies.push_back({h.value("en", false), h.value("int", 2),
-                                                h.value("g", 0.55f), h.value("pan", 0.35f), h.value("fmt", 0.0f)});
-                    }
-                }
-            }
         }
     }
     return proj;
@@ -516,25 +397,6 @@ void finalize_loaded_session(StemSession& sess) {
             sess.rebuild_tempo_warp();
         }
     }
-    // Restore missing F0 frames (for legacy v2 projects) and re-synthesize active Melodyne/Auto-Tune stems
-    if (sess.workflow_stage == WorkflowStage::Studio) {
-        const auto& stems = sess.active_stems();
-        for (int i = 0; i < kNumStems; ++i) {
-            const size_t idx = static_cast<size_t>(i);
-            auto& pt = sess.pitch_tracks[idx];
-            if (!pt.analyzed || stems[idx].empty()) continue;
-            if (pt.frames.empty()) {
-                const auto sk = static_cast<StemKind>(i);
-                const float fmin = (sk == StemKind::Bass) ? 40.0f : 65.0f;
-                const float fmax = (sk == StemKind::Bass) ? 380.0f : 1350.0f;
-                auto fresh = analyze_stem_pitch(stems[idx], fmin, fmax);
-                pt.frames  = std::move(fresh.frames);
-            }
-            if (pt.has_active_edits()) {
-                sess.rerender_pitch_stem(static_cast<StemKind>(i));
-            }
-        }
-    }
 }
 
 void write_stereo_file_atomic(const std::filesystem::path& target, const StereoBuffer& sb) {
@@ -551,20 +413,6 @@ void write_stereo_file_atomic(const std::filesystem::path& target, const StereoB
     std::filesystem::rename(tmp, target);
 }
 
-void write_pitch_frames_file_atomic(const std::filesystem::path& target, const std::vector<PitchFrame>& frames) {
-    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
-    auto tmp = target;
-    tmp += ".tmp";
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) throw std::runtime_error("Failed to open pitch cache file: " + tmp.string());
-        write_pitch_frames_chunk(ofs, frames);
-        ofs.flush();
-        if (!ofs.good()) throw std::runtime_error("Failed while writing pitch cache file: " + tmp.string());
-    }
-    std::filesystem::rename(tmp, target);
-}
-
 void remove_if_exists_quiet(const std::filesystem::path& p) {
     std::error_code ec;
     std::filesystem::remove(p, ec);
@@ -573,12 +421,6 @@ void remove_if_exists_quiet(const std::filesystem::path& p) {
 std::string stem_cache_filename(int idx) {
     std::ostringstream oss;
     oss << "stem_" << std::setw(2) << std::setfill('0') << idx << ".bin";
-    return oss.str();
-}
-
-std::string pitch_cache_filename(int idx) {
-    std::ostringstream oss;
-    oss << "pitch_frames_" << std::setw(2) << std::setfill('0') << idx << ".bin";
     return oss.str();
 }
 
@@ -597,15 +439,11 @@ void save_project(const std::filesystem::path& path, const StemProject& project,
         write_u64(ofs, static_cast<uint64_t>(json_bytes.size()));
         ofs.write(json_bytes.data(), static_cast<std::streamsize>(json_bytes.size()));
 
-        // Pack trimmed source mix + all 12 separated stems + pitch frames (v3)
+        // Pack trimmed source mix + all 12 separated stems
         write_stereo_chunk(ofs, project.session.trimmed_source_audio);
         write_u32(ofs, static_cast<uint32_t>(kNumStems));
         for (int i = 0; i < kNumStems; ++i) {
             write_stereo_chunk(ofs, project.session.stems_audio[static_cast<size_t>(i)]);
-        }
-        write_u32(ofs, static_cast<uint32_t>(kNumStems));
-        for (int i = 0; i < kNumStems; ++i) {
-            write_pitch_frames_chunk(ofs, project.session.pitch_tracks[static_cast<size_t>(i)].frames);
         }
         return;
     }
@@ -638,7 +476,7 @@ StemProject load_project(const std::filesystem::path& path) {
     ifs.read(magic, 8);
     if (ifs.gcount() == 8 && std::memcmp(magic, kBundleMagic, 8) == 0) {
         const uint32_t ver = read_u32(ifs);
-        if (ver != 2 && ver != kFormatVersion) {
+        if (ver != 2 && ver != 3) {
             throw std::runtime_error("Unsupported .stem project version: " + std::to_string(ver));
         }
         const uint64_t jlen = read_u64(ifs);
@@ -655,12 +493,7 @@ StemProject load_project(const std::filesystem::path& path) {
                 proj.session.stem_rms_db[i] = compute_rms_db(proj.session.stems_audio[i]);
             }
         }
-        if (ver >= 3) {
-            const uint32_t n_pf = read_u32(ifs);
-            for (uint32_t i = 0; i < n_pf && i < static_cast<uint32_t>(kNumStems); ++i) {
-                proj.session.pitch_tracks[i].frames = read_pitch_frames_chunk(ifs);
-            }
-        }
+        // Any legacy v3 trailing pitch frame chunks are safely ignored.
         finalize_loaded_session(proj.session);
         return proj;
     }
@@ -739,14 +572,6 @@ void save_audio_cache(
         } else {
             remove_if_exists_quiet(stem_path);
         }
-
-        const auto pf_path = cache_dir / pitch_cache_filename(i);
-        const auto& pt     = session.pitch_tracks[static_cast<size_t>(i)];
-        if (pt.analyzed && !pt.frames.empty()) {
-            write_pitch_frames_file_atomic(pf_path, pt.frames);
-        } else {
-            remove_if_exists_quiet(pf_path);
-        }
     }
 
     // Write cache manifest LAST atomically so partially-written caches are never mistaken as valid
@@ -768,34 +593,33 @@ void save_audio_cache(
     std::filesystem::rename(meta_tmp, meta_path);
 }
 
-void save_pitch_frames_cache(
-    const std::filesystem::path& state_dir,
+std::string serialize_last_state_json_string(
+    const StemProject&           project,
+    bool                         has_session,
+    const std::filesystem::path& current_project_path,
     const std::string&           audio_cache_id,
-    StemKind                     stem,
-    const StemPitchTrack&        pitch_track) {
-    if (state_dir.empty() || audio_cache_id.empty() || !pitch_track.analyzed || pitch_track.frames.empty()) return;
-    const auto cache_dir = state_dir / "audio_cache";
-    std::filesystem::create_directories(cache_dir);
-    write_pitch_frames_file_atomic(cache_dir / pitch_cache_filename(static_cast<int>(stem)), pitch_track.frames);
-}
-
-std::string serialize_last_state_json_string(const LastSessionState& state) {
+    const AppWindowState&        window) {
     nlohmann::json root;
     root["format"]               = "stem_last_state";
     root["version"]              = 1;
-    root["has_session"]          = state.has_session;
-    root["current_project_path"] = absolutize_path_string(state.current_project_path);
-    root["audio_cache_id"]       = state.audio_cache_id;
+    root["has_session"]          = has_session;
+    root["current_project_path"] = absolutize_path_string(current_project_path);
+    root["audio_cache_id"]       = audio_cache_id;
     root["window"] = {
-        {"x", state.window.x},
-        {"y", state.window.y},
-        {"width", state.window.width},
-        {"height", state.window.height},
-        {"has_pos", state.window.has_pos},
-        {"maximized", state.window.maximized},
+        {"x", window.x},
+        {"y", window.y},
+        {"width", window.width},
+        {"height", window.height},
+        {"has_pos", window.has_pos},
+        {"maximized", window.maximized},
     };
-    root["project"] = serialize_project_json(state.project, false, "");
+    root["project"] = serialize_project_json(project, false, "");
     return root.dump();
+}
+
+std::string serialize_last_state_json_string(const LastSessionState& state) {
+    return serialize_last_state_json_string(
+        state.project, state.has_session, state.current_project_path, state.audio_cache_id, state.window);
 }
 
 void write_last_state_json_atomic(const std::filesystem::path& state_dir, const std::string& json_payload) {
@@ -906,11 +730,6 @@ std::optional<LastSessionState> load_last_state(
                         sess.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(sess.stems_audio[static_cast<size_t>(i)]);
                     }
                 }
-                const auto pf_bin = cache_dir / pitch_cache_filename(i);
-                if (std::filesystem::is_regular_file(pf_bin)) {
-                    std::ifstream pfs(pf_bin, std::ios::binary);
-                    sess.pitch_tracks[static_cast<size_t>(i)].frames = read_pitch_frames_chunk(pfs);
-                }
             }
         } else if (sess.workflow_stage == WorkflowStage::Studio &&
                    !out.current_project_path.empty() &&
@@ -921,12 +740,6 @@ std::optional<LastSessionState> load_last_state(
                 sess.trimmed_source_audio = std::move(disk_proj.session.trimmed_source_audio);
                 sess.stems_audio          = std::move(disk_proj.session.stems_audio);
                 sess.source_audio         = std::move(disk_proj.session.source_audio);
-                for (int i = 0; i < kNumStems; ++i) {
-                    if (sess.pitch_tracks[static_cast<size_t>(i)].frames.empty()) {
-                        sess.pitch_tracks[static_cast<size_t>(i)].frames =
-                            std::move(disk_proj.session.pitch_tracks[static_cast<size_t>(i)].frames);
-                    }
-                }
             } catch (...) {
             }
         }
@@ -960,6 +773,473 @@ std::optional<LastSessionState> load_last_state(
     } catch (...) {
         return std::nullopt;
     }
+}
+
+namespace {
+
+int64_t current_unix_epoch_seconds() {
+    return static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+}
+
+std::string backup_stem_wav_filename(int idx) {
+    std::ostringstream fn;
+    fn << std::setw(2) << std::setfill('0') << idx << "_" << kStemRouting[static_cast<size_t>(idx)].slug << ".wav";
+    return fn.str();
+}
+
+void write_wav_file_atomic(const std::filesystem::path& target, const StereoBuffer& buf, ExportFormat fmt = ExportFormat::Wav24) {
+    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
+    auto tmp = target;
+    tmp += ".tmp.wav";
+    save_audio_file(tmp, buf, fmt);
+    std::filesystem::rename(tmp, target);
+}
+
+void write_json_file_atomic(const std::filesystem::path& target, const std::string& payload) {
+    if (target.has_parent_path()) std::filesystem::create_directories(target.parent_path());
+    auto tmp = target;
+    tmp += ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs) throw std::runtime_error("Failed to open temp JSON file: " + tmp.string());
+        ofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        ofs.flush();
+        if (!ofs.good()) throw std::runtime_error("Failed writing temp JSON file: " + tmp.string());
+    }
+    std::filesystem::rename(tmp, target);
+}
+
+bool path_is_inside_dir(const std::filesystem::path& p, const std::filesystem::path& dir) {
+    if (p.empty() || dir.empty()) return false;
+    std::error_code ec1, ec2;
+    auto cp = std::filesystem::weakly_canonical(p, ec1);
+    auto cd = std::filesystem::weakly_canonical(dir, ec2);
+    if (ec1 || ec2) {
+        cp = std::filesystem::absolute(p, ec1);
+        cd = std::filesystem::absolute(dir, ec2);
+    }
+    auto it_d = cd.begin();
+    auto it_p = cp.begin();
+    for (; it_d != cd.end(); ++it_d, ++it_p) {
+        if (it_p == cp.end() || *it_p != *it_d) return false;
+    }
+    return true;
+}
+
+int count_active_stems_in_session(const StemSession& s) {
+    int count = 0;
+    for (int i = 0; i < kNumStems; ++i) {
+        const size_t idx = static_cast<size_t>(i);
+        const bool extracted = (s.extracted_stem_mask & (1u << i)) != 0;
+        if ((!s.stems_audio[idx].empty() && s.stem_rms_db[idx] > -58.0f) ||
+            (extracted && s.stem_rms_db[idx] > -58.0f)) {
+            ++count;
+        }
+    }
+    if (count == 0 && s.workflow_stage >= WorkflowStage::Studio) {
+        for (int i = 0; i < kNumStems; ++i) {
+            if (!s.stems_audio[static_cast<size_t>(i)].empty() || (s.extracted_stem_mask & (1u << i)) != 0) {
+                ++count;
+            }
+        }
+    }
+    return count;
+}
+
+struct ExistingBackupMeta {
+    std::string song_name;
+    std::string original_source_path;
+    std::string source_backup_file;
+    int         stem_count = 0;
+};
+
+ExistingBackupMeta read_existing_backup_meta(const std::filesystem::path& song_dir) {
+    ExistingBackupMeta out;
+    const auto meta_path = song_dir / "session.json";
+    if (!std::filesystem::is_regular_file(meta_path)) return out;
+    try {
+        std::ifstream ifs(meta_path);
+        if (!ifs) return out;
+        const auto j = nlohmann::json::parse(ifs);
+        if (j.contains("backup") && j["backup"].is_object()) {
+            const auto& b = j["backup"];
+            out.song_name            = b.value("song_name", std::string{});
+            out.original_source_path = b.value("original_source_path", std::string{});
+            out.source_backup_file   = b.value("source_backup_file", std::string{});
+            out.stem_count           = b.value("stem_count", 0);
+        }
+        if (out.original_source_path.empty()) {
+            out.original_source_path = j.value("source_path", std::string{});
+        }
+    } catch (...) {
+    }
+    return out;
+}
+
+std::filesystem::path find_backup_source_audio(
+    const std::filesystem::path& song_dir,
+    const std::string&           hint_filename) {
+    if (!hint_filename.empty()) {
+        const auto p = song_dir / hint_filename;
+        if (std::filesystem::is_regular_file(p)) return p;
+    }
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(song_dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".ogg" ||
+            ext == ".m4a" || ext == ".opus" || ext == ".aac") {
+            return entry.path();
+        }
+    }
+    return {};
+}
+
+} // namespace
+
+std::filesystem::path default_song_backup_dir() {
+    if (const char* override_dir = std::getenv("STEM_BACKUP_DIR")) {
+        if (override_dir[0] != '\0') return std::filesystem::path(override_dir);
+    }
+#ifdef _WIN32
+    if (const char* userprof = std::getenv("USERPROFILE")) {
+        if (userprof[0] != '\0') return std::filesystem::path(userprof) / ".stem";
+    }
+#endif
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') return std::filesystem::path(home) / ".stem";
+    }
+    return {};
+}
+
+std::string sanitize_song_backup_name(const std::string& raw_name) {
+    std::string cleaned;
+    cleaned.reserve(std::min<size_t>(raw_name.size(), 100));
+    bool prev_space = false;
+    for (unsigned char ch : raw_name) {
+        if (ch < 0x20 || ch == 0x7f) continue;
+        if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' ||
+            ch == '"' || ch == '<' || ch == '>' || ch == '|') {
+            if (!cleaned.empty() && cleaned.back() != '_') cleaned.push_back('_');
+            prev_space = false;
+            continue;
+        }
+        if (std::isspace(ch)) {
+            if (!cleaned.empty() && !prev_space) {
+                cleaned.push_back(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        cleaned.push_back(static_cast<char>(ch));
+        prev_space = false;
+        if (cleaned.size() >= 100) break;
+    }
+    while (!cleaned.empty() && (cleaned.front() == ' ' || cleaned.front() == '.')) {
+        cleaned.erase(cleaned.begin());
+    }
+    while (!cleaned.empty() && (cleaned.back() == ' ' || cleaned.back() == '.')) {
+        cleaned.pop_back();
+    }
+    if (cleaned.empty() || cleaned == "." || cleaned == "..") {
+        return "untitled_song";
+    }
+    return cleaned;
+}
+
+std::filesystem::path resolve_song_backup_dir(
+    const std::filesystem::path& backup_root,
+    const std::filesystem::path& source_path) {
+    if (backup_root.empty()) return {};
+
+    // If source_path already lives inside a backed-up song folder in backup_root, reuse that folder directly!
+    if (!source_path.empty() && path_is_inside_dir(source_path, backup_root)) {
+        std::error_code ec1, ec2;
+        auto rel = std::filesystem::relative(
+            std::filesystem::weakly_canonical(source_path, ec1),
+            std::filesystem::weakly_canonical(backup_root, ec2), ec1);
+        if (!ec1 && !rel.empty()) {
+            const auto first_comp = *rel.begin();
+            if (!first_comp.empty() && first_comp != "." && first_comp != "..") {
+                return backup_root / first_comp;
+            }
+        }
+    }
+
+    const std::string raw_stem  = source_path.empty() ? std::string("untitled_song") : source_path.stem().string();
+    const std::string base_name = sanitize_song_backup_name(raw_stem);
+    const std::string abs_src   = absolutize_path_string(source_path);
+
+    for (int suffix = 1; suffix <= 999; ++suffix) {
+        const std::string folder = (suffix == 1) ? base_name : (base_name + "_" + std::to_string(suffix));
+        const auto cand          = backup_root / folder;
+        const auto meta_path     = cand / "session.json";
+        if (!std::filesystem::exists(cand) || !std::filesystem::is_regular_file(meta_path)) {
+            return cand;
+        }
+        const auto existing = read_existing_backup_meta(cand);
+        if (abs_src.empty() || existing.original_source_path.empty() || existing.original_source_path == abs_src) {
+            return cand;
+        }
+    }
+    return backup_root / (base_name + "_" + std::to_string(current_unix_epoch_seconds()));
+}
+
+void save_song_backup(
+    const std::filesystem::path&  song_dir,
+    const StemProject&            project,
+    const SongBackupWriteOptions& opts) {
+    if (song_dir.empty()) return;
+    std::filesystem::create_directories(song_dir);
+
+    const auto& sess   = project.session;
+    const auto prev    = read_existing_backup_meta(song_dir);
+    std::string song_name = prev.song_name;
+    if (song_name.empty()) {
+        song_name = !sess.source_path.empty() ? sess.source_path.stem().string() : song_dir.filename().string();
+        if (song_name.empty()) song_name = "Untitled";
+    }
+
+    std::string orig_src = prev.original_source_path;
+    if (!sess.source_path.empty() && !path_is_inside_dir(sess.source_path, song_dir)) {
+        orig_src = absolutize_path_string(sess.source_path);
+    } else if (orig_src.empty() && !sess.source_path.empty()) {
+        orig_src = absolutize_path_string(sess.source_path);
+    }
+
+    // 1. Copy original source audio into ~/.stem/<song_name>/ (preserving real filename & format!)
+    std::string source_backup_file = prev.source_backup_file;
+    if (opts.write_source_copy) {
+        const bool have_existing_copy =
+            !source_backup_file.empty() && std::filesystem::is_regular_file(song_dir / source_backup_file);
+        if (!sess.source_path.empty() && std::filesystem::is_regular_file(sess.source_path)) {
+            if (path_is_inside_dir(sess.source_path, song_dir)) {
+                source_backup_file = sess.source_path.filename().string();
+            } else {
+                std::string ext = sess.source_path.extension().string();
+                if (ext.empty() || ext.size() > 8) ext = ".wav";
+                const std::string target_name = sanitize_song_backup_name(sess.source_path.stem().string()) + ext;
+                const auto target_path        = song_dir / target_name;
+                std::error_code ec1, ec2;
+                const bool same_size = std::filesystem::is_regular_file(target_path, ec1) &&
+                                       std::filesystem::file_size(target_path, ec1) ==
+                                           std::filesystem::file_size(sess.source_path, ec2) &&
+                                       !ec1 && !ec2;
+                if (!same_size || prev.original_source_path != orig_src) {
+                    auto tmp_copy = target_path;
+                    tmp_copy += ".tmp";
+                    std::filesystem::copy_file(sess.source_path, tmp_copy,
+                                               std::filesystem::copy_options::overwrite_existing);
+                    std::filesystem::rename(tmp_copy, target_path);
+                }
+                source_backup_file = target_name;
+            }
+        } else if (!have_existing_copy) {
+            const auto& fallback_buf = !sess.source_audio.empty() ? sess.source_audio : sess.trimmed_source_audio;
+            if (!fallback_buf.empty()) {
+                const std::string target_name = sanitize_song_backup_name(song_name) + ".wav";
+                write_wav_file_atomic(song_dir / target_name, fallback_buf, ExportFormat::Wav24);
+                source_backup_file = target_name;
+            }
+        }
+    }
+
+    // 2. Write trimmed mix + separated stems under ~/.stem/<song_name>/stems/
+    const auto stems_dir = song_dir / "stems";
+    if (opts.write_stems) {
+        std::filesystem::create_directories(stems_dir);
+        if (opts.single_stem_only >= 0 && opts.single_stem_only < kNumStems) {
+            const size_t si = static_cast<size_t>(opts.single_stem_only);
+            if (!sess.stems_audio[si].empty()) {
+                write_wav_file_atomic(stems_dir / backup_stem_wav_filename(opts.single_stem_only),
+                                      sess.stems_audio[si], ExportFormat::Wav24);
+            }
+        } else {
+            if (!sess.trimmed_source_audio.empty()) {
+                write_wav_file_atomic(stems_dir / "source_mix.wav", sess.trimmed_source_audio, ExportFormat::Wav24);
+            }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(4)
+#endif
+            for (int i = 0; i < kNumStems; ++i) {
+                const auto stem_path = stems_dir / backup_stem_wav_filename(i);
+                const auto& sb       = sess.stems_audio[static_cast<size_t>(i)];
+                if (!sb.empty()) {
+                    write_wav_file_atomic(stem_path, sb, ExportFormat::Wav24);
+                } else if (sess.workflow_stage >= WorkflowStage::Studio) {
+                    remove_if_exists_quiet(stem_path);
+                }
+            }
+        }
+    }
+
+    // 3. Write readable Markdown chord chart when harmony is analyzed
+    if (opts.write_chord_chart && sess.harmony.analyzed && !sess.harmony.chords.empty()) {
+        try {
+            const auto tmp_md = song_dir / "chords.md.tmp";
+            const int tr      = static_cast<int>(std::lround(sess.master.transpose_semitones));
+            const auto tuning = static_cast<GuitarTuning>(std::clamp(project.ui.guitar_tuning, 0, kNumGuitarTunings - 1));
+            export_chord_chart(tmp_md, sess.harmony, sess.active_beat_grid(), song_name, tr, false,
+                               std::clamp(project.ui.guitar_capo_fret, 0, 11), tuning);
+            std::filesystem::rename(tmp_md, song_dir / "chords.md");
+        } catch (...) {
+        }
+    }
+
+    // 4. Write full session.json atomically LAST so incomplete backups are never listed as corrupt
+    const bool has_stems_dir = std::filesystem::is_directory(stems_dir);
+    nlohmann::json j = serialize_project_json(project, false, has_stems_dir ? "stems" : "");
+    const int stem_cnt = count_active_stems_in_session(sess);
+    const std::string key_lbl =
+        sess.harmony.analyzed ? sess.harmony.key.label(static_cast<int>(std::lround(sess.master.transpose_semitones))) : std::string{};
+    j["backup"] = {
+        {"format", "stem_song_backup"},
+        {"version", 1},
+        {"song_name", song_name},
+        {"original_source_path", orig_src},
+        {"source_backup_file", source_backup_file},
+        {"stem_count", stem_cnt > 0 ? stem_cnt : prev.stem_count},
+        {"key_label", key_lbl},
+        {"updated_at_epoch", current_unix_epoch_seconds()},
+    };
+    write_json_file_atomic(song_dir / "session.json", j.dump(2) + "\n");
+}
+
+void save_song_backup_metadata(const std::filesystem::path& song_dir, const StemProject& project) {
+    SongBackupWriteOptions opts;
+    opts.write_source_copy = false;
+    opts.write_stems       = false;
+    opts.write_chord_chart = true;
+    save_song_backup(song_dir, project, opts);
+}
+
+std::vector<SongBackupSummary> list_recent_song_backups(const std::filesystem::path& backup_root) {
+    std::vector<SongBackupSummary> out;
+    if (backup_root.empty() || !std::filesystem::is_directory(backup_root)) return out;
+
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator(backup_root, ec)) {
+        if (!entry.is_directory()) continue;
+        const auto dir       = entry.path();
+        const auto meta_path = dir / "session.json";
+        if (!std::filesystem::is_regular_file(meta_path)) continue;
+
+        try {
+            std::ifstream ifs(meta_path);
+            if (!ifs) continue;
+            const auto j = nlohmann::json::parse(ifs);
+            if (j.value("format", std::string{}) != "stem_project") continue;
+
+            SongBackupSummary sum;
+            sum.dir_path     = dir;
+            sum.folder_name  = dir.filename().string();
+            sum.stage        = static_cast<WorkflowStage>(std::clamp(j.value("workflow_stage", 1), 0, 2));
+            sum.duration_sec = j.value("duration_sec", 0.0);
+
+            // Read BPM & meter from active beat grid (fallback source_beat_grid)
+            const auto& bg_j = (j.contains("beat_grid") && j["beat_grid"].is_object() &&
+                                j["beat_grid"].value("median_bpm", 0.0) > 1.0)
+                                   ? j["beat_grid"]
+                                   : (j.contains("source_beat_grid") && j["source_beat_grid"].is_object()
+                                          ? j["source_beat_grid"]
+                                          : nlohmann::json::object());
+            sum.bpm           = bg_j.value("median_bpm", 0.0);
+            sum.beats_per_bar = bg_j.value("beats_per_bar", 4);
+            sum.beat_unit     = bg_j.value("beat_unit", 4);
+
+            if (j.contains("backup") && j["backup"].is_object()) {
+                const auto& b = j["backup"];
+                sum.song_name            = b.value("song_name", std::string{});
+                sum.original_source_path = b.value("original_source_path", std::string{});
+                sum.stem_count           = b.value("stem_count", 0);
+                sum.key_label            = b.value("key_label", std::string{});
+                sum.updated_at_epoch     = b.value("updated_at_epoch", int64_t(0));
+            }
+            if (sum.song_name.empty()) {
+                const std::filesystem::path sp(j.value("source_path", std::string{}));
+                sum.song_name = !sp.empty() ? sp.stem().string() : sum.folder_name;
+            }
+            if (sum.original_source_path.empty()) {
+                sum.original_source_path = j.value("source_path", std::string{});
+            }
+            if (sum.updated_at_epoch <= 0) {
+                std::error_code tec;
+                const auto ftime = std::filesystem::last_write_time(meta_path, tec);
+                if (!tec) {
+                    const auto sctp = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+                        ftime - std::filesystem::file_time_type::clock::now() + std::chrono::system_clock::now());
+                    sum.updated_at_epoch = static_cast<int64_t>(
+                        std::chrono::duration_cast<std::chrono::seconds>(sctp.time_since_epoch()).count());
+                }
+            }
+            out.push_back(std::move(sum));
+        } catch (...) {
+        }
+    }
+
+    std::sort(out.begin(), out.end(), [](const SongBackupSummary& a, const SongBackupSummary& b) {
+        if (a.updated_at_epoch != b.updated_at_epoch) return a.updated_at_epoch > b.updated_at_epoch;
+        return a.song_name < b.song_name;
+    });
+    return out;
+}
+
+StemProject load_song_backup(const std::filesystem::path& song_dir) {
+    const auto meta_path = song_dir / "session.json";
+    if (!std::filesystem::is_regular_file(meta_path)) {
+        throw std::runtime_error("Song backup missing session.json: " + song_dir.string());
+    }
+
+    std::ifstream ifs(meta_path);
+    if (!ifs) throw std::runtime_error("Failed to open song backup: " + meta_path.string());
+    const auto j = nlohmann::json::parse(ifs);
+
+    StemProject proj = deserialize_project_json(j);
+    auto& sess       = proj.session;
+    const int sr     = sess.sample_rate > 0 ? sess.sample_rate : 44100;
+
+    std::string source_hint;
+    if (j.contains("backup") && j["backup"].is_object()) {
+        source_hint = j["backup"].value("source_backup_file", std::string{});
+    }
+
+    // Load source audio from the backed-up copy first (works even if original file was moved/deleted!)
+    const auto backup_src = find_backup_source_audio(song_dir, source_hint);
+    if (!backup_src.empty() && std::filesystem::is_regular_file(backup_src)) {
+        sess.source_audio = load_audio_file(backup_src, sr);
+        if (sess.source_path.empty() || !std::filesystem::is_regular_file(sess.source_path)) {
+            sess.source_path = backup_src;
+        }
+    }
+
+    // Load trimmed mix + separated stems from stems/
+    const std::string stems_rel = j.value("stems_dir", std::string{"stems"});
+    const auto stems_dir        = stems_rel.empty() ? (song_dir / "stems") : (song_dir / stems_rel);
+    if (std::filesystem::is_directory(stems_dir)) {
+        if (std::filesystem::is_regular_file(stems_dir / "source_mix.wav")) {
+            sess.trimmed_source_audio = load_audio_file(stems_dir / "source_mix.wav", sr);
+        }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(4)
+#endif
+        for (int i = 0; i < kNumStems; ++i) {
+            const auto st_path = stems_dir / backup_stem_wav_filename(i);
+            if (std::filesystem::is_regular_file(st_path)) {
+                sess.stems_audio[static_cast<size_t>(i)] = load_audio_file(st_path, sr);
+                if (sess.stem_rms_db[static_cast<size_t>(i)] <= -119.0f) {
+                    sess.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(sess.stems_audio[static_cast<size_t>(i)]);
+                }
+            }
+        }
+    }
+
+    finalize_loaded_session(sess);
+    return proj;
 }
 
 } // namespace stem

@@ -66,22 +66,6 @@ private:
     HarmonicAnalysis after_;
 };
 
-// M3: Melodyne Pitch Blobs / Auto-Tune undo/redo
-class PitchTrackTransitionCommand final : public IEditCommand {
-public:
-    PitchTrackTransitionCommand(StemKind stem, std::string label, StemPitchTrack before, StemPitchTrack after);
-    std::string description() const override { return label_; }
-    StemKind    stem() const { return stem_; }
-    void        apply(StemSession& session) override;
-    void        undo(StemSession& session) override;
-
-private:
-    StemKind       stem_;
-    std::string    label_;
-    StemPitchTrack before_;
-    StemPitchTrack after_;
-};
-
 class CommandHistory {
 public:
     explicit CommandHistory(size_t max_depth = 256) : max_depth_(max_depth) {}

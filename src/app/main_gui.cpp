@@ -18,7 +18,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -62,7 +61,7 @@ GuiCliOptions parse_cli(int argc, char** argv) {
         } else if (arg == "--headless-smoke-test") {
             opt.headless_smoke_test = true;
         } else if (arg == "--help" || arg == "-h") {
-            std::cout << "Stem — Native Vulkan Stem Decomposer, Karaoke, Harmony & Pitch Studio\n"
+            std::cout << "Stem — Native Vulkan Stem Splitter, Tempo Warp & Chord Analysis Studio\n"
                       << "Usage: stem [options] [audio_or_project_file]\n"
                       << "  --models-dir <dir>            Path to models/ directory containing manifest.json\n"
                       << "  --open-audio <path>           Open and analyze audio file on launch\n"
@@ -272,10 +271,7 @@ int run_headless_smoke_test(const GuiCliOptions& opt) {
     for (int frame = 0; frame < 6; ++frame) {
         io.DeltaTime = 1.0f / 60.0f;
         if (frame == 1) ui.select_stem(stem::StemKind::Vocals);
-        if (frame == 2) ui.set_bottom_tab(stem::StudioBottomTab::ChordsScale);
-        if (frame == 3) ui.set_bottom_tab(stem::StudioBottomTab::Spectrogram);
-        if (frame == 4) ui.set_bottom_tab(stem::StudioBottomTab::PitchEditor);
-        if (frame == 5) ui.set_bottom_tab(stem::StudioBottomTab::Export);
+        if (frame == 3) ui.open_export_modal();
         ImGui::NewFrame();
         ui.render_frame();
         ImGui::Render();
@@ -318,14 +314,6 @@ ImGui_ImplVulkanH_Window g_MainWindowData;
 uint32_t                 g_MinImageCount    = 2;
 bool                     g_SwapChainRebuild = false;
 
-struct GpuTextureEntry {
-    VkImage         image  = VK_NULL_HANDLE;
-    VkDeviceMemory  memory = VK_NULL_HANDLE;
-    VkImageView     view   = VK_NULL_HANDLE;
-    VkDescriptorSet ds     = VK_NULL_HANDLE;
-};
-std::map<ImTextureID, GpuTextureEntry> g_UploadedTextures;
-
 void check_vk_result(VkResult err) {
     if (err == VK_SUCCESS) return;
     std::fprintf(stderr, "[stem-vulkan] VkResult = %d\n", static_cast<int>(err));
@@ -348,170 +336,6 @@ uint32_t find_vk_memory_type(VkMemoryPropertyFlags properties, uint32_t type_bit
         }
     }
     return 0xFFFFFFFFu;
-}
-
-ImTextureID upload_spectrogram_texture_vk(int width, int height, const uint8_t* rgba_data) {
-    if (!rgba_data || width <= 0 || height <= 0 || g_Device == VK_NULL_HANDLE) {
-        return ImTextureID_Invalid;
-    }
-
-    const VkDeviceSize upload_size = static_cast<VkDeviceSize>(width) * static_cast<VkDeviceSize>(height) * 4;
-    GpuTextureEntry entry{};
-
-    // 1. Create GPU VkImage
-    VkImageCreateInfo img_info{};
-    img_info.sType         = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    img_info.imageType     = VK_IMAGE_TYPE_2D;
-    img_info.format        = VK_FORMAT_R8G8B8A8_UNORM;
-    img_info.extent.width  = static_cast<uint32_t>(width);
-    img_info.extent.height = static_cast<uint32_t>(height);
-    img_info.extent.depth  = 1;
-    img_info.mipLevels     = 1;
-    img_info.arrayLayers   = 1;
-    img_info.samples       = VK_SAMPLE_COUNT_1_BIT;
-    img_info.tiling        = VK_IMAGE_TILING_OPTIMAL;
-    img_info.usage         = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    img_info.sharingMode   = VK_SHARING_MODE_EXCLUSIVE;
-    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    check_vk_result(vkCreateImage(g_Device, &img_info, g_Allocator, &entry.image));
-
-    VkMemoryRequirements req{};
-    vkGetImageMemoryRequirements(g_Device, entry.image, &req);
-    VkMemoryAllocateInfo alloc_info{};
-    alloc_info.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_info.allocationSize  = req.size;
-    alloc_info.memoryTypeIndex = find_vk_memory_type(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, req.memoryTypeBits);
-    check_vk_result(vkAllocateMemory(g_Device, &alloc_info, g_Allocator, &entry.memory));
-    check_vk_result(vkBindImageMemory(g_Device, entry.image, entry.memory, 0));
-
-    // 2. Create VkImageView
-    VkImageViewCreateInfo view_info{};
-    view_info.sType                           = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-    view_info.image                           = entry.image;
-    view_info.viewType                        = VK_IMAGE_VIEW_TYPE_2D;
-    view_info.format                          = VK_FORMAT_R8G8B8A8_UNORM;
-    view_info.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    view_info.subresourceRange.levelCount     = 1;
-    view_info.subresourceRange.layerCount     = 1;
-    check_vk_result(vkCreateImageView(g_Device, &view_info, g_Allocator, &entry.view));
-
-    // 3. Staging upload buffer + one-shot command buffer
-    VkBuffer staging_buf       = VK_NULL_HANDLE;
-    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
-    VkBufferCreateInfo buf_info{};
-    buf_info.sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buf_info.size        = upload_size;
-    buf_info.usage       = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    buf_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    check_vk_result(vkCreateBuffer(g_Device, &buf_info, g_Allocator, &staging_buf));
-
-    VkMemoryRequirements buf_req{};
-    vkGetBufferMemoryRequirements(g_Device, staging_buf, &buf_req);
-    VkMemoryAllocateInfo buf_alloc{};
-    buf_alloc.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    buf_alloc.allocationSize  = buf_req.size;
-    buf_alloc.memoryTypeIndex = find_vk_memory_type(
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, buf_req.memoryTypeBits);
-    check_vk_result(vkAllocateMemory(g_Device, &buf_alloc, g_Allocator, &staging_mem));
-    check_vk_result(vkBindBufferMemory(g_Device, staging_buf, staging_mem, 0));
-
-    void* mapped = nullptr;
-    check_vk_result(vkMapMemory(g_Device, staging_mem, 0, upload_size, 0, &mapped));
-    std::memcpy(mapped, rgba_data, static_cast<size_t>(upload_size));
-    vkUnmapMemory(g_Device, staging_mem);
-
-    VkCommandPool cmd_pool = VK_NULL_HANDLE;
-    VkCommandPoolCreateInfo pool_ci{};
-    pool_ci.sType            = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
-    pool_ci.queueFamilyIndex = g_QueueFamily;
-    check_vk_result(vkCreateCommandPool(g_Device, &pool_ci, g_Allocator, &cmd_pool));
-
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkCommandBufferAllocateInfo cmd_ai{};
-    cmd_ai.sType              = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cmd_ai.commandPool        = cmd_pool;
-    cmd_ai.level              = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cmd_ai.commandBufferCount = 1;
-    check_vk_result(vkAllocateCommandBuffers(g_Device, &cmd_ai, &cmd));
-
-    VkCommandBufferBeginInfo begin_info{};
-    begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check_vk_result(vkBeginCommandBuffer(cmd, &begin_info));
-
-    VkImageMemoryBarrier copy_barrier{};
-    copy_barrier.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    copy_barrier.dstAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
-    copy_barrier.oldLayout                       = VK_IMAGE_LAYOUT_UNDEFINED;
-    copy_barrier.newLayout                       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    copy_barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    copy_barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    copy_barrier.image                           = entry.image;
-    copy_barrier.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    copy_barrier.subresourceRange.levelCount     = 1;
-    copy_barrier.subresourceRange.layerCount     = 1;
-    vkCmdPipelineBarrier(
-        cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &copy_barrier);
-
-    VkBufferImageCopy region{};
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.layerCount = 1;
-    region.imageExtent.width           = static_cast<uint32_t>(width);
-    region.imageExtent.height          = static_cast<uint32_t>(height);
-    region.imageExtent.depth           = 1;
-    vkCmdCopyBufferToImage(cmd, staging_buf, entry.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    VkImageMemoryBarrier use_barrier{};
-    use_barrier.sType                           = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    use_barrier.srcAccessMask                   = VK_ACCESS_TRANSFER_WRITE_BIT;
-    use_barrier.dstAccessMask                   = VK_ACCESS_SHADER_READ_BIT;
-    use_barrier.oldLayout                       = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    use_barrier.newLayout                       = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    use_barrier.srcQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    use_barrier.dstQueueFamilyIndex             = VK_QUEUE_FAMILY_IGNORED;
-    use_barrier.image                           = entry.image;
-    use_barrier.subresourceRange.aspectMask     = VK_IMAGE_ASPECT_COLOR_BIT;
-    use_barrier.subresourceRange.levelCount     = 1;
-    use_barrier.subresourceRange.layerCount     = 1;
-    vkCmdPipelineBarrier(
-        cmd,
-        VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        0,
-        0,
-        nullptr,
-        0,
-        nullptr,
-        1,
-        &use_barrier);
-
-    check_vk_result(vkEndCommandBuffer(cmd));
-    VkSubmitInfo submit{};
-    submit.sType              = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submit.commandBufferCount = 1;
-    submit.pCommandBuffers    = &cmd;
-    check_vk_result(vkQueueSubmit(g_Queue, 1, &submit, VK_NULL_HANDLE));
-    check_vk_result(vkQueueWaitIdle(g_Queue));
-
-    vkDestroyCommandPool(g_Device, cmd_pool, g_Allocator);
-    vkDestroyBuffer(g_Device, staging_buf, g_Allocator);
-    vkFreeMemory(g_Device, staging_mem, g_Allocator);
-
-    entry.ds               = ImGui_ImplVulkan_AddTexture(entry.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    const ImTextureID tid  = (ImTextureID)(uintptr_t)entry.ds;
-    g_UploadedTextures[tid] = entry;
-    return tid;
-}
-
-void destroy_spectrogram_texture_vk(ImTextureID tid) {
-    auto it = g_UploadedTextures.find(tid);
-    if (it == g_UploadedTextures.end() || g_Device == VK_NULL_HANDLE) return;
-    vkDeviceWaitIdle(g_Device);
-    if (it->second.ds != VK_NULL_HANDLE) ImGui_ImplVulkan_RemoveTexture(it->second.ds);
-    if (it->second.view != VK_NULL_HANDLE) vkDestroyImageView(g_Device, it->second.view, g_Allocator);
-    if (it->second.image != VK_NULL_HANDLE) vkDestroyImage(g_Device, it->second.image, g_Allocator);
-    if (it->second.memory != VK_NULL_HANDLE) vkFreeMemory(g_Device, it->second.memory, g_Allocator);
-    g_UploadedTextures.erase(it);
 }
 
 void setup_vulkan(std::vector<const char*>& instance_extensions, bool enable_swapchain_ext = true) {
@@ -829,7 +653,6 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
 
     {
         stem::WorkstationUI ui(audio, opt.models_dir, opt.vulkan_device, opt.force_cpu);
-        ui.set_spectrogram_hooks({upload_spectrogram_texture_vk, destroy_spectrogram_texture_vk});
 
         auto render_to_png = [&](const std::filesystem::path& out_png, int settle_frames = 4) {
             for (int f = 0; f < settle_frames; ++f) {
@@ -896,11 +719,49 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
                 ui.load_project_file(opt.open_path);
             } else {
                 ui.start_open_audio_async(opt.open_path);
+                bool captured_live_beat = false;
+                while (ui.is_busy()) {
+                    ImGui_ImplVulkan_NewFrame();
+                    ImGuiIO& cur_io = ImGui::GetIO();
+                    cur_io.DisplaySize = ImVec2(static_cast<float>(kWidth), static_cast<float>(kHeight));
+                    cur_io.DeltaTime   = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    ui.render_frame();
+                    ImGui::Render();
+                    if (!captured_live_beat && ui.is_busy() &&
+                        ui.active_view_stage() == stem::WorkflowStage::BeatSetup &&
+                        !ui.project().session.source_beat_grid.bar_pivots.empty()) {
+                        render_to_png(opt.capture_screenshots_dir / "15_live_beat_scan.png", 2);
+                        captured_live_beat = true;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
                 ui.wait_for_worker();
                 audio.seek_seconds(1.25);
                 render_to_png(opt.capture_screenshots_dir / "01_stage1_beat_warp.png", 4);
 
                 ui.start_separate_stems_async();
+                bool captured_live_stems = false;
+                int  live_sep_ticks      = 0;
+                while (ui.is_busy()) {
+                    ImGui_ImplVulkan_NewFrame();
+                    ImGuiIO& cur_io = ImGui::GetIO();
+                    cur_io.DisplaySize = ImVec2(static_cast<float>(kWidth), static_cast<float>(kHeight));
+                    cur_io.DeltaTime   = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    ui.render_frame();
+                    ImGui::Render();
+                    ++live_sep_ticks;
+                    // Capture mid-flight once live chords + partial waveforms have started filling in
+                    if (!captured_live_stems && ui.is_busy() &&
+                        ui.project().session.harmony.analyzed &&
+                        ui.project().session.harmony.chords.size() >= 6 &&
+                        live_sep_ticks >= 4) {
+                        render_to_png(opt.capture_screenshots_dir / "16_live_stem_extract.png", 2);
+                        captured_live_stems = true;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                }
                 ui.wait_for_worker();
             }
 
@@ -911,60 +772,37 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
             proj.ui.loop_end_sec   = std::min(dur * 0.65, proj.ui.loop_start_sec + 8.0);
             audio.set_loop(true, proj.ui.loop_start_sec, proj.ui.loop_end_sec);
             audio.seek_seconds(std::min(dur * 0.35, proj.ui.loop_start_sec + 2.2));
-
-            // Analyze pitch on Bass (rich melodic bassline in instrumental tracks) and Vocals
-            if (proj.session.stem_rms_db[static_cast<size_t>(stem::StemKind::Bass)] > -45.0f &&
-                proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Bass)].blobs.empty()) {
-                proj.session.analyze_pitch_for_stem(stem::StemKind::Bass);
-            }
-            if (proj.session.stem_rms_db[static_cast<size_t>(stem::StemKind::Vocals)] > -45.0f &&
-                proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Vocals)].blobs.empty()) {
-                proj.session.analyze_pitch_for_stem(stem::StemKind::Vocals);
-            }
-            const auto& v_blobs = proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Vocals)].blobs;
-            const auto& b_blobs = proj.session.pitch_tracks[static_cast<size_t>(stem::StemKind::Bass)].blobs;
-            const stem::StemKind pitch_stem = (v_blobs.size() >= b_blobs.size() && !v_blobs.empty())
-                                                  ? stem::StemKind::Vocals
-                                                  : stem::StemKind::Bass;
-            // Enable Auto-Tune preview on pitch_stem and add a sample duck region on Vocals
-            proj.session.pitch_tracks[static_cast<size_t>(pitch_stem)].autotune.enabled = true;
             proj.session.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].push_back(
                 stem::DuckRegion{proj.ui.loop_start_sec + 0.5, std::min(dur - 0.2, proj.ui.loop_start_sec + 2.5), -18.0f, 35.0f});
 
             ui.select_stem(stem::StemKind::Vocals);
-            ui.set_bottom_tab(stem::StudioBottomTab::ChordsScale);
-            render_to_png(opt.capture_screenshots_dir / "02_studio_chords_scale.png", 4);
+            render_to_png(opt.capture_screenshots_dir / "02_studio_stems_chords.png", 4);
 
-            ui.select_stem(pitch_stem);
-            ui.set_bottom_tab(stem::StudioBottomTab::PitchEditor);
-            render_to_png(opt.capture_screenshots_dir / "03_studio_pitch_editor.png", 4);
-
-            ui.select_stem(stem::StemKind::Vocals);
-            ui.set_bottom_tab(stem::StudioBottomTab::Spectrogram);
-            render_to_png(opt.capture_screenshots_dir / "04_studio_spectrogram.png", 4);
-
-            ui.set_bottom_tab(stem::StudioBottomTab::Export);
-            render_to_png(opt.capture_screenshots_dir / "05_studio_export.png", 4);
+            ui.open_export_modal();
+            render_to_png(opt.capture_screenshots_dir / "03_studio_export_modal.png", 4);
+            // Close modal cleanly via Escape key on next frame
+            io.AddKeyEvent(ImGuiKey_Escape, true);
+            io.AddKeyEvent(ImGuiKey_Escape, false);
 
             stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::ImpulseTracker, false);
-            ui.set_bottom_tab(stem::StudioBottomTab::ChordsScale);
-            render_to_png(opt.capture_screenshots_dir / "06_theme_impulse_tracker.png", 4);
+            render_to_png(opt.capture_screenshots_dir / "04_theme_impulse_tracker.png", 4);
 
-            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::NordicFrost, false);
-            ui.select_stem(pitch_stem);
-            ui.set_bottom_tab(stem::StudioBottomTab::PitchEditor);
-            render_to_png(opt.capture_screenshots_dir / "07_theme_nordic_frost.png", 4);
+            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::PaperStudio, false);
+            render_to_png(opt.capture_screenshots_dir / "05_theme_paper_studio.png", 4);
+
+            proj.ui.show_silent_stems = true;
+            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::MidnightStudio, false);
+            render_to_png(opt.capture_screenshots_dir / "06_studio_all_extract.png", 4);
+
+            proj.ui.show_silent_stems = false;
+            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::CatppuccinMocha, false);
+            render_to_png(opt.capture_screenshots_dir / "07_theme_catppuccin_mocha.png", 4);
+            stem::WorkstationUI::apply_stem_theme(stem::DawThemeId::SolarizedLight, false);
+            render_to_png(opt.capture_screenshots_dir / "08_theme_solarized_light.png", 4);
         }
     }
 
     check_vk_result(vkDeviceWaitIdle(g_Device));
-    for (auto& [tid, entry] : g_UploadedTextures) {
-        if (entry.ds != VK_NULL_HANDLE) ImGui_ImplVulkan_RemoveTexture(entry.ds);
-        if (entry.view != VK_NULL_HANDLE) vkDestroyImageView(g_Device, entry.view, g_Allocator);
-        if (entry.image != VK_NULL_HANDLE) vkDestroyImage(g_Device, entry.image, g_Allocator);
-        if (entry.memory != VK_NULL_HANDLE) vkFreeMemory(g_Device, entry.memory, g_Allocator);
-    }
-    g_UploadedTextures.clear();
 
     ImGui_ImplVulkan_Shutdown();
     ImGui::DestroyContext();
@@ -1016,7 +854,7 @@ int main(int argc, char** argv) {
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     SDL_Window* window = SDL_CreateWindow(
-        "Stem — Vulkan Audio Stem, Karaoke, Harmony & Pitch Studio",
+        "Stem — Vulkan Audio Stem Splitter, Tempo Warp & Chord Studio",
         std::clamp(win_state.width, 960, 7680),
         std::clamp(win_state.height, 600, 4320),
         win_flags);
@@ -1124,38 +962,70 @@ int main(int argc, char** argv) {
         {"Stem Project (.stem)", "stem;json"},
         {"All Files", "*"},
     };
-    static constexpr SDL_DialogFileFilter kExportMixFilters[] = {
-        {"Audio File (.wav / .flac)", "wav;flac"},
+    static constexpr SDL_DialogFileFilter kExportWavFilters[] = {
+        {"WAV Audio (.wav)", "wav"},
+        {"MP3 Audio (.mp3)", "mp3"},
+        {"FLAC Lossless (.flac)", "flac"},
+        {"All Files", "*"},
+    };
+    static constexpr SDL_DialogFileFilter kExportMp3Filters[] = {
+        {"MP3 Audio (.mp3)", "mp3"},
+        {"WAV Audio (.wav)", "wav"},
+        {"FLAC Lossless (.flac)", "flac"},
+        {"All Files", "*"},
+    };
+    static constexpr SDL_DialogFileFilter kExportFlacFilters[] = {
+        {"FLAC Lossless (.flac)", "flac"},
+        {"WAV Audio (.wav)", "wav"},
+        {"MP3 Audio (.mp3)", "mp3"},
+        {"All Files", "*"},
+    };
+    static constexpr SDL_DialogFileFilter kExportChordsFilters[] = {
+        {"Markdown Chord Chart (.md)", "md"},
         {"All Files", "*"},
     };
 
     {
         stem::WorkstationUI workstation(audio_engine, opt.models_dir, opt.vulkan_device, opt.force_cpu);
-        workstation.set_spectrogram_hooks({
-            upload_spectrogram_texture_vk,
-            destroy_spectrogram_texture_vk,
-        });
 
         DialogCallbackContext cb_open_audio{&workstation, "open_audio"};
         DialogCallbackContext cb_open_proj{&workstation, "open_project"};
         DialogCallbackContext cb_save_proj{&workstation, "save_project"};
         DialogCallbackContext cb_exp_mix{&workstation, "export_mix"};
         DialogCallbackContext cb_exp_stems{&workstation, "export_stems"};
+        DialogCallbackContext cb_exp_chords{&workstation, "export_chords"};
 
         workstation.set_dialog_hooks({
             [&]() { SDL_ShowOpenFileDialog(sdl_file_dialog_cb, &cb_open_audio, window, kAudioFilters, 2, nullptr, false); },
             [&]() { SDL_ShowOpenFileDialog(sdl_file_dialog_cb, &cb_open_proj, window, kProjectFilters, 2, nullptr, false); },
             [&]() { SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_save_proj, window, kProjectFilters, 2, "session.stem"); },
-            [&]() { SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_exp_mix, window, kExportMixFilters, 2, "mixdown.wav"); },
+            [&]() {
+                const auto fmt = workstation.export_format();
+                const SDL_DialogFileFilter* flt = stem::export_format_is_mp3(fmt)
+                                                      ? kExportMp3Filters
+                                                      : ((fmt == stem::ExportFormat::Flac16 || fmt == stem::ExportFormat::Flac24)
+                                                             ? kExportFlacFilters
+                                                             : kExportWavFilters);
+                const std::string def_name = workstation.suggested_export_filename();
+                SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_exp_mix, window, flt, 4, def_name.c_str());
+            },
             [&]() { SDL_ShowOpenFolderDialog(sdl_file_dialog_cb, &cb_exp_stems, window, nullptr, false); },
+            [&]() {
+                const auto& sp = workstation.project().session.source_path;
+                const std::string def_name =
+                    (sp.empty() ? std::string("chords") : stem::sanitize_song_backup_name(sp.stem().string())) + "_chords.md";
+                SDL_ShowSaveFileDialog(sdl_file_dialog_cb, &cb_exp_chords, window, kExportChordsFilters, 2, def_name.c_str());
+            },
         });
 
         workstation.enable_state_persistence(state_dir);
+        workstation.enable_song_backup();
         workstation.set_window_state_provider([&]() { return win_state; });
+        const bool models_already_ready = workstation.check_and_bootstrap_models_on_startup();
         if (!opt.no_restore) {
-            // If launched with an explicit audio/project path, still restore preferences & window size,
-            // then open the requested file instead of overwriting it with the previous session.
-            workstation.restore_last_state(/*restore_session=*/opt.open_path.empty());
+            // If launched with an explicit audio/project path (or downloading models on first run),
+            // still restore preferences & window size, and restore the session only when models are ready.
+            workstation.restore_last_state(/*restore_session=*/models_already_ready && opt.open_path.empty());
         }
 
         if (!opt.open_path.empty()) {
@@ -1181,9 +1051,33 @@ int main(int argc, char** argv) {
         };
 
         bool done = false;
+        auto last_input_tp  = std::chrono::steady_clock::now();
+        auto last_render_tp = last_input_tp;
         while (!done && !workstation.should_quit() && !g_SignalQuitRequested.load(std::memory_order_acquire)) {
+            const auto loop_now      = std::chrono::steady_clock::now();
+            const bool recent_input  = std::chrono::duration_cast<std::chrono::milliseconds>(loop_now - last_input_tp).count() < 350;
+            const bool active_redraw = workstation.needs_continuous_redraw();
+            const bool bg_gpu_only   = workstation.is_busy() && !audio_engine.is_playing() && !recent_input;
+
             SDL_Event event;
-            while (SDL_PollEvent(&event)) {
+            bool got_event = false;
+            if (!active_redraw && !recent_input) {
+                // Truly idle: sleep cleanly with zero CPU/GPU spin, waking instantly on any OS/input event
+                // or every 100ms for background completion / periodic autosave checks.
+                got_event = SDL_WaitEventTimeout(&event, 100);
+            } else if (bg_gpu_only) {
+                // Background GPU separation running while user isn't interacting: pace UI to ~30 Hz so
+                // ggml-vulkan owns the AMD GPU queues without 120-144 Hz graphics submission contention!
+                const auto since_render_ms =
+                    std::chrono::duration_cast<std::chrono::milliseconds>(loop_now - last_render_tp).count();
+                const int wait_ms = static_cast<int>(std::clamp<int64_t>(33 - since_render_ms, 1, 33));
+                got_event = SDL_WaitEventTimeout(&event, wait_ms);
+            } else {
+                got_event = SDL_PollEvent(&event);
+            }
+
+            while (got_event) {
+                last_input_tp = std::chrono::steady_clock::now();
                 ImGui_ImplSDL3_ProcessEvent(&event);
                 if (event.type == SDL_EVENT_QUIT) {
                     workstation.cancel_active_job();
@@ -1201,6 +1095,7 @@ int main(int argc, char** argv) {
                 } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data != nullptr) {
                     workstation.enqueue_external_path(std::filesystem::path(event.drop.data), "drop");
                 }
+                got_event = SDL_PollEvent(&event);
             }
 
             if (done || workstation.should_quit() || g_SignalQuitRequested.load(std::memory_order_acquire)) {
@@ -1208,9 +1103,11 @@ int main(int argc, char** argv) {
             }
 
             if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) {
-                SDL_Delay(10);
+                SDL_Delay(25);
                 continue;
             }
+
+            last_render_tp = std::chrono::steady_clock::now();
 
             SDL_GetWindowSizeInPixels(window, &fb_w, &fb_h);
             if (fb_w > 0 && fb_h > 0 && (g_SwapChainRebuild || wd->Width != fb_w || wd->Height != fb_h)) {
@@ -1254,13 +1151,6 @@ int main(int argc, char** argv) {
 
     audio_engine.stop_device();
     check_vk_result(vkDeviceWaitIdle(g_Device));
-    for (auto& [tid, entry] : g_UploadedTextures) {
-        if (entry.ds != VK_NULL_HANDLE) ImGui_ImplVulkan_RemoveTexture(entry.ds);
-        if (entry.view != VK_NULL_HANDLE) vkDestroyImageView(g_Device, entry.view, g_Allocator);
-        if (entry.image != VK_NULL_HANDLE) vkDestroyImage(g_Device, entry.image, g_Allocator);
-        if (entry.memory != VK_NULL_HANDLE) vkFreeMemory(g_Device, entry.memory, g_Allocator);
-    }
-    g_UploadedTextures.clear();
 
     ImGui_ImplVulkan_Shutdown();
     ImGui_ImplSDL3_Shutdown();

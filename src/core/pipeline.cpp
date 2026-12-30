@@ -4,22 +4,26 @@
 #include "core/dsp.hpp"
 #include "core/harmony.hpp"
 #include "core/htdemucs.hpp"
-#include "core/pitch_synth.hpp"
-#include "core/pitch_tracker.hpp"
+#include "core/model_setup.hpp"
 #include "core/roformer.hpp"
 #include "core/sections.hpp"
+#include "core/stem_fission.hpp"
 
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 
 namespace stem {
 
@@ -48,6 +52,15 @@ std::filesystem::path discover_models_dir(const std::filesystem::path& override_
         if (has_manifest(p)) return std::filesystem::weakly_canonical(p);
     }
 
+    // Check right next to the running executable first (`<exe_dir>/models`, then `<exe_dir>/../models`)
+    const auto exe_dir = current_executable_dir();
+    if (!exe_dir.empty()) {
+        if (has_manifest(exe_dir / "models")) return std::filesystem::weakly_canonical(exe_dir / "models");
+        if (exe_dir.has_parent_path() && has_manifest(exe_dir.parent_path() / "models")) {
+            return std::filesystem::weakly_canonical(exe_dir.parent_path() / "models");
+        }
+    }
+
     std::filesystem::path cur = std::filesystem::current_path();
     for (int depth = 0; depth < 6; ++depth) {
         if (has_manifest(cur / "models")) return std::filesystem::weakly_canonical(cur / "models");
@@ -57,14 +70,14 @@ std::filesystem::path discover_models_dir(const std::filesystem::path& override_
 
     if (const char* home = std::getenv("HOME"); home && *home) {
         std::filesystem::path h(home);
-        for (const auto& cand : {h / ".local/share/stem/models", h / ".cache/stem/models",
-                                 h / ".local/share/midifier/models"}) {
+        for (const auto& cand : {h / ".stem/models", h / ".local/share/stem/models",
+                                 h / ".cache/stem/models", h / ".local/share/midifier/models"}) {
             if (has_manifest(cand)) return std::filesystem::weakly_canonical(cand);
         }
     }
 
     throw std::runtime_error(
-        "Unable to locate models/manifest.json. Run python/scripts/prepare_models.py or pass --models-dir <dir>.");
+        "Unable to locate models/manifest.json. Run download_models.py next to the binary or pass --models-dir <dir>.");
 }
 
 StemSession::StemSession() {
@@ -75,6 +88,19 @@ void StemSession::init_defaults() {
     for (int s = 0; s < kNumStems; ++s) {
         stem_rms_db[static_cast<size_t>(s)] = -120.0f;
         track_mixer[static_cast<size_t>(s)] = StemMixerState{};
+    }
+}
+
+void StemSession::set_vocals_dereverb_active(bool dry_active) {
+    if (!has_dereverb_vocals()) return;
+    const size_t vi = static_cast<size_t>(StemKind::Vocals);
+    vocals_dereverbed = dry_active;
+    stems_audio[vi]   = dry_active ? vocals_dereverb_audio : vocals_pre_dereverb_audio;
+    stem_rms_db[vi]   = compute_rms_db(stems_audio[vi]);
+    if (tempo_warp.enabled && !warp_map.empty()) {
+        warped_stems_audio[vi] = warp_stereo_buffer(stems_audio[vi], warp_map);
+    } else if (!warped_stems_audio[vi].empty()) {
+        warped_stems_audio[vi] = {};
     }
 }
 
@@ -176,56 +202,32 @@ void StemSession::analyze_harmony_and_sections() {
     HarmonicAnalysis ha = analyze_harmony_from_stems(stems, mix, bg);
     ha.sections         = detect_song_sections(stems, mix, bg);
     harmony             = std::move(ha);
+    rebuild_chords_synth_audio();
     timings_sec["harmony_analysis"] = elapsed_sec(t0);
 }
 
-void StemSession::analyze_pitch_for_stem(StemKind stem) {
-    const size_t idx = static_cast<size_t>(stem);
-    const auto& sb   = active_stems()[idx];
-    if (sb.empty()) return;
-
-    const float fmin = (stem == StemKind::Bass) ? 36.0f : 65.0f;
-    const float fmax = (stem == StemKind::Bass) ? 450.0f : 1350.0f;
-    auto prev_at     = pitch_tracks[idx].autotune;
-    auto prev_harms  = pitch_tracks[idx].harmonies;
-
-    pitch_tracks[idx]          = analyze_stem_pitch(sb, fmin, fmax);
-    pitch_tracks[idx].autotune = prev_at;
-    if (prev_harms.empty()) {
-        pitch_tracks[idx].harmonies = {
-            {false, +2, 0.55f,  0.40f,  0.40f}, // +3rd Above (Right)
-            {false, -2, 0.50f, -0.40f, -0.60f}, // -3rd Below (Left)
-            {false, +4, 0.45f,  0.00f,  0.50f}, // +5th Above (Center)
-        };
-    } else {
-        pitch_tracks[idx].harmonies = std::move(prev_harms);
-    }
-}
-
-void StemSession::rerender_pitch_stem(StemKind stem) {
-    const size_t idx = static_cast<size_t>(stem);
-    const auto& src  = active_stems()[idx];
-    if (src.empty() || !pitch_tracks[idx].has_active_edits()) {
-        pitch_edited_stems[idx] = {};
+void StemSession::rebuild_chords_synth_audio() {
+    if (!harmony.analyzed || harmony.chords.empty()) {
+        chords_synth_audio = {};
         return;
     }
-    pitch_edited_stems[idx] = synthesize_pitch_edited_stem(src, pitch_tracks[idx], harmony);
-}
-
-void StemSession::patch_pitch_stem(StemKind stem, double dirty_t0_sec, double dirty_t1_sec) {
-    const size_t idx = static_cast<size_t>(stem);
-    const auto& src  = active_stems()[idx];
-    if (src.empty() || !pitch_tracks[idx].has_active_edits()) {
-        pitch_edited_stems[idx] = {};
-        return;
-    }
-    patch_pitch_edited_stem(src, pitch_edited_stems[idx], pitch_tracks[idx], harmony, dirty_t0_sec, dirty_t1_sec);
+    const double dur = active_duration_sec();
+    const int sr     = (sample_rate > 0) ? sample_rate : 44100;
+    ChordSynthOptions opts;
+    opts.waveform      = chords_mixer.waveform;
+    opts.transpose_semi = 0; // Concert pitch matches active stems; master transpose shifts all tracks together!
+    opts.beat_pulse    = true;
+    opts.target_rms_db = -16.0f;
+    chords_synth_audio = synthesize_chords_track(harmony, active_beat_grid(), dur, sr, opts);
 }
 
 void StemSession::export_mixdown(
     const std::filesystem::path& output_path,
     ExportPreset                 preset,
-    ExportFormat                 fmt) const {
+    ExportFormat                 fmt,
+    double                       range_start_sec,
+    double                       range_end_sec,
+    bool                         bake_fx_and_key) const {
     const auto& stems = active_stems();
     // Map duck regions to warped timeline if tempo warp is active
     std::array<std::vector<DuckRegion>, kNumStems> eff_ducks = stem_duck_regions;
@@ -234,7 +236,22 @@ void StemSession::export_mixdown(
             eff_ducks[static_cast<size_t>(s)] = warp_duck_regions(stem_duck_regions[static_cast<size_t>(s)], warp_map, true);
         }
     }
-    StereoBuffer mix = render_studio_mixdown(stems, eff_ducks, track_mixer, master, preset, &pitch_edited_stems);
+    StereoBuffer chords_tmp;
+    const StereoBuffer* ch_ptr = nullptr;
+    if (preset == ExportPreset::CustomMix && !chords_mixer.mute && harmony.analyzed && !harmony.chords.empty()) {
+        if (!chords_synth_audio.empty()) {
+            ch_ptr = &chords_synth_audio;
+        } else {
+            ChordSynthOptions copts;
+            copts.waveform = chords_mixer.waveform;
+            chords_tmp = synthesize_chords_track(harmony, active_beat_grid(), active_duration_sec(),
+                                                 sample_rate > 0 ? sample_rate : 44100, copts);
+            ch_ptr = &chords_tmp;
+        }
+    }
+    StereoBuffer mix = render_studio_mixdown(
+        stems, eff_ducks, track_mixer, master, preset,
+        range_start_sec, range_end_sec, bake_fx_and_key, ch_ptr, &chords_mixer);
     if (mix.empty()) {
         throw std::runtime_error("Cannot export mixdown: no separated stem audio present.");
     }
@@ -245,19 +262,45 @@ std::vector<std::filesystem::path> StemSession::export_stems(
     const std::filesystem::path& out_dir,
     ExportFormat                 fmt,
     bool                         include_silent,
-    bool                         bake_fx_and_key) const {
+    bool                         bake_fx_and_key,
+    double                       range_start_sec,
+    double                       range_end_sec) const {
     std::filesystem::create_directories(out_dir);
     std::vector<std::filesystem::path> written;
 
     const auto& stems = active_stems();
     const char* ext   = export_format_extension(fmt);
     const float total_semi = master.transpose_semitones + master.fine_cents * 0.01f;
+    const bool slice_range = (range_end_sec > range_start_sec + 0.05);
 
+    bool any_solo = false;
+    for (int s = 0; s < kNumStems; ++s) {
+        if (track_mixer[static_cast<size_t>(s)].solo) {
+            any_solo = true;
+            break;
+        }
+    }
+
+    std::vector<int> active_stems;
     for (int s = 0; s < kNumStems; ++s) {
         const size_t idx = static_cast<size_t>(s);
-        const auto& base = (!pitch_edited_stems[idx].empty()) ? pitch_edited_stems[idx] : stems[idx];
+        const auto& mx   = track_mixer[idx];
+        if (mx.mute || (any_solo && !mx.solo)) continue;
+        const auto& base = stems[idx];
         if (base.empty()) continue;
         if (!include_silent && stem_rms_db[idx] < -55.0f) continue;
+        active_stems.push_back(s);
+    }
+
+    written.resize(active_stems.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) num_threads(4) if (active_stems.size() > 1)
+#endif
+    for (int ai = 0; ai < static_cast<int>(active_stems.size()); ++ai) {
+        const int    s   = active_stems[static_cast<size_t>(ai)];
+        const size_t idx = static_cast<size_t>(s);
+        const auto& mx   = track_mixer[idx];
+        const auto& base = stems[idx];
 
         StereoBuffer out_buf = base;
         auto ducks = stem_duck_regions[idx];
@@ -268,17 +311,35 @@ std::vector<std::filesystem::path> StemSession::export_stems(
             out_buf = apply_duck_regions(out_buf, ducks);
         }
 
+        if (bake_fx_and_key && mx.eq.enabled) {
+            StereoEq3Band eq;
+            eq.configure(static_cast<float>(out_buf.sample_rate), mx.eq);
+            for (size_t i = 0; i < out_buf.num_frames(); ++i) {
+                float l = out_buf.left[i];
+                float r = (i < out_buf.right.size()) ? out_buf.right[i] : l;
+                eq.process_sample(l, r);
+                out_buf.left[i] = l;
+                if (i < out_buf.right.size()) out_buf.right[i] = r;
+            }
+        }
+
+        if (slice_range) {
+            const double dur = out_buf.duration_sec();
+            const double s0  = std::clamp(range_start_sec, 0.0, std::max(0.0, dur - 0.05));
+            const double s1  = std::clamp(range_end_sec, s0 + 0.05, dur);
+            out_buf = slice_stereo_buffer(out_buf, s0, s1);
+        }
+
         if (bake_fx_and_key) {
-            const auto& mx = track_mixer[idx];
-            if (mx.eq.enabled) {
-                StereoEq3Band eq;
-                eq.configure(static_cast<float>(out_buf.sample_rate), mx.eq);
+            constexpr float kHalfPi = 1.5707963267948966f;
+            const float p     = std::clamp(mx.pan, -1.0f, 1.0f);
+            const float pan_l = (p <= 0.0f) ? 1.0f : std::cos(p * kHalfPi);
+            const float pan_r = (p >= 0.0f) ? 1.0f : std::cos((-p) * kHalfPi);
+            const float gain  = std::clamp(mx.gain, 0.0f, 2.5f);
+            if (std::abs(gain - 1.0f) > 1e-4f || std::abs(p) > 1e-4f) {
                 for (size_t i = 0; i < out_buf.num_frames(); ++i) {
-                    float l = out_buf.left[i];
-                    float r = (i < out_buf.right.size()) ? out_buf.right[i] : l;
-                    eq.process_sample(l, r);
-                    out_buf.left[i] = l;
-                    if (i < out_buf.right.size()) out_buf.right[i] = r;
+                    out_buf.left[i] *= gain * pan_l;
+                    if (i < out_buf.right.size()) out_buf.right[i] *= gain * pan_r;
                 }
             }
             if (std::abs(master.speed - 1.0f) > 1e-4f || std::abs(total_semi) > 1e-4f) {
@@ -290,7 +351,7 @@ std::vector<std::filesystem::path> StemSession::export_stems(
         fn << std::setw(2) << std::setfill('0') << s << "_" << kStemRouting[idx].slug << ext;
         const auto dst = out_dir / fn.str();
         save_audio_file(dst, out_buf, fmt);
-        written.push_back(dst);
+        written[static_cast<size_t>(ai)] = dst;
     }
     return written;
 }
@@ -334,7 +395,6 @@ void StemSession::save_summary_json(const std::filesystem::path& json_path) cons
             {"name", kStemRouting[idx].display_name},
             {"rms_db", std::round(stem_rms_db[idx] * 100.0f) / 100.0f},
             {"duck_regions", stem_duck_regions[idx].size()},
-            {"pitch_blobs", pitch_tracks[idx].blobs.size()},
         });
     }
     j["stems"] = stems_j;
@@ -400,6 +460,24 @@ StemPipeline::StemPipeline(
         roformer_model_path_ = models_dir_ / "mel-band-roformer-vocal-f16.gguf";
     }
 
+    auto find_manifest_or_fallback = [&](const char* key, const std::vector<const char*>& fallbacks) {
+        if (files.contains(key) && files[key].contains("path")) {
+            const auto p = models_dir_ / files[key].at("path").get<std::string>();
+            if (std::filesystem::is_regular_file(p)) return p;
+        }
+        for (const char* fb : fallbacks) {
+            const auto p = models_dir_ / fb;
+            if (std::filesystem::is_regular_file(p)) return p;
+        }
+        return std::filesystem::path{};
+    };
+    fission_small_model_path_ = find_manifest_or_fallback(
+        "fission_small", {"stem-fission-v1-small-q8_0.gguf", "stem-fission-v1-small-q4_0.gguf"});
+    fission_large_model_path_ = find_manifest_or_fallback(
+        "fission_large", {"stem-fission-v1-large-q8_0.gguf", "stem-fission-v1-large-q4_0.gguf"});
+    fission_dereverb_model_path_ = find_manifest_or_fallback(
+        "fission_dereverb", {"stem-fission-dereverb-v1-large-q8_0.gguf", "stem-fission-dereverb-v1-large-q4_0.gguf"});
+
     beat_model_path_ = models_dir_ / files.at("beat_tracker").at("path").get<std::string>();
 
     emit_init(1.00f, "Vulkan compute device ready: " + engine_->device_name(), true);
@@ -424,6 +502,14 @@ void StemPipeline::ensure_separator_kind(
     const std::atomic<bool>*         cancel_flag,
     PipelineDetailedProgressCallback cb) {
     SeparatorKind want = kind;
+    if (want == SeparatorKind::StemFissionSmall && fission_small_model_path_.empty()) {
+        if (!fission_large_model_path_.empty()) want = SeparatorKind::StemFissionLarge;
+        else want = !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::DeFormer12;
+    }
+    if (want == SeparatorKind::StemFissionLarge && fission_large_model_path_.empty()) {
+        if (!fission_small_model_path_.empty()) want = SeparatorKind::StemFissionSmall;
+        else want = !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::DeFormer12;
+    }
     if (want == SeparatorKind::RoFormerKaraoke && roformer_model_path_.empty()) {
         want = !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::DeFormer12;
     }
@@ -437,7 +523,29 @@ void StemPipeline::ensure_separator_kind(
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw PipelineCancelledException();
 
     separator_.reset();
-    if (want == SeparatorKind::RoFormerKaraoke) {
+    if (want == SeparatorKind::StemFissionSmall) {
+        if (cb) {
+            cb(PipelineProgressUpdate{0.03f, 0.3f, 0, "Loading Stem Fission v1-Small",
+                                      "Uploading quantized PupuM2D + SFC RoFormer weights to VRAM...", false});
+        }
+        separator_       = std::make_unique<StemFissionSeparator>(*engine_, fission_small_model_path_);
+        loaded_sep_kind_ = SeparatorKind::StemFissionSmall;
+        if (cb) {
+            cb(PipelineProgressUpdate{0.05f, 1.0f, 0, "Stem Fission v1-Small Ready",
+                                      "Loaded quantized Stem Fission v1-Small on " + engine_->device_name(), true});
+        }
+    } else if (want == SeparatorKind::StemFissionLarge) {
+        if (cb) {
+            cb(PipelineProgressUpdate{0.03f, 0.3f, 0, "Loading Stem Fission v1-Large",
+                                      "Uploading quantized 1B PupuM2D + 3-submodel RoFormer to VRAM...", false});
+        }
+        separator_       = std::make_unique<StemFissionSeparator>(*engine_, fission_large_model_path_);
+        loaded_sep_kind_ = SeparatorKind::StemFissionLarge;
+        if (cb) {
+            cb(PipelineProgressUpdate{0.05f, 1.0f, 0, "Stem Fission v1-Large Ready",
+                                      "Loaded quantized Stem Fission v1-Large on " + engine_->device_name(), true});
+        }
+    } else if (want == SeparatorKind::RoFormerKaraoke) {
         if (cb) {
             cb(PipelineProgressUpdate{0.03f, 0.3f, 0, "Loading Mel-Band RoFormer", "Uploading 60-band RoFormer weights to VRAM...", false});
         }
@@ -468,12 +576,13 @@ void StemPipeline::ensure_separator_kind(
 }
 
 std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backend(
-    const StereoBuffer&              audio,
-    const std::atomic<bool>*         cancel_flag,
-    int                              gpu_yield_ms,
-    float                            prog_lo,
-    float                            prog_hi,
-    PipelineDetailedProgressCallback detailed_cb) {
+    const StereoBuffer&                                    audio,
+    const std::atomic<bool>*                               cancel_flag,
+    int                                                    gpu_yield_ms,
+    float                                                  prog_lo,
+    float                                                  prog_hi,
+    PipelineDetailedProgressCallback                       detailed_cb,
+    const std::function<void(const LiveStemWindowEvent&)>& on_stem_window) {
     auto report = [&](float ov, float st, int sidx, const std::string& hdr, const std::string& det, bool log_ev = false) {
         if (detailed_cb) detailed_cb(PipelineProgressUpdate{ov, st, sidx, hdr, det, log_ev});
     };
@@ -495,6 +604,22 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
             const float c = std::clamp(f, 0.0f, 1.0f);
             report(prog_lo + span * (0.18f * c), c, 2, "Hybrid Pre-Pass (HTDemucs 6s Scan)", det, log_ev);
         };
+        const uint16_t user_mask_pre = (cfg_.stem_decode_mask & kStemMaskAll12)
+                                           ? static_cast<uint16_t>(cfg_.stem_decode_mask & kStemMaskAll12)
+                                           : kStemMaskDefault10;
+        if (on_stem_window) {
+            ht_ctl.on_stem_window = [&, user_mask_pre](const LiveStemWindowEvent& ev) {
+                LiveStemWindowEvent copy = ev;
+                copy.is_final_pass       = false;
+                if (copy.stem_mask != 0) {
+                    copy.stem_mask &= user_mask_pre;
+                    for (int k = 0; k < kNumStems; ++k) {
+                        if ((copy.stem_mask & (1u << k)) == 0) copy.window_stems[static_cast<size_t>(k)] = {};
+                    }
+                }
+                on_stem_window(copy);
+            };
+        }
         auto ht_stems = separator_->separate(audio, ht_ctl);
         const double ht_s = elapsed_sec(t_ht0);
 
@@ -583,6 +708,9 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
             const float c = std::clamp(f, 0.0f, 1.0f);
             report(prog_lo + span * (0.18f + 0.82f * c), c, 2, hdr, det, log_ev);
         };
+        if (on_stem_window) {
+            df_ctl.on_stem_window = on_stem_window;
+        }
         auto df_stems = separator_->separate(audio, df_ctl);
 
         for (int k = 0; k < 4; ++k) {
@@ -610,6 +738,13 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
             const float c = std::clamp(f, 0.0f, 1.0f);
             report(prog_lo + span * (0.55f * c), c, 2, hdr, det, log_ev);
         };
+        if (on_stem_window) {
+            rf_ctl.on_stem_window = [&](const LiveStemWindowEvent& ev) {
+                LiveStemWindowEvent copy = ev;
+                copy.is_final_pass       = false;
+                on_stem_window(copy);
+            };
+        }
         auto rf_stems = separator_->separate(audio, rf_ctl);
         const StereoBuffer& clean_inst = rf_stems[static_cast<size_t>(StemKind::Keys)];
 
@@ -627,6 +762,15 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
             const float c = std::clamp(f, 0.0f, 1.0f);
             report(prog_lo + span * (0.55f + 0.45f * c), c, 2, "RoFormer Hybrid Pass 2 (HTDemucs on Instrumental)", det, log_ev);
         };
+        if (on_stem_window) {
+            ht_ctl.on_stem_window = [&](const LiveStemWindowEvent& ev) {
+                LiveStemWindowEvent copy = ev;
+                // Keep RoFormer's already-streamed Vocals intact during Pass 2 instrumental separation
+                copy.stem_mask &= static_cast<uint16_t>(~(1u << static_cast<int>(StemKind::Vocals)));
+                copy.window_stems[static_cast<size_t>(StemKind::Vocals)] = {};
+                on_stem_window(copy);
+            };
+        }
         auto ht_stems = separator_->separate(clean_inst, ht_ctl);
 
         // Merge any residual vocal bleed HTDemucs saw in the instrumental back into Keys/Other,
@@ -643,6 +787,100 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
         return ht_stems;
     }
 
+    // Stem Fission Hybrid (6-stem SOTA):
+    // Pass 1 runs Stem Fission v1-Small (or v1-Large fallback) for SOTA Vocals, Drums, Bass & Other.
+    // Pass 2 runs HTDemucs 6s on Other ONLY to split out Piano, Electric Guitar & Keys/Synth losslessly!
+    if (cfg_.separator_kind == SeparatorKind::StemFissionHybrid &&
+        (!fission_small_model_path_.empty() || !fission_large_model_path_.empty()) &&
+        !fast_sep_model_path_.empty()) {
+        const SeparatorKind sf_kind = !fission_small_model_path_.empty()
+                                          ? SeparatorKind::StemFissionSmall
+                                          : SeparatorKind::StemFissionLarge;
+        ensure_separator_kind(sf_kind, cancel_flag, detailed_cb);
+        JobControl sf_ctl;
+        sf_ctl.cancel_flag        = cancel_flag;
+        sf_ctl.gpu_yield_ms       = gpu_yield_ms;
+        sf_ctl.separation_overlap = cfg_.separation_overlap;
+        sf_ctl.on_update          = [&](float f, const std::string& hdr, const std::string& det, bool log_ev) {
+            const float c = std::clamp(f, 0.0f, 1.0f);
+            report(prog_lo + span * (0.65f * c), c, 2, hdr, det, log_ev);
+        };
+        if (on_stem_window) {
+            sf_ctl.on_stem_window = [&](const LiveStemWindowEvent& ev) {
+                LiveStemWindowEvent copy = ev;
+                copy.is_final_pass       = false;
+                on_stem_window(copy);
+            };
+        }
+        auto sf_stems = separator_->separate(audio, sf_ctl);
+        const StereoBuffer& clean_other = sf_stems[static_cast<size_t>(StemKind::Keys)];
+
+        auto ht_load_cb = [&](const PipelineProgressUpdate& u) {
+            report(prog_lo + span * (0.65f + 0.02f * std::clamp(u.stage_progress, 0.0f, 1.0f)),
+                   u.stage_progress, 2, u.headline, u.detail, u.is_log_event);
+        };
+        ensure_separator_kind(SeparatorKind::HTDemucs6, cancel_flag, ht_load_cb);
+        JobControl ht_ctl;
+        ht_ctl.cancel_flag        = cancel_flag;
+        ht_ctl.gpu_yield_ms       = gpu_yield_ms;
+        ht_ctl.separation_overlap = cfg_.separation_overlap;
+        ht_ctl.on_update          = [&](float f, const std::string& hdr, const std::string& det, bool log_ev) {
+            (void)hdr;
+            const float c = std::clamp(f, 0.0f, 1.0f);
+            report(prog_lo + span * (0.65f + 0.35f * c), c, 2,
+                   "Stem Fission Hybrid Pass 2 (HTDemucs on Other -> Piano/Guitar/Keys)", det, log_ev);
+        };
+        if (on_stem_window) {
+            constexpr uint16_t kKeepFromHt =
+                (1u << static_cast<int>(StemKind::Piano))   |
+                (1u << static_cast<int>(StemKind::EGuitar)) |
+                (1u << static_cast<int>(StemKind::Keys));
+            ht_ctl.on_stem_window = [&, kKeepFromHt](const LiveStemWindowEvent& ev) {
+                LiveStemWindowEvent copy = ev;
+                copy.stem_mask &= kKeepFromHt;
+                for (int k = 0; k < kNumStems; ++k) {
+                    if ((copy.stem_mask & (1u << k)) == 0) copy.window_stems[static_cast<size_t>(k)] = {};
+                }
+                on_stem_window(copy);
+            };
+        }
+        auto ht_stems = separator_->separate(clean_other, ht_ctl);
+
+        // Losslessly fold any residual energy HTDemucs placed into Drums/Bass/Vocals back into Keys/Other,
+        // and replace Drums/Bass/Vocals with Stem Fission's SOTA outputs!
+        auto& keys_s = ht_stems[static_cast<size_t>(StemKind::Keys)];
+        if (!keys_s.empty()) {
+            for (StemKind res_k : {StemKind::Drums, StemKind::Bass, StemKind::Vocals}) {
+                const auto& res_b = ht_stems[static_cast<size_t>(res_k)];
+                if (res_b.num_frames() == keys_s.num_frames()) {
+                    for (size_t i = 0; i < keys_s.num_frames(); ++i) {
+                        keys_s.left[i]  += res_b.left[i];
+                        keys_s.right[i] += res_b.right[i];
+                    }
+                }
+            }
+        }
+        ht_stems[static_cast<size_t>(StemKind::Drums)]  = std::move(sf_stems[static_cast<size_t>(StemKind::Drums)]);
+        ht_stems[static_cast<size_t>(StemKind::Bass)]   = std::move(sf_stems[static_cast<size_t>(StemKind::Bass)]);
+        ht_stems[static_cast<size_t>(StemKind::Vocals)] = std::move(sf_stems[static_cast<size_t>(StemKind::Vocals)]);
+        return ht_stems;
+    }
+
+    if ((cfg_.separator_kind == SeparatorKind::StemFissionSmall && !fission_small_model_path_.empty()) ||
+        (cfg_.separator_kind == SeparatorKind::StemFissionLarge && !fission_large_model_path_.empty())) {
+        ensure_separator_kind(cfg_.separator_kind, cancel_flag, detailed_cb);
+        JobControl sf_ctl;
+        sf_ctl.cancel_flag        = cancel_flag;
+        sf_ctl.gpu_yield_ms       = gpu_yield_ms;
+        sf_ctl.separation_overlap = cfg_.separation_overlap;
+        sf_ctl.on_update          = [&](float f, const std::string& hdr, const std::string& det, bool log_ev) {
+            const float c = std::clamp(f, 0.0f, 1.0f);
+            report(prog_lo + span * c, c, 2, hdr, det, log_ev);
+        };
+        if (on_stem_window) sf_ctl.on_stem_window = on_stem_window;
+        return separator_->separate(audio, sf_ctl);
+    }
+
     if (cfg_.separator_kind == SeparatorKind::RoFormerKaraoke && !roformer_model_path_.empty()) {
         ensure_separator_kind(SeparatorKind::RoFormerKaraoke, cancel_flag, detailed_cb);
         JobControl rf_ctl;
@@ -653,6 +891,7 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
             const float c = std::clamp(f, 0.0f, 1.0f);
             report(prog_lo + span * c, c, 2, hdr, det, log_ev);
         };
+        if (on_stem_window) rf_ctl.on_stem_window = on_stem_window;
         return separator_->separate(audio, rf_ctl);
     }
 
@@ -670,6 +909,7 @@ std::array<StereoBuffer, kNumStems> StemPipeline::separate_with_configured_backe
         const float c = std::clamp(sep_frac, 0.0f, 1.0f);
         report(prog_lo + span * c, c, 2, hdr, det, log_ev);
     };
+    if (on_stem_window) sep_ctl.on_stem_window = on_stem_window;
     return separator_->separate(audio, sep_ctl);
 }
 
@@ -677,7 +917,8 @@ StemSession StemPipeline::analyze_audio_file(
     const std::filesystem::path&     input_audio_path,
     const std::atomic<bool>*         cancel_flag,
     int                              gpu_yield_ms,
-    PipelineDetailedProgressCallback detailed_cb) {
+    PipelineDetailedProgressCallback detailed_cb,
+    const PipelineLiveCallbacks*     live_cb) {
     auto check_cancel = [&]() {
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw PipelineCancelledException();
     };
@@ -693,6 +934,12 @@ StemSession StemPipeline::analyze_audio_file(
     const auto t_dec = std::chrono::steady_clock::now();
     StereoBuffer wav = load_audio_file(input_audio_path, 44100);
     const double dec_s = elapsed_sec(t_dec);
+    check_cancel();
+
+    // Stream decoded audio immediately to UI so the full timeline & waveform appear before GPU beat scan starts!
+    if (live_cb && live_cb->on_audio_decoded) {
+        live_cb->on_audio_decoded(wav, input_audio_path);
+    }
 
     ensure_beat_tracker(cancel_flag, detailed_cb);
     check_cancel();
@@ -705,6 +952,9 @@ StemSession StemPipeline::analyze_audio_file(
     beat_ctl.on_update    = [&](float f, const std::string& hdr, const std::string& det, bool log_ev) {
         report(0.35f + 0.60f * std::clamp(f, 0.0f, 1.0f), std::clamp(f, 0.0f, 1.0f), 3, hdr, det, log_ev);
     };
+    if (live_cb && live_cb->on_beat_chunk) {
+        beat_ctl.on_beat_chunk = live_cb->on_beat_chunk;
+    }
     BeatGrid bg = beat_tracker_->track(wav, cfg_.dynamic_tempo, beat_ctl);
     const double beat_s = elapsed_sec(t_beat);
     check_cancel();
@@ -744,7 +994,8 @@ void StemPipeline::separate_stems(
     StemSession&                     session,
     const std::atomic<bool>*         cancel_flag,
     int                              gpu_yield_ms,
-    PipelineDetailedProgressCallback detailed_cb) {
+    PipelineDetailedProgressCallback detailed_cb,
+    const PipelineLiveCallbacks*     live_cb) {
     auto check_cancel = [&]() {
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw PipelineCancelledException();
     };
@@ -768,17 +1019,191 @@ void StemPipeline::separate_stems(
     session.beat_grid            = slice_beat_grid(session.source_beat_grid, s0, s1, session.dynamic_tempo);
     session.duration_sec         = trimmed.duration_sec();
 
+    // Build optional live streaming hook that forwards stem windows immediately AND runs live chord
+    // recognition on a decoupled background thread so the Vulkan GPU NEVER stalls between chunks!
+    struct AsyncLiveHarmonyWorker {
+        std::mutex                         mu;
+        std::condition_variable            cv;
+        std::optional<LiveStemWindowEvent> pending;
+        bool                               stop = false;
+        std::thread                        thr;
+        HarmonicAnalysis                   live_harm;
+
+        void start(
+            const BeatGrid&                   bg,
+            bool                              dynamic_tempo,
+            double                            duration_sec,
+            const std::atomic<bool>*          cancel_flag,
+            std::function<void(const HarmonicAnalysis&)> on_harmony) {
+            thr = std::thread([this, bg, dynamic_tempo, duration_sec, cancel_flag, on_harmony = std::move(on_harmony)]() {
+                while (true) {
+                    LiveStemWindowEvent ev;
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait(lk, [&]() { return pending.has_value() || stop; });
+                        if (!pending.has_value()) break;
+                        ev = std::move(*pending);
+                        pending.reset();
+                    }
+                    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) break;
+                    try {
+                        const BeatGrid win_bg = slice_beat_grid(bg, ev.t_start_sec, ev.t_end_sec, dynamic_tempo);
+                        HarmonicAnalysis wh   = analyze_harmony_from_stems(ev.window_stems, {}, win_bg);
+                        if (wh.analyzed && !wh.chords.empty()) {
+                            auto& dst = live_harm.chords;
+                            dst.erase(std::remove_if(dst.begin(), dst.end(), [&](const ChordEvent& c) {
+                                const double mid = 0.5 * (c.start_sec + c.end_sec);
+                                return mid >= ev.t_start_sec && mid <= ev.t_end_sec;
+                            }), dst.end());
+                            for (auto c : wh.chords) {
+                                c.start_sec = std::clamp(c.start_sec + ev.t_start_sec, 0.0, duration_sec);
+                                c.end_sec   = std::clamp(c.end_sec + ev.t_start_sec, c.start_sec, duration_sec);
+                                if (c.end_sec > c.start_sec + 0.04) dst.push_back(std::move(c));
+                            }
+                            std::sort(dst.begin(), dst.end(), [](const ChordEvent& a, const ChordEvent& b) {
+                                return a.start_sec < b.start_sec;
+                            });
+                            std::vector<ChordEvent> merged;
+                            merged.reserve(dst.size());
+                            for (auto& c : dst) {
+                                if (!merged.empty()) {
+                                    auto& prev = merged.back();
+                                    if (c.start_sec < prev.end_sec) {
+                                        const double cut = 0.5 * (prev.end_sec + c.start_sec);
+                                        prev.end_sec     = std::max(prev.start_sec, cut);
+                                        c.start_sec      = prev.end_sec;
+                                    }
+                                    if (prev.root_pc == c.root_pc && prev.quality == c.quality &&
+                                        prev.bass_pc == c.bass_pc && std::abs(prev.end_sec - c.start_sec) < 0.08) {
+                                        prev.end_sec    = std::max(prev.end_sec, c.end_sec);
+                                        prev.confidence = std::max(prev.confidence, c.confidence);
+                                        continue;
+                                    }
+                                }
+                                if (c.end_sec > c.start_sec + 0.04) merged.push_back(std::move(c));
+                            }
+                            dst = std::move(merged);
+                            if (!live_harm.analyzed || wh.key.confidence > live_harm.key.confidence) {
+                                live_harm.key = wh.key;
+                            }
+                            live_harm.analyzed = true;
+                            on_harmony(live_harm);
+                        }
+                    } catch (...) {
+                    }
+                }
+            });
+        }
+
+        void enqueue(const LiveStemWindowEvent& ev) {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                pending = ev;
+            }
+            cv.notify_one();
+        }
+
+        void finish() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_one();
+            if (thr.joinable()) thr.join();
+        }
+
+        ~AsyncLiveHarmonyWorker() { finish(); }
+    };
+
+    AsyncLiveHarmonyWorker async_live_harm;
+    std::function<void(const LiveStemWindowEvent&)> live_win_cb;
+    if (live_cb && (live_cb->on_stem_window || live_cb->on_live_harmony)) {
+        constexpr uint16_t kHarmonicMask =
+            (1u << static_cast<int>(StemKind::Bass))     |
+            (1u << static_cast<int>(StemKind::Piano))    |
+            (1u << static_cast<int>(StemKind::AcGuitar)) |
+            (1u << static_cast<int>(StemKind::EGuitar))  |
+            (1u << static_cast<int>(StemKind::Wind))     |
+            (1u << static_cast<int>(StemKind::Keys))     |
+            (1u << static_cast<int>(StemKind::Sitar))    |
+            (1u << static_cast<int>(StemKind::Strings));
+        if (live_cb->on_live_harmony) {
+            async_live_harm.start(session.beat_grid, session.dynamic_tempo, session.duration_sec,
+                                  cancel_flag, live_cb->on_live_harmony);
+        }
+        live_win_cb = [&](const LiveStemWindowEvent& ev) {
+            if (live_cb->on_stem_window) {
+                live_cb->on_stem_window(ev);
+            }
+            if (live_cb->on_live_harmony && (ev.stem_mask & kHarmonicMask) != 0 && ev.t_end_sec > ev.t_start_sec + 0.25) {
+                async_live_harm.enqueue(ev);
+            }
+        };
+    }
+
     const auto t_sep = std::chrono::steady_clock::now();
     const float sep_hi = session.tempo_warp.enabled ? 0.85f : 0.98f;
-    session.stems_audio = separate_with_configured_backend(trimmed, cancel_flag, gpu_yield_ms, 0.06f, sep_hi, detailed_cb);
+    session.used_separator_kind = cfg_.separator_kind;
+    session.stems_audio = separate_with_configured_backend(trimmed, cancel_flag, gpu_yield_ms, 0.06f, sep_hi, detailed_cb, live_win_cb);
+    async_live_harm.finish();
     check_cancel();
 
     for (int s = 0; s < kNumStems; ++s) {
         session.stem_rms_db[static_cast<size_t>(s)] = compute_rms_db(session.stems_audio[static_cast<size_t>(s)]);
         session.stem_duck_regions[static_cast<size_t>(s)].clear();
-        session.pitch_edited_stems[static_cast<size_t>(s)] = {};
-        session.pitch_tracks[static_cast<size_t>(s)]       = {};
     }
+
+    // Record exact bitmask of extracted vs skipped stems so UI can show an "Extract" button on skipped tracks!
+    constexpr uint16_t kHtDemucs6Mask =
+        (1u << static_cast<int>(StemKind::Drums))   |
+        (1u << static_cast<int>(StemKind::Bass))    |
+        (1u << static_cast<int>(StemKind::Vocals))  |
+        (1u << static_cast<int>(StemKind::Piano))   |
+        (1u << static_cast<int>(StemKind::EGuitar)) |
+        (1u << static_cast<int>(StemKind::Keys));
+    constexpr uint16_t kRoFormer2Mask =
+        (1u << static_cast<int>(StemKind::Vocals)) |
+        (1u << static_cast<int>(StemKind::Keys));
+    constexpr uint16_t kStemFission4Mask =
+        (1u << static_cast<int>(StemKind::Drums))  |
+        (1u << static_cast<int>(StemKind::Bass))   |
+        (1u << static_cast<int>(StemKind::Vocals)) |
+        (1u << static_cast<int>(StemKind::Keys));
+    const uint16_t user_mask = (cfg_.stem_decode_mask & kStemMaskAll12)
+                                   ? static_cast<uint16_t>(cfg_.stem_decode_mask & kStemMaskAll12)
+                                   : kStemMaskDefault10;
+    uint16_t extracted_mask = 0;
+    if ((cfg_.separator_kind == SeparatorKind::StemFissionSmall && !fission_small_model_path_.empty()) ||
+        (cfg_.separator_kind == SeparatorKind::StemFissionLarge && !fission_large_model_path_.empty())) {
+        extracted_mask = kStemFission4Mask;
+    } else if (cfg_.separator_kind == SeparatorKind::StemFissionHybrid && !fast_sep_model_path_.empty()) {
+        extracted_mask = kHtDemucs6Mask;
+    } else if (cfg_.separator_kind == SeparatorKind::RoFormerKaraoke && !roformer_model_path_.empty()) {
+        extracted_mask = kRoFormer2Mask;
+    } else if (cfg_.separator_kind == SeparatorKind::HTDemucs6 ||
+               (cfg_.separator_kind == SeparatorKind::RoFormerHybrid && !fast_sep_model_path_.empty())) {
+        extracted_mask = kHtDemucs6Mask;
+    } else if (cfg_.separator_kind == SeparatorKind::Hybrid && !fast_sep_model_path_.empty() && !sep_model_path_.empty()) {
+        for (int s = 0; s < kNumStems; ++s) {
+            if ((user_mask & (1u << s)) == 0) continue;
+            if (s < 4 || session.stem_rms_db[static_cast<size_t>(s)] >= -58.0f) {
+                extracted_mask |= static_cast<uint16_t>(1u << s);
+            }
+        }
+    } else {
+        // DeFormer12: stems unchecked in mask or auto-pruned as silent remain extractable on demand
+        for (int s = 0; s < kNumStems; ++s) {
+            if ((user_mask & (1u << s)) == 0) continue;
+            if (!cfg_.auto_prune_silent_stems || session.stem_rms_db[static_cast<size_t>(s)] >= -58.0f) {
+                extracted_mask |= static_cast<uint16_t>(1u << s);
+            }
+        }
+    }
+    session.extracted_stem_mask       = extracted_mask;
+    session.vocals_pre_dereverb_audio = {};
+    session.vocals_dereverb_audio     = {};
+    session.vocals_reverb_audio       = {};
+    session.vocals_dereverbed         = false;
     session.harmony = {};
 
     const double sep_s = elapsed_sec(t_sep);
@@ -801,9 +1226,6 @@ void StemPipeline::separate_stems(
 
     report(0.96f, 0.5f, 4, "Analyzing Chords, Key & Sections", "Running beat-synced CQT harmony & structure analysis...", false);
     session.analyze_harmony_and_sections();
-    if (session.stem_rms_db[static_cast<size_t>(StemKind::Vocals)] > -48.0f) {
-        session.analyze_pitch_for_stem(StemKind::Vocals);
-    }
 
     session.workflow_stage = WorkflowStage::Studio;
     char done_msg[192];
@@ -812,6 +1234,294 @@ void StemPipeline::separate_stems(
                   session.harmony.analyzed ? session.harmony.key.label().c_str() : "N/A",
                   session.harmony.chords.size(), session.harmony.sections.size());
     report(1.0f, 1.0f, 5, "Studio Ready", done_msg, true);
+}
+
+SeparatorKind StemPipeline::resolve_single_stem_backend(SeparatorKind preferred_kind, StemKind target_stem) const {
+    const uint16_t target_bit = static_cast<uint16_t>(1u << static_cast<int>(target_stem));
+    constexpr uint16_t kHtDemucs6Mask =
+        (1u << static_cast<int>(StemKind::Drums))   |
+        (1u << static_cast<int>(StemKind::Bass))    |
+        (1u << static_cast<int>(StemKind::Vocals))  |
+        (1u << static_cast<int>(StemKind::Piano))   |
+        (1u << static_cast<int>(StemKind::EGuitar)) |
+        (1u << static_cast<int>(StemKind::Keys));
+    constexpr uint16_t kHtDirect4Mask =
+        (1u << static_cast<int>(StemKind::Drums))  |
+        (1u << static_cast<int>(StemKind::Bass))   |
+        (1u << static_cast<int>(StemKind::Vocals)) |
+        (1u << static_cast<int>(StemKind::Piano));
+    constexpr uint16_t kRoFormer2Mask =
+        (1u << static_cast<int>(StemKind::Vocals)) |
+        (1u << static_cast<int>(StemKind::Keys));
+    constexpr uint16_t kStemFission4Mask =
+        (1u << static_cast<int>(StemKind::Drums))  |
+        (1u << static_cast<int>(StemKind::Bass))   |
+        (1u << static_cast<int>(StemKind::Vocals)) |
+        (1u << static_cast<int>(StemKind::Keys));
+    constexpr uint16_t kStemFissionCore3Mask =
+        (1u << static_cast<int>(StemKind::Drums))  |
+        (1u << static_cast<int>(StemKind::Bass))   |
+        (1u << static_cast<int>(StemKind::Vocals));
+
+    if (preferred_kind == SeparatorKind::StemFissionSmall) {
+        if ((target_bit & kStemFission4Mask) && !fission_small_model_path_.empty()) return SeparatorKind::StemFissionSmall;
+        if ((target_bit & kHtDemucs6Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return !fission_small_model_path_.empty() ? SeparatorKind::StemFissionSmall : SeparatorKind::HTDemucs6;
+    }
+    if (preferred_kind == SeparatorKind::StemFissionLarge) {
+        if ((target_bit & kStemFission4Mask) && !fission_large_model_path_.empty()) return SeparatorKind::StemFissionLarge;
+        if ((target_bit & kHtDemucs6Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return !fission_large_model_path_.empty() ? SeparatorKind::StemFissionLarge : SeparatorKind::HTDemucs6;
+    }
+    if (preferred_kind == SeparatorKind::StemFissionHybrid) {
+        if (target_bit & kStemFissionCore3Mask) {
+            if (!fission_small_model_path_.empty()) return SeparatorKind::StemFissionSmall;
+            if (!fission_large_model_path_.empty()) return SeparatorKind::StemFissionLarge;
+        }
+        if ((target_bit & kHtDemucs6Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return SeparatorKind::HTDemucs6;
+    }
+    if (preferred_kind == SeparatorKind::DeFormer12) {
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::RoFormerKaraoke;
+    }
+    if (preferred_kind == SeparatorKind::Hybrid) {
+        if ((target_bit & kHtDirect4Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return SeparatorKind::HTDemucs6;
+    }
+    if (preferred_kind == SeparatorKind::RoFormerKaraoke) {
+        if ((target_bit & kRoFormer2Mask) && !roformer_model_path_.empty()) return SeparatorKind::RoFormerKaraoke;
+        if ((target_bit & kHtDemucs6Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return SeparatorKind::RoFormerKaraoke;
+    }
+    if (preferred_kind == SeparatorKind::RoFormerHybrid) {
+        if (target_stem == StemKind::Vocals && !roformer_model_path_.empty()) return SeparatorKind::RoFormerKaraoke;
+        if ((target_bit & kHtDemucs6Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+        if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+        return SeparatorKind::HTDemucs6;
+    }
+    // HTDemucs6
+    if ((target_bit & kHtDemucs6Mask) && !fast_sep_model_path_.empty()) return SeparatorKind::HTDemucs6;
+    if (!sep_model_path_.empty()) return SeparatorKind::DeFormer12;
+    return SeparatorKind::HTDemucs6;
+}
+
+void StemPipeline::extract_single_stem(
+    StemSession&                     session,
+    StemKind                         target_stem,
+    const std::atomic<bool>*         cancel_flag,
+    int                              gpu_yield_ms,
+    PipelineDetailedProgressCallback detailed_cb,
+    const PipelineLiveCallbacks*     live_cb) {
+    auto check_cancel = [&]() {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw PipelineCancelledException();
+    };
+    auto report = [&](float ov, float st, int sidx, const std::string& hdr, const std::string& det, bool log_ev = false) {
+        if (detailed_cb) detailed_cb(PipelineProgressUpdate{ov, st, sidx, hdr, det, log_ev});
+    };
+
+    check_cancel();
+    StereoBuffer trimmed = session.trimmed_source_audio;
+    if (trimmed.empty()) {
+        if (session.source_audio.empty()) {
+            throw std::runtime_error("Cannot extract stem: no source audio loaded.");
+        }
+        const double src_dur = session.source_audio.duration_sec();
+        const double s0      = std::clamp(session.song_start_sec, 0.0, std::max(0.0, src_dur - 0.1));
+        const double s1      = std::clamp(session.song_end_sec > s0 + 0.1 ? session.song_end_sec : src_dur, s0 + 0.1, src_dur);
+        trimmed = slice_stereo_buffer(session.source_audio, s0, s1);
+    }
+
+    const size_t idx          = static_cast<size_t>(target_stem);
+    const char*  stem_name    = kStemRouting[idx].display_name;
+    const auto   backend_kind = resolve_single_stem_backend(session.used_separator_kind, target_stem);
+    const auto   t0           = std::chrono::steady_clock::now();
+
+    if (backend_kind == SeparatorKind::DeFormer12 && sep_model_path_.empty()) {
+        throw std::runtime_error(std::string("DeFormer-S model (deformer-s-f16.gguf) is required to extract ") + stem_name + ".");
+    }
+
+    auto load_cb = [&](const PipelineProgressUpdate& u) {
+        report(0.02f + 0.06f * std::clamp(u.stage_progress, 0.0f, 1.0f),
+               u.stage_progress, 2, u.headline, u.detail, u.is_log_event);
+    };
+    ensure_separator_kind(backend_kind, cancel_flag, load_cb);
+    check_cancel();
+
+    const float sep_lo = 0.08f;
+    const float sep_hi = session.tempo_warp.enabled ? 0.86f : 0.98f;
+    const float span   = sep_hi - sep_lo;
+
+    JobControl ctl;
+    ctl.cancel_flag             = cancel_flag;
+    ctl.gpu_yield_ms            = gpu_yield_ms;
+    ctl.separation_overlap      = cfg_.separation_overlap;
+    ctl.stem_decode_mask        = static_cast<uint16_t>(1u << static_cast<int>(target_stem));
+    ctl.auto_prune_silent_stems = false; // User explicitly requested this exact stem!
+    ctl.on_update               = [&](float f, const std::string& hdr, const std::string& det, bool log_ev) {
+        (void)hdr;
+        const float c = std::clamp(f, 0.0f, 1.0f);
+        report(sep_lo + span * c, c, 2,
+               std::string("Extracting ") + stem_name + " (" + separator_kind_display_name(backend_kind) + ")",
+               det, log_ev);
+    };
+    if (live_cb && live_cb->on_stem_window) {
+        const uint16_t tbit = static_cast<uint16_t>(1u << static_cast<int>(target_stem));
+        ctl.on_stem_window = [&, tbit, idx](const LiveStemWindowEvent& ev) {
+            LiveStemWindowEvent filtered;
+            filtered.t_start_sec      = ev.t_start_sec;
+            filtered.t_end_sec        = ev.t_end_sec;
+            filtered.active_start_sec = ev.active_start_sec;
+            filtered.active_end_sec   = ev.active_end_sec;
+            filtered.sample_rate      = ev.sample_rate;
+            filtered.start_frame      = ev.start_frame;
+            filtered.total_frames     = ev.total_frames;
+            filtered.stem_mask        = static_cast<uint16_t>(ev.stem_mask & tbit);
+            filtered.is_final_pass    = true;
+            if (filtered.stem_mask != 0) {
+                filtered.window_stems[idx] = ev.window_stems[idx];
+            }
+            live_cb->on_stem_window(filtered);
+        };
+    }
+
+    // Run separation and keep ONLY `target_stem`, dropping all other stems immediately!
+    auto all_out          = separator_->separate(trimmed, ctl);
+    check_cancel();
+    StereoBuffer extracted = std::move(all_out[idx]);
+    all_out                = {}; // Drop all other stems immediately
+
+    if (extracted.empty()) {
+        extracted.sample_rate = trimmed.sample_rate;
+        extracted.left.assign(trimmed.num_frames(), 0.0f);
+        extracted.right.assign(trimmed.num_frames(), 0.0f);
+    }
+
+    session.stems_audio[idx]        = std::move(extracted);
+    session.stem_rms_db[idx]        = compute_rms_db(session.stems_audio[idx]);
+    session.extracted_stem_mask    |= static_cast<uint16_t>(1u << static_cast<int>(target_stem));
+
+    if (session.tempo_warp.enabled && !session.warp_map.empty()) {
+        report(0.88f, 0.2f, 4, std::string("Warping ") + stem_name, "Aligning extracted stem to tempo warp grid...", false);
+        session.warped_stems_audio[idx] = warp_stereo_buffer(session.stems_audio[idx], session.warp_map, cancel_flag);
+    } else if (!session.warped_stems_audio[idx].empty()) {
+        session.warped_stems_audio[idx] = {};
+    }
+
+    const double dt = elapsed_sec(t0);
+    char done_msg[192];
+    if (session.stem_rms_db[idx] < -60.0f) {
+        std::snprintf(done_msg, sizeof(done_msg), "Extracted %s in %.2fs (%s) — silent (-inf dB)",
+                      stem_name, dt, separator_kind_display_name(backend_kind));
+    } else {
+        std::snprintf(done_msg, sizeof(done_msg), "Extracted %s in %.2fs (%s, %.1f dB)",
+                      stem_name, dt, separator_kind_display_name(backend_kind), session.stem_rms_db[idx]);
+    }
+    report(1.0f, 1.0f, 5, std::string(stem_name) + " Ready", done_msg, true);
+}
+
+void StemPipeline::dereverb_session_vocals(
+    StemSession&                     session,
+    const std::atomic<bool>*         cancel_flag,
+    int                              gpu_yield_ms,
+    PipelineDetailedProgressCallback detailed_cb,
+    const PipelineLiveCallbacks*     live_cb) {
+    auto check_cancel = [&]() {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw PipelineCancelledException();
+    };
+    auto report = [&](float ov, float st, int sidx, const std::string& hdr, const std::string& det, bool log_ev = false) {
+        if (detailed_cb) detailed_cb(PipelineProgressUpdate{ov, st, sidx, hdr, det, log_ev});
+    };
+
+    check_cancel();
+    if (fission_dereverb_model_path_.empty() || !std::filesystem::is_regular_file(fission_dereverb_model_path_)) {
+        throw std::runtime_error(
+            "Stem Fission De-Reverb model (stem-fission-dereverb-v1-large-q8_0.gguf) is not installed. "
+            "Run download_models.py --models fission_dereverb to install it.");
+    }
+
+    constexpr size_t kVocIdx = static_cast<size_t>(StemKind::Vocals);
+    const StereoBuffer wet_vocals = !session.vocals_pre_dereverb_audio.empty()
+                                        ? session.vocals_pre_dereverb_audio
+                                        : session.stems_audio[kVocIdx];
+    if (wet_vocals.empty()) {
+        throw std::runtime_error("Cannot de-reverb vocals: no separated Vocals stem present.");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    report(0.03f, 0.2f, 0, "Loading Stem Fission De-Reverb",
+           "Releasing cached models and uploading dereverb-v1-Large (Q8_0) to VRAM...", false);
+    unload_models();
+    check_cancel();
+
+    StemFissionSeparator derev(*engine_, fission_dereverb_model_path_);
+    check_cancel();
+    report(0.08f, 1.0f, 0, "Stem Fission De-Reverb Ready",
+           "Loaded quantized dereverb-v1-Large on " + engine_->device_name(), true);
+
+    const float run_hi = session.tempo_warp.enabled ? 0.88f : 0.96f;
+    JobControl ctl;
+    ctl.cancel_flag        = cancel_flag;
+    ctl.gpu_yield_ms       = gpu_yield_ms;
+    ctl.separation_overlap = cfg_.separation_overlap;
+    ctl.on_update          = [&](float f, const std::string& hdr, const std::string& det, bool log_ev) {
+        const float c = std::clamp(f, 0.0f, 1.0f);
+        report(0.08f + (run_hi - 0.08f) * c, c, 2, hdr, det, log_ev);
+    };
+    if (live_cb && live_cb->on_stem_window) {
+        constexpr uint16_t kVocBit = static_cast<uint16_t>(1u << static_cast<int>(StemKind::Vocals));
+        ctl.on_stem_window = [&, kVocBit](const LiveStemWindowEvent& ev) {
+            LiveStemWindowEvent filtered;
+            filtered.t_start_sec      = ev.t_start_sec;
+            filtered.t_end_sec        = ev.t_end_sec;
+            filtered.active_start_sec = ev.active_start_sec;
+            filtered.active_end_sec   = ev.active_end_sec;
+            filtered.sample_rate      = ev.sample_rate;
+            filtered.start_frame      = ev.start_frame;
+            filtered.total_frames     = ev.total_frames;
+            filtered.stem_mask        = static_cast<uint16_t>(ev.stem_mask & kVocBit);
+            filtered.is_final_pass    = true;
+            if (filtered.stem_mask != 0) {
+                filtered.window_stems[kVocIdx] = ev.window_stems[kVocIdx];
+            }
+            live_cb->on_stem_window(filtered);
+        };
+    }
+
+    auto [dry_vocals, reverb_tail] = derev.dereverb_vocals(wet_vocals, ctl);
+    check_cancel();
+
+    session.vocals_pre_dereverb_audio = wet_vocals;
+    session.vocals_dereverb_audio     = std::move(dry_vocals);
+    session.vocals_reverb_audio       = std::move(reverb_tail);
+    session.vocals_dereverbed         = true;
+    session.stems_audio[kVocIdx]      = session.vocals_dereverb_audio;
+    session.stem_rms_db[kVocIdx]      = compute_rms_db(session.stems_audio[kVocIdx]);
+
+    if (session.tempo_warp.enabled && !session.warp_map.empty()) {
+        report(0.90f, 0.3f, 4, "Warping Dry Vocals", "Aligning de-reverbed vocals to tempo warp grid...", false);
+        session.warped_stems_audio[kVocIdx] = warp_stereo_buffer(session.stems_audio[kVocIdx], session.warp_map, cancel_flag);
+    } else if (!session.warped_stems_audio[kVocIdx].empty()) {
+        session.warped_stems_audio[kVocIdx] = {};
+    }
+
+    const double dt = elapsed_sec(t0);
+    session.timings_sec["dereverb_vocals"] = dt;
+    char done_msg[192];
+    std::snprintf(done_msg, sizeof(done_msg),
+                  "De-reverbed vocals in %.2fs (Dry %.1f dB | Reverb %.1f dB — toggle Dry/Orig anytime)",
+                  dt, session.stem_rms_db[kVocIdx], compute_rms_db(session.vocals_reverb_audio));
+    report(1.0f, 1.0f, 5, "Dry Vocals Ready", done_msg, true);
+}
+
+void StemPipeline::unload_models() {
+    separator_.reset();
+    beat_tracker_.reset();
 }
 
 StemSession StemPipeline::run_buffer(

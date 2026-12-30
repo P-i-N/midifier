@@ -7,6 +7,10 @@
 #include <array>
 #include <cmath>
 #include <complex>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 
 namespace stem {
 
@@ -36,7 +40,11 @@ std::vector<float> decimate_2x(const std::vector<float>& x) {
     const size_t n_in  = x.size();
     const size_t n_out = (n_in + 1) / 2;
     std::vector<float> out(n_out, 0.0f);
-    for (size_t i = 0; i < n_out; ++i) {
+    const size_t i_mid_lo = std::min(n_out, static_cast<size_t>((kHalf + 1) / 2));
+    const size_t i_mid_hi = (n_in > static_cast<size_t>(kHalf))
+                                ? std::min(n_out, (n_in - static_cast<size_t>(kHalf) + 1) / 2)
+                                : i_mid_lo;
+    auto eval_edge = [&](size_t i) {
         const ptrdiff_t c = static_cast<ptrdiff_t>(i * 2);
         float acc = 0.0f;
         for (int tap = -kHalf; tap <= kHalf; ++tap) {
@@ -46,7 +54,20 @@ std::vector<float> decimate_2x(const std::vector<float>& x) {
             }
         }
         out[i] = acc;
+    };
+    for (size_t i = 0; i < i_mid_lo; ++i) eval_edge(i);
+    // Branchless interior loop (auto-vectorizes cleanly!)
+    const float* xp = x.data();
+    const float* kp = kKernel.data();
+    for (size_t i = i_mid_lo; i < i_mid_hi; ++i) {
+        const float* base = xp + i * 2 - kHalf;
+        float acc = 0.0f;
+        for (int tap = 0; tap <= 2 * kHalf; ++tap) {
+            acc += base[tap] * kp[tap];
+        }
+        out[i] = acc;
     }
+    for (size_t i = i_mid_hi; i < n_out; ++i) eval_edge(i);
     return out;
 }
 
@@ -120,6 +141,36 @@ std::vector<SparseKernelRow> build_octave_kernels(
     return rows;
 }
 
+// Cached sparse octave kernels so repeated CQT calls never recompute 36x 4096-pt complex FFTs!
+std::shared_ptr<const std::vector<SparseKernelRow>> get_cached_octave_kernels(
+    int    sr,
+    int    n_fft,
+    int    bins_per_octave,
+    double f_oct_min) {
+    const uint64_t f_mhz = static_cast<uint64_t>(std::llround(f_oct_min * 1000.0));
+    uint64_t key = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) { key ^= v; key *= 1099511628211ULL; };
+    mix(static_cast<uint64_t>(sr));
+    mix(static_cast<uint64_t>(n_fft));
+    mix(static_cast<uint64_t>(bins_per_octave));
+    mix(f_mhz);
+
+    static std::mutex cache_mu;
+    static std::unordered_map<uint64_t, std::shared_ptr<const std::vector<SparseKernelRow>>> cache;
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+    }
+    auto built = std::make_shared<std::vector<SparseKernelRow>>(
+        build_octave_kernels(sr, n_fft, bins_per_octave, f_oct_min));
+    {
+        std::lock_guard<std::mutex> lk(cache_mu);
+        cache[key] = built;
+    }
+    return built;
+}
+
 } // namespace
 
 CqtResult compute_cqt(
@@ -154,51 +205,77 @@ CqtResult compute_cqt(
     int n_fft = 1024;
     while (n_fft < min_nk && n_fft < 8192) n_fft *= 2;
 
-    // Build ONE set of sparse spectral kernels for the top octave — reused across all decimated octaves!
-    const auto kernels = build_octave_kernels(out.sample_rate, n_fft, out.bins_per_octave, f_top);
-    const int n_spec   = n_fft / 2 + 1;
-
-    const pocketfft::shape_t  shape_r{static_cast<size_t>(n_fft)};
-    const pocketfft::stride_t stride_f{sizeof(float)};
-    const pocketfft::stride_t stride_c{sizeof(std::complex<float>)};
-    const pocketfft::shape_t  axes{0};
-
-    std::vector<float> frame_td(static_cast<size_t>(n_fft));
-    std::vector<std::complex<float>> frame_fd(static_cast<size_t>(n_spec));
+    // Cached sparse spectral kernels for the top octave — reused across all decimated octaves & calls!
+    const auto kernels_sp = get_cached_octave_kernels(out.sample_rate, n_fft, out.bins_per_octave, f_top);
+    const auto& kernels   = *kernels_sp;
+    const int n_spec      = n_fft / 2 + 1;
 
     std::vector<float> sig = mono_audio;
     double cur_hop         = static_cast<double>(out.hop_samples);
 
+    constexpr int kBatch = 32; // Batched 2D r2c: 1 PocketFFT plan lock per 32 frames + SIMD multi-frame vectorization!
+    const int n_batches  = (n_frames + kBatch - 1) / kBatch;
+
     for (int oct = out.n_octaves - 1; oct >= 0; --oct) {
         const size_t sig_n   = sig.size();
+        const float* sig_ptr = sig.data();
         const int    bin_off = oct * out.bins_per_octave;
-        // Scale factor compensates energy normalization across octaves
         const float oct_gain = std::sqrt(static_cast<float>(1 << (out.n_octaves - 1 - oct))) * 0.5f;
 
-        for (int t = 0; t < n_frames; ++t) {
-            const ptrdiff_t center = static_cast<ptrdiff_t>(std::llround(static_cast<double>(t) * cur_hop));
-            const ptrdiff_t start  = center - (n_fft / 2);
+#ifdef _OPENMP
+#pragma omp parallel if (n_frames >= 64)
+#endif
+        {
+            std::vector<float>               td_batch(static_cast<size_t>(kBatch) * static_cast<size_t>(n_fft));
+            std::vector<std::complex<float>> fd_batch(static_cast<size_t>(kBatch) * static_cast<size_t>(n_spec));
+            const pocketfft::stride_t stride_in{static_cast<ptrdiff_t>(n_fft * sizeof(float)), sizeof(float)};
+            const pocketfft::stride_t stride_out{static_cast<ptrdiff_t>(n_spec * sizeof(std::complex<float>)), sizeof(std::complex<float>)};
+            const pocketfft::shape_t  axes{1};
 
-            for (int n = 0; n < n_fft; ++n) {
-                const ptrdiff_t idx = start + n;
-                frame_td[static_cast<size_t>(n)] =
-                    (idx >= 0 && static_cast<size_t>(idx) < sig_n) ? sig[static_cast<size_t>(idx)] : 0.0f;
-            }
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int bi = 0; bi < n_batches; ++bi) {
+                const int t0  = bi * kBatch;
+                const int blk = std::min(kBatch, n_frames - t0);
 
-            pocketfft::r2c(shape_r, stride_f, stride_c, axes, pocketfft::FORWARD, frame_td.data(), frame_fd.data(), 1.0f);
+                for (int i = 0; i < blk; ++i) {
+                    const int t = t0 + i;
+                    const ptrdiff_t center = static_cast<ptrdiff_t>(std::llround(static_cast<double>(t) * cur_hop));
+                    const ptrdiff_t start  = center - (n_fft / 2);
+                    float* dst_td          = td_batch.data() + static_cast<size_t>(i) * static_cast<size_t>(n_fft);
 
-            float* dst_row = out.mag.data() + static_cast<size_t>(t * out.n_bins + bin_off);
-            for (int b = 0; b < out.bins_per_octave; ++b) {
-                const auto& row = kernels[static_cast<size_t>(b)];
-                float acc_re = 0.0f, acc_im = 0.0f;
-                const int wlen = static_cast<int>(row.weights.size());
-                for (int k = 0; k < wlen; ++k) {
-                    const auto& x = frame_fd[static_cast<size_t>(row.bin_start + k)];
-                    const auto& w = row.weights[static_cast<size_t>(k)];
-                    acc_re += x.real() * w.real() - x.imag() * w.imag();
-                    acc_im += x.real() * w.imag() + x.imag() * w.real();
+                    if (start >= 0 && static_cast<size_t>(start + n_fft) <= sig_n) {
+                        std::copy_n(sig_ptr + start, n_fft, dst_td);
+                    } else {
+                        for (int n = 0; n < n_fft; ++n) {
+                            const ptrdiff_t idx = start + n;
+                            dst_td[n] = (idx >= 0 && static_cast<size_t>(idx) < sig_n) ? sig_ptr[idx] : 0.0f;
+                        }
+                    }
                 }
-                dst_row[b] = std::hypot(acc_re, acc_im) * oct_gain;
+
+                const pocketfft::shape_t shape_2d{static_cast<size_t>(blk), static_cast<size_t>(n_fft)};
+                pocketfft::r2c(shape_2d, stride_in, stride_out, axes, pocketfft::FORWARD,
+                               td_batch.data(), fd_batch.data(), 1.0f, /*nthreads=*/1);
+
+                for (int i = 0; i < blk; ++i) {
+                    const int t = t0 + i;
+                    const std::complex<float>* fd_row = fd_batch.data() + static_cast<size_t>(i) * static_cast<size_t>(n_spec);
+                    float* dst_row = out.mag.data() + static_cast<size_t>(t * out.n_bins + bin_off);
+                    for (int b = 0; b < out.bins_per_octave; ++b) {
+                        const auto& row = kernels[static_cast<size_t>(b)];
+                        const std::complex<float>* xp = fd_row + row.bin_start;
+                        const std::complex<float>* wp = row.weights.data();
+                        const int wlen = static_cast<int>(row.weights.size());
+                        float acc_re = 0.0f, acc_im = 0.0f;
+                        for (int k = 0; k < wlen; ++k) {
+                            acc_re += xp[k].real() * wp[k].real() - xp[k].imag() * wp[k].imag();
+                            acc_im += xp[k].real() * wp[k].imag() + xp[k].imag() * wp[k].real();
+                        }
+                        dst_row[b] = std::sqrt(acc_re * acc_re + acc_im * acc_im) * oct_gain;
+                    }
+                }
             }
         }
 
@@ -259,28 +336,74 @@ std::vector<float> compute_cqt_chroma(
     oct_hi = std::clamp(oct_hi, oct_lo, cqt.n_octaves - 1);
 
     std::vector<float> chroma(static_cast<size_t>(cqt.n_frames * 12), 0.0f);
+    const int n_semi_total = cqt.n_octaves * 12;
+    std::vector<double> semi_e(static_cast<size_t>(n_semi_total), 0.0);
+    std::vector<double> clean_e(static_cast<size_t>(n_semi_total), 0.0);
+
     for (int t = 0; t < cqt.n_frames; ++t) {
         const float* row = cqt.mag.data() + static_cast<size_t>(t * cqt.n_bins);
-        std::array<double, 12> acc{};
+        std::fill(semi_e.begin(), semi_e.end(), 0.0);
 
-        for (int oct = oct_lo; oct <= oct_hi; ++oct) {
-            for (int pc = 0; pc < 12; ++pc) {
-                const int center_b = oct * cqt.bins_per_octave + pc * sub + tuning_shift_bins;
-                // Take peak energy across the semitone's sub-bins (center ± floor(sub/2))
+        // 1. Center-focused & local-peak semitone extraction (prevents loud notes from bleeding
+        //    through the Hann mainlobe into +/-1 adjacent semitones, e.g. A -> G# or F# -> F/G!)
+        for (int s = 0; s < n_semi_total; ++s) {
+            const int cb = std::clamp(s * sub + tuning_shift_bins, 0, cqt.n_bins - 1);
+            double e = static_cast<double>(row[cb]);
+            if (sub >= 3) {
                 const int half = sub / 2;
-                double e = 0.0;
                 for (int d = -half; d <= half; ++d) {
-                    const int bi = std::clamp(center_b + d, 0, cqt.n_bins - 1);
-                    e = std::max(e, static_cast<double>(row[bi]));
+                    if (d == 0) continue;
+                    const int bi = cb + d;
+                    if (bi > 0 && bi < cqt.n_bins - 1) {
+                        const float v = row[bi];
+                        // Only adopt an off-center sub-bin if it is a genuine local spectral peak,
+                        // NOT a monotonically rising shoulder belonging to an adjacent semitone!
+                        if (v >= row[bi - 1] && v >= row[bi + 1]) {
+                            e = std::max(e, static_cast<double>(v));
+                        }
+                    }
                 }
-                if (suppress_2nd_harm && oct > oct_lo) {
-                    // Attenuate octave-above 2nd harmonic if the fundamental 1 octave below is strong
-                    const int fund_b = std::clamp(center_b - cqt.bins_per_octave, 0, cqt.n_bins - 1);
-                    e = std::max(0.0, e - 0.45 * static_cast<double>(row[fund_b]));
-                }
-                const int abs_pc = ((cqt.min_midi + pc) % 12 + 12) % 12;
-                acc[static_cast<size_t>(abs_pc)] += std::log1p(12.0 * e);
             }
+            semi_e[static_cast<size_t>(s)] = e;
+        }
+
+        // 2. Suppress spectral leakage shoulders on non-peak semitones sitting next to a much louder note
+        std::copy(semi_e.begin(), semi_e.end(), clean_e.begin());
+        for (int s = 0; s < n_semi_total; ++s) {
+            const double cur = semi_e[static_cast<size_t>(s)];
+            const double lo  = (s > 0) ? semi_e[static_cast<size_t>(s - 1)] : 0.0;
+            const double hi  = (s + 1 < n_semi_total) ? semi_e[static_cast<size_t>(s + 1)] : 0.0;
+            const double nbr = std::max(lo, hi);
+            if (cur < nbr) {
+                const int cb = std::clamp(s * sub + tuning_shift_bins, 1, cqt.n_bins - 2);
+                const bool is_local_pk = (row[cb] >= row[cb - 1] && row[cb] >= row[cb + 1]);
+                if (!is_local_pk) {
+                    // Pure window mainlobe slope from adjacent semitone -> strongly attenuate!
+                    clean_e[static_cast<size_t>(s)] = std::max(0.0, cur - 0.30 * nbr) * 0.45;
+                } else if (nbr > 2.4 * cur) {
+                    clean_e[static_cast<size_t>(s)] = cur * 0.72;
+                }
+            }
+        }
+
+        // 3. Harmonic overtone deconvolution (2nd, 3rd=+19st fifth, 5th=+28st major-3rd!)
+        //    Prevents power-chord / distorted guitar overtones from faking major 3rds (Bm -> B7) or 2nds (F#m -> F#sus2).
+        std::array<double, 12> acc{};
+        const int s_lo = oct_lo * 12;
+        const int s_hi = std::min(n_semi_total - 1, (oct_hi + 1) * 12 - 1);
+        for (int s = s_lo; s <= s_hi; ++s) {
+            double e = clean_e[static_cast<size_t>(s)];
+            if (suppress_2nd_harm) {
+                if (s >= 12) e = std::max(0.0, e - 0.50 * clean_e[static_cast<size_t>(s - 12)]);
+                if (s >= 19) e = std::max(0.0, e - 0.30 * clean_e[static_cast<size_t>(s - 19)]);
+            } else {
+                // Gentle overtone subtraction for mid/upper octaves while preserving genuine chord tones
+                if (s >= 19) e = std::max(0.0, e - 0.20 * clean_e[static_cast<size_t>(s - 19)]);
+                if (s >= 28) e = std::max(0.0, e - 0.16 * clean_e[static_cast<size_t>(s - 28)]);
+            }
+            const int abs_pc = ((cqt.min_midi + s) % 12 + 12) % 12;
+            // Balanced log compression (5.0 instead of 12.0 so quiet overtones/noise don't rival fundamentals)
+            acc[static_cast<size_t>(abs_pc)] += std::log1p(5.0 * e);
         }
 
         double norm_sq = 0.0;

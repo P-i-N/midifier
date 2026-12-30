@@ -1,4 +1,6 @@
 #include "core/audio_io.hpp"
+#include "core/harmony.hpp"
+#include "core/model_setup.hpp"
 #include "core/pipeline.hpp"
 #include "core/project.hpp"
 
@@ -10,24 +12,27 @@
 #include <iomanip>
 #include <iostream>
 #include <string>
-#include <vector>
 
 namespace {
 
 void print_usage(const char* argv0) {
     std::cout
-        << "Stem — Native Vulkan Stem Decomposer, Karaoke, Tempo-Warp & Pitch Studio CLI\n"
+        << "Stem — Native Vulkan Stem Splitter, Tempo-Warp & Chord Analysis CLI\n"
         << "Usage:\n"
         << "  " << argv0 << " <input_audio> [options]\n\n"
         << "Options:\n"
-        << "  -o, --out <file>          Export studio/karaoke mixdown (.wav or .flac)\n"
+        << "  -o, --out <file>          Export studio/karaoke mixdown (.wav, .mp3, or .flac)\n"
         << "  --preset <name>           Mixdown preset: karaoke|acapella|no-guitar|no-drums|no-bass|no-piano|mix (default: karaoke)\n"
-        << "  --format <fmt>            Audio format: wav16|wav24|wav32f|flac16|flac24 (default: wav24)\n"
+        << "  --format <fmt>            Audio format: wav16|wav24|wav32f|mp3|mp3-320|mp3-192|flac16|flac24 (default: wav24)\n"
+        << "  --range <start>:<end>     Export only a specific time range in seconds (e.g. 12.5:28.0)\n"
         << "  --stems-dir <dir>         Export individual separated stems to directory\n"
+        << "  --export-chords <file.md> Export Markdown chord chart with detected key & guitar capo\n"
         << "  --save-project <file>     Save self-contained .stem project bundle\n"
         << "  --summary <file.json>     Save JSON timing, tempo & stem summary\n"
-        << "  --separator <kind>        htdemucs (default) | hybrid | deformer | roformer | roformer-hybrid\n"
-        << "  --overlap <float>         Window overlap 0.125..0.50 (default: 0.25)\n"
+        << "  --separator <kind>        htdemucs (default) | hybrid | deformer | roformer | roformer-hybrid |\n"
+        << "                            fission-small | fission-large | fission-hybrid\n"
+        << "  --dereverb-vocals         Run Meta Stem Fission dereverb-v1-Large on extracted vocals (dry booth sound)\n"
+        << "  --overlap <float>         Window overlap 0.125..0.75 (default: 0.25)\n"
         << "  --warp-bpm <bpm>          Phase-locked straighten all stems to constant target BPM\n"
         << "  --speed <float>           Playback/export speed 0.50..1.50 (default: 1.0)\n"
         << "  --transpose <semi>        Master transpose in semitones -12..+12 (default: 0)\n"
@@ -42,6 +47,12 @@ stem::SeparatorKind parse_separator(const std::string& s) {
     if (s == "hybrid") return stem::SeparatorKind::Hybrid;
     if (s == "roformer" || s == "karaoke") return stem::SeparatorKind::RoFormerKaraoke;
     if (s == "roformer-hybrid" || s == "roformer_hybrid") return stem::SeparatorKind::RoFormerHybrid;
+    if (s == "fission" || s == "fission-small" || s == "fission_small" || s == "stem-fission-small")
+        return stem::SeparatorKind::StemFissionSmall;
+    if (s == "fission-large" || s == "fission_large" || s == "stem-fission-large")
+        return stem::SeparatorKind::StemFissionLarge;
+    if (s == "fission-hybrid" || s == "fission_hybrid" || s == "stem-fission-hybrid")
+        return stem::SeparatorKind::StemFissionHybrid;
     return stem::SeparatorKind::HTDemucs6;
 }
 
@@ -60,6 +71,8 @@ stem::ExportFormat parse_format(const std::string& s) {
     if (s == "wav32f" || s == "wav32") return stem::ExportFormat::Wav32F;
     if (s == "flac16") return stem::ExportFormat::Flac16;
     if (s == "flac24" || s == "flac") return stem::ExportFormat::Flac24;
+    if (s == "mp3-192" || s == "mp3_192" || s == "mp3192") return stem::ExportFormat::Mp3_192;
+    if (s == "mp3" || s == "mp3-320" || s == "mp3_320" || s == "mp3320") return stem::ExportFormat::Mp3_320;
     return stem::ExportFormat::Wav24;
 }
 
@@ -74,15 +87,20 @@ int main(int argc, char** argv) {
     std::filesystem::path input_path;
     std::filesystem::path out_mix_path;
     std::filesystem::path stems_dir;
+    std::filesystem::path export_chords_path;
     std::filesystem::path save_proj_path;
     std::filesystem::path summary_path;
     stem::PipelineConfig  cfg;
-    stem::ExportPreset    preset = stem::ExportPreset::Karaoke;
-    stem::ExportFormat    fmt    = stem::ExportFormat::Wav24;
-    bool                  warp_enabled = false;
-    double                warp_bpm     = 0.0;
-    float                 speed        = 1.0f;
-    float                 transpose    = 0.0f;
+    stem::ExportPreset    preset          = stem::ExportPreset::Karaoke;
+    stem::ExportFormat    fmt             = stem::ExportFormat::Wav24;
+    bool                  fmt_explicit    = false;
+    double                range_start     = 0.0;
+    double                range_end       = -1.0;
+    bool                  warp_enabled    = false;
+    bool                  dereverb_vocals = false;
+    double                warp_bpm        = 0.0;
+    float                 speed           = 1.0f;
+    float                 transpose       = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -94,17 +112,29 @@ int main(int argc, char** argv) {
         } else if (arg == "--preset" && i + 1 < argc) {
             preset = parse_preset(argv[++i]);
         } else if (arg == "--format" && i + 1 < argc) {
-            fmt = parse_format(argv[++i]);
+            fmt          = parse_format(argv[++i]);
+            fmt_explicit = true;
+        } else if (arg == "--range" && i + 1 < argc) {
+            const std::string rspec = argv[++i];
+            const size_t col        = rspec.find(':');
+            if (col != std::string::npos) {
+                range_start = std::max(0.0, std::stod(rspec.substr(0, col)));
+                range_end   = std::stod(rspec.substr(col + 1));
+            }
         } else if (arg == "--stems-dir" && i + 1 < argc) {
             stems_dir = argv[++i];
+        } else if (arg == "--export-chords" && i + 1 < argc) {
+            export_chords_path = argv[++i];
         } else if (arg == "--save-project" && i + 1 < argc) {
             save_proj_path = argv[++i];
         } else if (arg == "--summary" && i + 1 < argc) {
             summary_path = argv[++i];
         } else if (arg == "--separator" && i + 1 < argc) {
             cfg.separator_kind = parse_separator(argv[++i]);
+        } else if (arg == "--dereverb-vocals" || arg == "--dereverb") {
+            dereverb_vocals = true;
         } else if (arg == "--overlap" && i + 1 < argc) {
-            cfg.separation_overlap = std::clamp(std::stof(argv[++i]), 0.10f, 0.50f);
+            cfg.separation_overlap = std::clamp(std::stof(argv[++i]), 0.10f, 0.75f);
         } else if (arg == "--warp-bpm" && i + 1 < argc) {
             warp_enabled = true;
             warp_bpm     = std::stod(argv[++i]);
@@ -133,7 +163,26 @@ int main(int argc, char** argv) {
     }
 
     try {
-        const auto t0 = std::chrono::steady_clock::now();
+        const auto t0    = std::chrono::steady_clock::now();
+        const auto setup = stem::inspect_model_setup(cfg.models_dir);
+        if (!setup.models_ready) {
+            std::cerr << "[stem-cli] Required AI models were not found.\n";
+            if (!setup.error_message.empty()) {
+                std::cerr << "[stem-cli] ERROR: " << setup.error_message << "\n";
+                return 1;
+            }
+            std::cout << "[stem-cli] Running " << setup.downloader_script_path.string()
+                      << " (" << setup.python.version_text << ") to download models into "
+                      << setup.target_models_dir.string() << "...\n" << std::flush;
+            cfg.models_dir = stem::run_model_downloader_script(
+                setup, nullptr,
+                [](const stem::ModelDownloadProgress& p) {
+                    if (!p.log_line.empty()) {
+                        std::cout << "  " << p.log_line << "\n" << std::flush;
+                    }
+                },
+                true);
+        }
         stem::StemPipeline pipeline(cfg);
         std::cout << "[stem-cli] Compute device: " << pipeline.engine().device_name() << "\n";
         std::cout << "[stem-cli] Separator: " << stem::separator_kind_display_name(cfg.separator_kind) << "\n";
@@ -158,13 +207,41 @@ int main(int argc, char** argv) {
             }
         });
 
+        if (dereverb_vocals) {
+            std::cout << "[stem-cli] Running Meta Stem Fission De-Reverb (dereverb-v1-Large Q8_0) on Vocals...\n";
+            pipeline.dereverb_session_vocals(session, nullptr, 0, [](const stem::PipelineProgressUpdate& u) {
+                if (u.is_log_event) {
+                    std::cout << "[stem-cli] [" << std::setw(3) << static_cast<int>(u.overall_progress * 100.0f)
+                              << "%] " << u.headline << " — " << u.detail << "\n";
+                }
+            });
+        }
+
+        if (!export_chords_path.empty() && session.harmony.analyzed) {
+            const int tr = static_cast<int>(std::lround(transpose));
+            const auto capo_sugg = stem::suggest_guitar_capo(session.harmony, tr, 7, stem::GuitarTuning::Standard);
+            stem::export_chord_chart(
+                export_chords_path, session.harmony, session.active_beat_grid(),
+                input_path.stem().string(), tr, false, capo_sugg.capo_fret, stem::GuitarTuning::Standard);
+            std::cout << "[stem-cli] Exported Chord Chart (" << session.harmony.chords.size() << " chords, key "
+                      << session.harmony.key.label(tr) << ") -> " << export_chords_path.string() << "\n";
+        }
+
         if (!out_mix_path.empty()) {
-            session.export_mixdown(out_mix_path, preset, fmt);
+            stem::ExportFormat eff_fmt = fmt;
+            if (!fmt_explicit) {
+                std::string ext = out_mix_path.extension().string();
+                std::transform(ext.begin(), ext.end(), ext.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                if (ext == ".mp3") eff_fmt = stem::ExportFormat::Mp3_320;
+                else if (ext == ".flac") eff_fmt = stem::ExportFormat::Flac24;
+            }
+            session.export_mixdown(out_mix_path, preset, eff_fmt, range_start, range_end, true);
             std::cout << "[stem-cli] Exported " << stem::export_preset_label(preset)
-                      << " (" << stem::export_format_label(fmt) << ") -> " << out_mix_path.string() << "\n";
+                      << " (" << stem::export_format_label(eff_fmt) << ") -> " << out_mix_path.string() << "\n";
         }
         if (!stems_dir.empty()) {
-            auto files = session.export_stems(stems_dir, fmt, false, true);
+            auto files = session.export_stems(stems_dir, fmt, false, true, range_start, range_end);
             std::cout << "[stem-cli] Exported " << files.size() << " stems -> " << stems_dir.string() << "\n";
         }
         if (!save_proj_path.empty()) {

@@ -26,6 +26,29 @@ constexpr uint16_t kStemMaskDefault10 = 0x09FFu; // Musical stems without Sitar 
 constexpr uint16_t kStemMaskBand7     = 0x013Fu; // Drums, Bass, Vocals, Piano, AcGtr, EGtr, Keys
 constexpr uint16_t kStemMaskCore4     = 0x0107u; // Drums, Bass, Vocals, Keys
 
+struct LiveBeatChunkEvent {
+    double   t_start_sec      = 0.0;  // Completed chunk start (valid when has_completed_range)
+    double   t_end_sec        = 0.0;  // Completed chunk end
+    double   active_start_sec = -1.0; // Currently scanning chunk start (>= 0 while scanning)
+    double   active_end_sec   = -1.0;
+    bool     has_completed_range = false;
+    bool     has_grid         = false;
+    BeatGrid partial_grid;            // Incremental detected beats / bar pivots / shadows
+};
+
+struct LiveStemWindowEvent {
+    double                              t_start_sec      = 0.0;  // Completed window start
+    double                              t_end_sec        = 0.0;  // Completed window end
+    double                              active_start_sec = -1.0; // Currently computing window start (>= 0 while active)
+    double                              active_end_sec   = -1.0;
+    int                                 sample_rate      = 44100;
+    size_t                              start_frame      = 0;
+    size_t                              total_frames     = 0;
+    uint16_t                            stem_mask        = 0;    // Stems populated in `window_stems`
+    bool                                is_final_pass    = true; // False during Hybrid HTDemucs pre-pass or RoFormer Pass 1
+    std::array<StereoBuffer, kNumStems> window_stems;            // Normalized stereo slice for [start_frame, start_frame + len)
+};
+
 struct JobControl {
     const std::atomic<bool>*                             cancel_flag        = nullptr;
     // (local_progress_0_to_1, headline, detail, is_milestone_log)
@@ -37,6 +60,10 @@ struct JobControl {
 
     // Optional per-window dynamic stem mask hook (used by Hybrid HTDemucs -> DeFormer mode).
     std::function<uint16_t(double t_start_sec, double t_end_sec, uint16_t base_mask)> window_stem_mask_fn = {};
+
+    // Optional live streaming hooks so the Studio UI can show waveform scans, BPM markers, stems & chords live!
+    std::function<void(const LiveBeatChunkEvent&)>       on_beat_chunk  = {};
+    std::function<void(const LiveStemWindowEvent&)>      on_stem_window = {};
 
     bool is_cancelled() const {
         return cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire);
@@ -79,6 +106,7 @@ public:
 class BeatThisTracker final : public IBeatBackend {
 public:
     BeatThisTracker(const VulkanEngine& engine, const std::filesystem::path& gguf_path);
+    ~BeatThisTracker() override;
 
     std::string id() const override { return "beat_this_vulkan"; }
     BeatGrid    track(
@@ -101,6 +129,7 @@ private:
     int                 n_layers_        = 6;
     int                 stem_dim_        = 32;
     std::vector<float>  slaney_mel_fb_;
+    ggml_gallocr_t      work_allocr_     = nullptr;
 };
 
 class DeFormerSeparator final : public ISeparatorBackend {
