@@ -3,6 +3,7 @@
 #include "app/audio_engine.hpp"
 #include "app/command_history.hpp"
 #include "app/theme.hpp"
+#include "core/beat_grid.hpp"
 #include "core/harmony.hpp"
 #include "core/model_setup.hpp"
 #include "core/pipeline.hpp"
@@ -86,6 +87,7 @@ public:
     // Persistent last-state & crash-resilient autosave (opt-in so headless tests stay isolated)
     void enable_state_persistence(const std::filesystem::path& state_dir = {});
     bool restore_last_state(bool restore_session = true);
+    bool start_restore_last_state_async(bool restore_session = true);
     void save_last_state(const AppWindowState* window_override = nullptr, bool wait_for_cache = true);
 
     // Automatic per-song backup library (`~/.stem/<song_name>/`) & "Open recent..." submenu
@@ -115,6 +117,9 @@ public:
         const std::filesystem::path& project_path      = {},
         bool                         preserve_viewport = false);
 
+    // Auto-apply suggested guitar capo or tuning once >= 8 chords or >= 50% of the song is analyzed.
+    bool maybe_auto_apply_guitar_setup(bool is_final_analysis, double processed_frac, std::string* note_out = nullptr);
+
     // Asynchronous GPU & DSP pipeline actions
     void start_open_audio_async(const std::filesystem::path& audio_path);
     void start_youtube_download_async(const std::string& raw_url);
@@ -135,6 +140,7 @@ public:
     void wait_for_worker();
 
     bool load_project_file(const std::filesystem::path& project_path);
+    void start_load_project_file_async(const std::filesystem::path& project_path);
     bool save_project_file(const std::filesystem::path& project_path, bool embed_stems = true);
     bool export_mixdown_file(const std::filesystem::path& out_path, ExportPreset preset, ExportFormat fmt);
     bool export_mixdown_file(const std::filesystem::path& out_path, ExportPreset preset, ExportFormat fmt, ExportRange range);
@@ -237,6 +243,10 @@ private:
     };
     BeatDragTarget    beat_drag_target_       = BeatDragTarget::None;
     size_t            beat_drag_index_        = 0;
+    size_t            beat_drag_live_piv_idx_ = 0;
+    int               beat_drag_orig_sel_piv_ = 0;
+    PivotDragSnapKind beat_drag_snap_kind_    = PivotDragSnapKind::None;
+    int               beat_drag_merged_orig_  = -1;
     int               shadow_drag_bar_offset_ = 0;
     float             beat_drag_start_mx_     = 0.0f;
     double            beat_drag_orig_time_    = 0.0;
@@ -288,19 +298,29 @@ private:
     float                warp_bpm_draft_  = 120.0f;
     bool                 warp_bpm_editing_= false;
     bool                 path_focus_next_ = false;
-    int                  chord_edit_idx_  = -1; // Shared chord index for right-click chord editor popup
+    int                  chord_edit_idx_        = -1; // Shared chord index for right-click chord editor popup
+    // Chord block edge resize drag state (shared boundary with neighbor, or first/last outer edge)
+    ChordEdgeKind        chord_edge_drag_kind_  = ChordEdgeKind::None;
+    int                  chord_edge_drag_idx_   = -1;
+    bool                 chord_edge_drag_moved_ = false;
+    float                chord_edge_start_mx_   = 0.0f;
+    double               chord_edge_orig_t_     = 0.0;
+    HarmonicAnalysis     chord_edge_before_ha_;
     // Cached Simplify submenu preview (avoids re-running 6-loop fretboard solver at 60 Hz while hovering!)
     uint64_t             simp_cache_sig_        = 0;
     ChordEvent           simp_cache_one_;
     bool                 simp_cache_one_changed_= false;
     int                  simp_cache_all_count_  = 0;
-    GuitarCapoSuggestion cached_capo_sugg_;
-    int                  cached_capo_tr_        = 999;
-    size_t               cached_capo_chords_n_  = 0;
-    int                  cached_capo_key_pc_    = -1;
-    int                  cached_capo_key_mode_  = -1;
-    int                  cached_capo_tuning_    = -1;
-    bool                 capo_sugg_dirty_       = true;
+    GuitarCapoSuggestion  cached_capo_sugg_;
+    GuitarSetupSuggestion cached_setup_sugg_;
+    int                   cached_capo_tr_        = 999;
+    size_t                cached_capo_chords_n_  = 0;
+    int                   cached_capo_key_pc_    = -1;
+    int                   cached_capo_key_mode_  = -1;
+    int                   cached_capo_tuning_    = -1;
+    bool                  capo_sugg_dirty_       = true;
+    bool                  auto_guitar_setup_applied_live_ = false;
+    bool                  auto_guitar_setup_user_locked_  = false;
 
     // Separation & Export UI settings
     int            separator_model_mode_       = 0; // 0=HTDemucs 6s, 1=Hybrid, 2=DeFormer 12s, 3=RoFormer, 4=RoFormer+HTDemucs, 5=Fission Small, 6=Fission Large, 7=Fission+HTDemucs
@@ -426,8 +446,26 @@ private:
         HarmonicAnalysis after;
     };
     std::optional<CompletedReanalyzeChords> completed_reanalyze_chords_;
-    std::optional<StemProject>             completed_loaded_project_;
-    std::filesystem::path                  completed_loaded_backup_dir_;
+    enum class LoadedProjectOrigin : int {
+        SongBackup = 0,
+        ProjectFile,
+        StartupRestore,
+    };
+    struct CompletedLoadedProject {
+        LoadedProjectOrigin                     origin = LoadedProjectOrigin::SongBackup;
+        StemProject                             project;
+        std::filesystem::path                   project_path;
+        std::filesystem::path                   backup_dir;
+        std::string                             audio_cache_id;
+        std::string                             warning_msg;
+        bool                                    has_session      = true;
+        WaveformEnvelope                        source_waveform;
+        std::array<WaveformEnvelope, kNumStems> stem_waveforms;
+        WaveformEnvelope                        chords_waveform;
+        uint64_t                                chords_synth_sig = 0;
+    };
+    std::optional<CompletedLoadedProject>  completed_loaded_project_;
+    bool                                   startup_restore_in_flight_ = false;
     std::filesystem::path                  completed_downloaded_models_dir_;
     std::vector<std::string>               model_dl_log_;
     std::string                            worker_error_;

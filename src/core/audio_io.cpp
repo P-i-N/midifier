@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #define MINIAUDIO_IMPLEMENTATION
 #include "miniaudio/miniaudio.h"
 
@@ -12,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <stdexcept>
@@ -316,13 +327,16 @@ void save_flac_file(const std::filesystem::path& path, const StereoBuffer& buf, 
 }
 
 // ============================================================================
-// Portable MP3 Encoder: Runtime dlopen(libmp3lame.so.0) + Safe CLI Fallback
-// (Zero extra NEEDED .so link dependency -> preserves SteamOS GLIBC <= 2.38!)
+// Portable MP3 Encoder: Runtime libmp3lame (dlopen / LoadLibrary) + CLI Fallback
+// (Zero extra link dependency -> preserves SteamOS GLIBC <= 2.38 & standalone Win64!)
 // ============================================================================
-#ifndef _WIN32
 struct LameRuntimeApi {
     using LamePtr = void*;
+#ifdef _WIN32
+    HMODULE handle = nullptr;
+#else
     void* handle = nullptr;
+#endif
     LamePtr (*init)() = nullptr;
     int (*set_num_channels)(LamePtr, int) = nullptr;
     int (*set_in_samplerate)(LamePtr, int) = nullptr;
@@ -339,6 +353,24 @@ struct LameRuntimeApi {
 const LameRuntimeApi& load_lame_runtime() {
     static LameRuntimeApi api = []() {
         LameRuntimeApi out;
+#ifdef _WIN32
+        static constexpr const char* kCandidates[] = {
+            "libmp3lame.dll",
+            "mp3lame.dll",
+            "lame_enc.dll",
+        };
+        for (const char* lib : kCandidates) {
+            out.handle = LoadLibraryA(lib);
+            if (out.handle) break;
+        }
+        if (!out.handle) return out;
+        auto load_sym = [&](auto& dst, const char* name) -> bool {
+            FARPROC sym = GetProcAddress(out.handle, name);
+            if (!sym) return false;
+            std::memcpy(&dst, &sym, sizeof(dst));
+            return true;
+        };
+#else
         static constexpr const char* kCandidates[] = {
             "libmp3lame.so.0",
             "libmp3lame.so",
@@ -357,6 +389,7 @@ const LameRuntimeApi& load_lame_runtime() {
             dst = reinterpret_cast<std::remove_reference_t<decltype(dst)>>(sym);
             return true;
         };
+#endif
         const bool ok =
             load_sym(out.init, "lame_init") &&
             load_sym(out.set_num_channels, "lame_set_num_channels") &&
@@ -377,18 +410,30 @@ const LameRuntimeApi& load_lame_runtime() {
 std::string find_executable_in_path(const char* name) {
     const char* path_env = std::getenv("PATH");
     if (!path_env) return {};
+#ifdef _WIN32
+    constexpr char kSep = ';';
+#else
+    constexpr char kSep = ':';
+#endif
     std::string dirs(path_env);
     size_t start = 0;
     while (start <= dirs.size()) {
-        size_t end = dirs.find(':', start);
+        size_t end = dirs.find(kSep, start);
         if (end == std::string::npos) end = dirs.size();
         const std::string dir = dirs.substr(start, end - start);
         if (!dir.empty()) {
-            const auto cand = std::filesystem::path(dir) / name;
             std::error_code ec;
+#ifdef _WIN32
+            const auto cand_exe = std::filesystem::path(dir) / (std::string(name) + ".exe");
+            if (std::filesystem::is_regular_file(cand_exe, ec) && !ec) return cand_exe.string();
+            const auto cand = std::filesystem::path(dir) / name;
+            if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand.string();
+#else
+            const auto cand = std::filesystem::path(dir) / name;
             if (std::filesystem::is_regular_file(cand, ec) && ::access(cand.c_str(), X_OK) == 0) {
                 return cand.string();
             }
+#endif
         }
         if (end == dirs.size()) break;
         start = end + 1;
@@ -396,6 +441,56 @@ std::string find_executable_in_path(const char* name) {
     return {};
 }
 
+#ifdef _WIN32
+std::string quote_win_cli_arg(const std::string& arg) {
+    if (arg.empty()) return "\"\"";
+    if (arg.find_first_of(" \t\n\v\"") == std::string::npos) return arg;
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            ++backslashes;
+        } else if (c == '"') {
+            out.append(backslashes * 2 + 1, '\\');
+            out.push_back('"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, '\\');
+            out.push_back(c);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, '\\');
+    out.push_back('"');
+    return out;
+}
+
+int run_subprocess_sync(const std::vector<std::string>& argv) {
+    if (argv.empty()) return -1;
+    std::string cmdline;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        cmdline += quote_win_cli_arg(argv[i]);
+    }
+    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+    cmd_buf.push_back('\0');
+
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessA(
+            argv[0].c_str(), cmd_buf.data(), nullptr, nullptr, FALSE,
+            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return -1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exit_code);
+}
+#else
 int run_subprocess_sync(const std::vector<std::string>& argv) {
     if (argv.empty()) return -1;
     const pid_t pid = ::fork();
@@ -437,7 +532,6 @@ void save_mp3_file(const std::filesystem::path& path, const StereoBuffer& buf, i
         src              = &work;
     }
 
-#ifndef _WIN32
     const auto& lame = load_lame_runtime();
     if (lame.loaded) {
         void* gfp = lame.init();
@@ -503,8 +597,13 @@ void save_mp3_file(const std::filesystem::path& path, const StereoBuffer& buf, i
     const std::string lame_bin   = ffmpeg_bin.empty() ? find_executable_in_path("lame") : std::string{};
     if (!ffmpeg_bin.empty() || !lame_bin.empty()) {
         const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+#ifdef _WIN32
+        const long long pid_num = static_cast<long long>(GetCurrentProcessId());
+#else
+        const long long pid_num = static_cast<long long>(::getpid());
+#endif
         const auto tmp_wav = std::filesystem::temp_directory_path() /
-                             ("stem_mp3_tmp_" + std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(stamp) + ".wav");
+                             ("stem_mp3_tmp_" + std::to_string(pid_num) + "_" + std::to_string(stamp) + ".wav");
         save_audio_file(tmp_wav, *src, ExportFormat::Wav24);
         int rc = -1;
         if (!ffmpeg_bin.empty()) {
@@ -531,18 +630,15 @@ void save_mp3_file(const std::filesystem::path& path, const StereoBuffer& buf, i
         }
         return;
     }
-#endif
     throw std::runtime_error("MP3 export requires libmp3lame, lame, or ffmpeg on this system (WAV and FLAC work with zero dependencies).");
 }
 
 } // namespace
 
 bool mp3_encoder_available() {
-#ifndef _WIN32
     if (load_lame_runtime().loaded) return true;
     if (!find_executable_in_path("ffmpeg").empty()) return true;
     if (!find_executable_in_path("lame").empty()) return true;
-#endif
     return false;
 }
 
@@ -837,10 +933,27 @@ StereoBuffer render_studio_mixdown(
         any_solo = true;
     }
 
+    const float total_semi = master.transpose_semitones + master.fine_cents * 0.01f;
+    const bool  need_dsp   = bake_fx_and_key &&
+                             (std::abs(master.speed - 1.0f) > 1e-4f || std::abs(total_semi) > 1e-4f);
+
+    // Stem-aware 3-bus accumulation when speed/pitch DSP is baked:
+    // - Drums bus: NEVER pitch-shifted (bit-exact bypass at 1.0x speed, crisp transient stretch otherwise)
+    // - Vocals bus: dedicated 5x-overlap vocal shifter with steady 300Hz formant preservation
+    // - Harmonic bus: Bass/Guitars/Keys/Strings/Chords with 140ms 5x-overlap and NO vocal formant warp
     StereoBuffer mix;
-    mix.sample_rate = sr;
-    mix.left.assign(max_frames, 0.0f);
-    mix.right.assign(max_frames, 0.0f);
+    StereoBuffer drums_bus, vocals_bus, harm_bus;
+    auto ensure_bus = [&](StereoBuffer& b) -> StereoBuffer& {
+        if (b.empty()) {
+            b.sample_rate = sr;
+            b.left.assign(max_frames, 0.0f);
+            b.right.assign(max_frames, 0.0f);
+        }
+        return b;
+    };
+    if (!need_dsp) {
+        ensure_bus(mix);
+    }
 
     const double inv_sr = 1.0 / static_cast<double>(sr);
     constexpr float kHalfPi = 1.5707963267948966f;
@@ -850,6 +963,14 @@ StereoBuffer render_studio_mixdown(
         if (mx.mute || (any_solo && !mx.solo)) continue;
         const auto& src = stems[static_cast<size_t>(s)];
         if (src.empty()) continue;
+
+        StereoBuffer& target = !need_dsp
+                                   ? mix
+                                   : (s == static_cast<int>(StemKind::Drums)
+                                          ? ensure_bus(drums_bus)
+                                          : (s == static_cast<int>(StemKind::Vocals)
+                                                 ? ensure_bus(vocals_bus)
+                                                 : ensure_bus(harm_bus)));
 
         const size_t n = std::min(max_frames, src.num_frames());
         const bool has_r = (src.right.size() >= n);
@@ -878,35 +999,57 @@ StereoBuffer render_studio_mixdown(
             if (use_eq) {
                 eq.process_sample(l, r);
             }
-            mix.left[i]  += l * gain * pan_l;
-            mix.right[i] += r * gain * pan_r;
+            target.left[i]  += l * gain * pan_l;
+            target.right[i] += r * gain * pan_r;
         }
     }
 
     // Mix Chords synth audio track if unmuted (and passes solo gate!) in CustomMix
     if (allow_chords_track && !chords_mixer->mute && (!any_solo || chords_mixer->solo)) {
+        StereoBuffer& target = need_dsp ? ensure_bus(harm_bus) : mix;
         const size_t n   = std::min(max_frames, chords_synth->num_frames());
         const bool has_r = (chords_synth->right.size() >= n);
         const float g    = std::clamp(chords_mixer->gain, 0.0f, 2.0f);
         for (size_t i = 0; i < n; ++i) {
-            mix.left[i]  += chords_synth->left[i] * g;
-            mix.right[i] += (has_r ? chords_synth->right[i] : chords_synth->left[i]) * g;
+            target.left[i]  += chords_synth->left[i] * g;
+            target.right[i] += (has_r ? chords_synth->right[i] : chords_synth->left[i]) * g;
         }
     }
 
-    // Optional timeline range slice (e.g. Loop [L1..L2]) AFTER per-track EQ warm-up & ducking,
-    // and BEFORE master speed/transpose so timestamps match the Studio timeline exactly!
-    if (range_end_sec > range_start_sec + 0.05) {
-        const double total_dur = mix.duration_sec();
-        const double s0 = std::clamp(range_start_sec, 0.0, std::max(0.0, total_dur - 0.05));
-        const double s1 = std::clamp(range_end_sec, s0 + 0.05, total_dur);
-        mix = slice_stereo_buffer(mix, s0, s1);
-    }
+    const bool do_slice = (range_end_sec > range_start_sec + 0.05);
+    const double total_dur = static_cast<double>(max_frames) / static_cast<double>(sr);
+    const double slice_s0  = do_slice ? std::clamp(range_start_sec, 0.0, std::max(0.0, total_dur - 0.05)) : 0.0;
+    const double slice_s1  = do_slice ? std::clamp(range_end_sec, slice_s0 + 0.05, total_dur) : total_dur;
 
-    // Apply master pitch/speed if baking FX and non-identity
-    const float total_semi = master.transpose_semitones + master.fine_cents * 0.01f;
-    if (bake_fx_and_key && (std::abs(master.speed - 1.0f) > 1e-4f || std::abs(total_semi) > 1e-4f)) {
-        mix = pitch_time_process_stereo(mix, master.speed, total_semi, master.preserve_formants, 0.0f, 0.0f);
+    if (!need_dsp) {
+        // Optional timeline range slice (e.g. Loop [L1..L2]) AFTER per-track EQ warm-up & ducking
+        if (do_slice) {
+            mix = slice_stereo_buffer(mix, slice_s0, slice_s1);
+        }
+    } else {
+        auto process_bus = [&](StereoBuffer& bus, PitchTimeProfile prof) {
+            if (bus.empty()) return;
+            if (do_slice) bus = slice_stereo_buffer(bus, slice_s0, slice_s1);
+            bus = pitch_time_process_stereo(bus, master.speed, total_semi, master.preserve_formants, 0.0f, 0.0f, prof);
+        };
+        process_bus(drums_bus,  PitchTimeProfile::Drums);
+        process_bus(vocals_bus, PitchTimeProfile::Vocal);
+        process_bus(harm_bus,   PitchTimeProfile::Harmonic);
+
+        const size_t out_n = std::max({drums_bus.num_frames(), vocals_bus.num_frames(), harm_bus.num_frames()});
+        mix.sample_rate = sr;
+        mix.left.assign(out_n, 0.0f);
+        mix.right.assign(out_n, 0.0f);
+        auto sum_into_mix = [&](const StereoBuffer& b) {
+            const size_t n = std::min(out_n, b.num_frames());
+            for (size_t i = 0; i < n; ++i) {
+                mix.left[i]  += b.left[i];
+                mix.right[i] += b.right[i];
+            }
+        };
+        sum_into_mix(drums_bus);
+        sum_into_mix(vocals_bus);
+        sum_into_mix(harm_bus);
     }
 
     // Master gain + soft-clip brickwall limiter

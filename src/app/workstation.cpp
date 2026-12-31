@@ -651,6 +651,9 @@ std::string WorkstationUI::serialize_current_last_state_json(const AppWindowStat
 
 void WorkstationUI::save_last_state(const AppWindowState* window_override, bool wait_for_cache) {
     if (!state_persistence_enabled_ && !song_backup_enabled_) return;
+    // If the user closes the window while startup restore is still loading in the background,
+    // never overwrite their saved previous session with an empty `has_session = false` file!
+    if (startup_restore_in_flight_ && !has_session_) return;
     if (wait_for_cache) {
         wait_for_audio_cache_writer();
         wait_for_song_backup_writer();
@@ -688,6 +691,153 @@ void WorkstationUI::maybe_autosave_last_state() {
         if (audio_cache_written_id_ != audio_cache_id_) return;
     }
     save_last_state(nullptr, false);
+}
+
+namespace {
+
+uint64_t compute_chords_synth_signature(const StemSession& sess) {
+    if (!sess.harmony.analyzed || sess.harmony.chords.empty()) return 0;
+    const auto& bg   = sess.active_beat_grid();
+    const double dur = sess.active_duration_sec();
+    uint64_t h       = 14695981039346656037ULL;
+    auto mix_u64     = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix_u64(static_cast<uint64_t>(sess.chords_mixer.waveform));
+    mix_u64(static_cast<uint64_t>(std::llround(dur * 1000.0)));
+    mix_u64(static_cast<uint64_t>(bg.beats_sec.size()));
+    mix_u64(static_cast<uint64_t>(sess.harmony.chords.size()));
+    for (const auto& c : sess.harmony.chords) {
+        mix_u64(static_cast<uint64_t>(c.root_pc + 16));
+        mix_u64(static_cast<uint64_t>(c.bass_pc + 16));
+        mix_u64(static_cast<uint64_t>(std::llround(c.start_sec * 1000.0)));
+        mix_u64(static_cast<uint64_t>(std::llround(c.end_sec * 1000.0)));
+        for (char ch : c.quality) mix_u64(static_cast<unsigned char>(ch));
+    }
+    return h;
+}
+
+} // namespace
+
+bool WorkstationUI::start_restore_last_state_async(bool restore_session) {
+    if (!state_persistence_enabled_ || state_dir_.empty()) return false;
+    // Fast metadata-only JSON read (<1 ms, zero audio I/O) so preferences apply on Frame 1
+    // and the window becomes visible immediately while heavy audio/stems load in the background!
+    auto meta = load_last_state(state_dir_, /*load_audio_session=*/false, nullptr);
+    if (!meta.has_value()) return false;
+
+    apply_ui_state_from_project(meta->project.ui);
+    project_.ui = meta->project.ui;
+    audio_.set_metronome(project_.ui.metronome_enabled);
+    audio_.set_metronome_volume(project_.ui.metronome_volume);
+
+    if (!restore_session || !meta->has_session) {
+        return false;
+    }
+
+    if (is_busy()) return false;
+    if (worker_thread_.joinable()) worker_thread_.join();
+
+    audio_.stop();
+    clear_live_job_visuals();
+    startup_restore_in_flight_ = true;
+    active_job_kind_           = ActiveJobKind::LoadBackup;
+
+    const std::string title = meta->project.session.source_path.empty()
+                                  ? (meta->current_project_path.empty()
+                                         ? std::string("Previous Session")
+                                         : meta->current_project_path.filename().string())
+                                  : meta->project.session.source_path.filename().string();
+
+    worker_cancel_requested_.store(false, std::memory_order_release);
+    worker_busy_.store(true, std::memory_order_release);
+    worker_progress_.store(0.03f, std::memory_order_relaxed);
+    worker_start_tp_ = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(worker_mutex_);
+        worker_job_title_        = title;
+        worker_stage_msg_        = "Restoring Previous Session";
+        worker_detail_msg_       = "Opening " + title + "...";
+        worker_error_.clear();
+        worker_cancelled_notice_ = false;
+        completed_session_.reset();
+        completed_single_stem_.reset();
+        completed_dereverb_vocals_.reset();
+        completed_reanalyze_chords_.reset();
+        completed_loaded_project_.reset();
+        completed_downloaded_models_dir_.clear();
+    }
+    status_msg_ = "Restoring previous session: " + title + "...";
+
+    const auto state_dir = state_dir_;
+    worker_thread_ = std::thread([this, state_dir]() {
+        try {
+            auto prog_cb = [this](float p, const std::string& stage, const std::string& detail) {
+                worker_progress_.store(std::clamp(p, 0.0f, 0.99f), std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                if (!stage.empty())  worker_stage_msg_  = stage;
+                if (!detail.empty()) worker_detail_msg_ = detail;
+            };
+
+            std::string warn;
+            auto loaded = load_last_state(state_dir, true, &warn, prog_cb, &worker_cancel_requested_);
+            if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                worker_cancelled_notice_ = true;
+            } else {
+                CompletedLoadedProject done;
+                done.origin      = LoadedProjectOrigin::StartupRestore;
+                done.warning_msg = std::move(warn);
+                if (loaded.has_value() && loaded->has_session) {
+                    done.has_session    = true;
+                    done.project        = std::move(loaded->project);
+                    done.project_path   = std::move(loaded->current_project_path);
+                    done.audio_cache_id = std::move(loaded->audio_cache_id);
+
+                    // Precompute waveform envelopes & chord synth audio off the UI thread (<1 ms handoff!)
+                    prog_cb(0.82f, "Building Waveforms", "Generating source waveform...");
+                    done.source_waveform = build_waveform_envelope(done.project.session.source_audio, 256);
+                    const auto& act_st   = done.project.session.active_stems();
+                    for (int s = 0; s < kNumStems; ++s) {
+                        if (worker_cancel_requested_.load(std::memory_order_acquire)) break;
+                        const size_t idx = static_cast<size_t>(s);
+                        if (!act_st[idx].empty()) {
+                            prog_cb(0.84f + 0.09f * (static_cast<float>(s) / static_cast<float>(kNumStems)),
+                                    "Building Waveforms",
+                                    std::string("Rendering ") + kStemRouting[idx].display_name + " waveform...");
+                            done.stem_waveforms[idx] = build_waveform_envelope(act_st[idx], 256);
+                        }
+                    }
+                    if (!worker_cancel_requested_.load(std::memory_order_acquire) &&
+                        done.project.session.harmony.analyzed &&
+                        !done.project.session.harmony.chords.empty()) {
+                        prog_cb(0.95f, "Synthesizing Chords", "Preparing chords preview track...");
+                        done.project.session.rebuild_chords_synth_audio();
+                        done.chords_waveform  = build_waveform_envelope(done.project.session.chords_synth_audio, 256);
+                        done.chords_synth_sig = compute_chords_synth_signature(done.project.session);
+                    }
+                } else {
+                    done.has_session = false;
+                }
+
+                if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                    std::lock_guard<std::mutex> lk(worker_mutex_);
+                    worker_cancelled_notice_ = true;
+                } else {
+                    worker_progress_.store(0.99f, std::memory_order_relaxed);
+                    std::lock_guard<std::mutex> lk(worker_mutex_);
+                    completed_loaded_project_ = std::move(done);
+                }
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(worker_mutex_);
+            if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                worker_cancelled_notice_ = true;
+            } else {
+                worker_error_ = e.what();
+            }
+        }
+        worker_busy_.store(false, std::memory_order_release);
+    });
+    return true;
 }
 
 bool WorkstationUI::restore_last_state(bool restore_session) {
@@ -766,6 +916,10 @@ bool WorkstationUI::restore_last_state(bool restore_session) {
     need_zoom_to_fit_ = false;
     capo_sugg_dirty_  = true;
 
+    chord_edge_drag_kind_  = ChordEdgeKind::None;
+    chord_edge_drag_idx_   = -1;
+    chord_edge_drag_moved_ = false;
+    chord_edit_idx_        = -1;
     rebuild_waveform_envelopes();
     sync_audio_to_view_stage();
     audio_.set_metronome(project_.ui.metronome_enabled);
@@ -832,13 +986,19 @@ void WorkstationUI::apply_undo_redo_sync() {
         }
         audio_.update_duck_regions(eff_ducks);
         audio_.update_beat_grid(sess.active_beat_grid());
-        capo_sugg_dirty_ = true;
+        chord_edge_drag_kind_  = ChordEdgeKind::None;
+        chord_edge_drag_idx_   = -1;
+        chord_edge_drag_moved_ = false;
+        capo_sugg_dirty_       = true;
+        simp_cache_sig_        = 0;
+        ensure_chords_synth_synced();
     }
 }
 
 bool WorkstationUI::is_any_timeline_drag_active() const {
     return beat_drag_target_ != BeatDragTarget::None ||
            loop_drag_target_ != LoopDragTarget::None ||
+           chord_edge_drag_kind_ != ChordEdgeKind::None ||
            duck_dragging_ ||
            ImGui::IsMouseDragging(ImGuiMouseButton_Middle);
 }
@@ -1007,6 +1167,9 @@ void WorkstationUI::set_project(StemProject project, const std::filesystem::path
 
     if (preserve_viewport) {
         apply_ui_state_from_project(project_.ui);
+        // Respect any manually chosen capo/tuning persisted in a loaded project or backup!
+        auto_guitar_setup_user_locked_  = (project_.ui.guitar_capo_fret != 0 || project_.ui.guitar_tuning != 0);
+        auto_guitar_setup_applied_live_ = true;
         view_stage_ = (project_.ui.view_stage != WorkflowStage::Empty &&
                        !(project_.ui.view_stage == WorkflowStage::Studio && project_.session.workflow_stage < WorkflowStage::Studio))
                           ? project_.ui.view_stage
@@ -1034,6 +1197,10 @@ void WorkstationUI::set_project(StemProject project, const std::filesystem::path
         }
     }
 
+    chord_edge_drag_kind_  = ChordEdgeKind::None;
+    chord_edge_drag_idx_   = -1;
+    chord_edge_drag_moved_ = false;
+    chord_edit_idx_        = -1;
     rebuild_waveform_envelopes();
     sync_audio_to_view_stage();
     if (preserve_viewport) {
@@ -1050,6 +1217,7 @@ void WorkstationUI::set_project(StemProject project, const std::filesystem::path
 
 void WorkstationUI::ensure_chords_synth_synced() {
     if (!has_session_) return;
+    if (chord_edge_drag_kind_ != ChordEdgeKind::None) return; // Rebuild once when edge drag finishes
     auto& sess = project_.session;
     if (!sess.harmony.analyzed || sess.harmony.chords.empty()) {
         if (!sess.chords_synth_audio.empty() || !chords_waveform_.empty()) {
@@ -1060,21 +1228,7 @@ void WorkstationUI::ensure_chords_synth_synced() {
         }
         return;
     }
-    const auto& bg   = sess.active_beat_grid();
-    const double dur = sess.active_duration_sec();
-    uint64_t h = 14695981039346656037ULL;
-    auto mix_u64 = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
-    mix_u64(static_cast<uint64_t>(sess.chords_mixer.waveform));
-    mix_u64(static_cast<uint64_t>(std::llround(dur * 1000.0)));
-    mix_u64(static_cast<uint64_t>(bg.beats_sec.size()));
-    mix_u64(static_cast<uint64_t>(sess.harmony.chords.size()));
-    for (const auto& c : sess.harmony.chords) {
-        mix_u64(static_cast<uint64_t>(c.root_pc + 16));
-        mix_u64(static_cast<uint64_t>(c.bass_pc + 16));
-        mix_u64(static_cast<uint64_t>(std::llround(c.start_sec * 1000.0)));
-        mix_u64(static_cast<uint64_t>(std::llround(c.end_sec * 1000.0)));
-        for (char ch : c.quality) mix_u64(static_cast<unsigned char>(ch));
-    }
+    const uint64_t h = compute_chords_synth_signature(sess);
     if (h != chords_synth_sig_ || sess.chords_synth_audio.empty()) {
         sess.rebuild_chords_synth_audio();
         chords_waveform_  = build_waveform_envelope(sess.chords_synth_audio, 256);
@@ -1154,6 +1308,63 @@ void WorkstationUI::clear_live_job_visuals() {
     pending_live_beats_.clear();
     pending_live_stems_.clear();
     pending_live_harmony_.reset();
+}
+
+bool WorkstationUI::maybe_auto_apply_guitar_setup(bool is_final_analysis, double processed_frac, std::string* note_out) {
+    if (!has_session_ || auto_guitar_setup_user_locked_) return false;
+    if (!is_final_analysis && auto_guitar_setup_applied_live_) return false;
+
+    const auto& sess = project_.session;
+    if (!sess.harmony.analyzed || sess.harmony.chords.empty()) return false;
+
+    size_t valid_chords = 0;
+    double covered_end  = 0.0;
+    for (const auto& c : sess.harmony.chords) {
+        if (c.root_pc >= 0) {
+            ++valid_chords;
+            covered_end = std::max(covered_end, c.end_sec);
+        }
+    }
+    if (valid_chords < 2) return false;
+
+    const double dur = std::max(0.5, sess.active_duration_sec());
+    const double eff_frac = is_final_analysis
+                                ? 1.0
+                                : std::max(processed_frac, std::clamp(covered_end / dur, 0.0, 1.0));
+    if (!is_final_analysis && valid_chords < 8 && eff_frac < 0.50) {
+        return false;
+    }
+
+    const int tr = static_cast<int>(std::lround(sess.master.transpose_semitones));
+    const auto setup = suggest_guitar_setup(sess.harmony, tr, 7);
+    auto_guitar_setup_applied_live_ = true;
+
+    const int target_tuning = setup.recommended ? static_cast<int>(setup.tuning) : 0;
+    const int target_capo   = setup.recommended ? setup.capo_fret : 0;
+    const bool changed = (project_.ui.guitar_tuning != target_tuning || project_.ui.guitar_capo_fret != target_capo);
+
+    if (setup.recommended) {
+        project_.ui.guitar_tuning    = target_tuning;
+        project_.ui.guitar_capo_fret = target_capo;
+        capo_sugg_dirty_             = true;
+        if (note_out) {
+            const auto& tspec = guitar_tuning_spec(setup.tuning);
+            if (setup.capo_fret > 0) {
+                *note_out = "Capo " + std::to_string(setup.capo_fret) + " (" + setup.played_key_label + ")";
+            } else {
+                *note_out = std::string(tspec.short_name) + " (" + setup.played_key_label + ")";
+            }
+        }
+        return changed;
+    }
+
+    if (is_final_analysis && changed) {
+        // Final full-song chords no longer need the partial live suggestion -> revert to Standard Capo 0
+        project_.ui.guitar_tuning    = 0;
+        project_.ui.guitar_capo_fret = 0;
+        capo_sugg_dirty_             = true;
+    }
+    return false;
 }
 
 void WorkstationUI::drain_live_preview_updates() {
@@ -1258,6 +1469,25 @@ void WorkstationUI::drain_live_preview_updates() {
     if (new_harm.has_value() && has_session_) {
         project_.session.harmony = std::move(*new_harm);
         capo_sugg_dirty_         = true;
+    }
+
+    // Automatically switch to suggested capo or tuning once >= 8 chords OR >= 50% of the song is processed!
+    if (has_session_ && active_job_kind_ == ActiveJobKind::SeparateStems &&
+        !auto_guitar_setup_applied_live_ && !auto_guitar_setup_user_locked_ &&
+        project_.session.harmony.analyzed && !project_.session.harmony.chords.empty()) {
+        const double dur = std::max(0.5, project_.session.active_duration_sec());
+        double max_done_sec = 0.0;
+        for (int s = 0; s < kNumStems; ++s) {
+            double done_s = 0.0;
+            for (const auto& r : live_stem_processed_ranges_[static_cast<size_t>(s)]) {
+                done_s += std::max(0.0, r.second - r.first);
+            }
+            max_done_sec = std::max(max_done_sec, done_s);
+        }
+        std::string auto_note;
+        if (maybe_auto_apply_guitar_setup(/*is_final_analysis=*/false, max_done_sec / dur, &auto_note) && !auto_note.empty()) {
+            status_msg_ = "Separating stems live — auto-switched guitar to " + auto_note + ".";
+        }
     }
 }
 
@@ -1520,6 +1750,10 @@ void WorkstationUI::start_separate_stems_async() {
     project_.session.harmony              = {};
     project_.session.extracted_stem_mask  = live_sep_target_mask_;
     project_.session.used_separator_kind  = sep_kind;
+    project_.ui.guitar_capo_fret          = 0;
+    project_.ui.guitar_tuning             = 0;
+    auto_guitar_setup_applied_live_       = false;
+    auto_guitar_setup_user_locked_        = false;
     capo_sugg_dirty_                      = true;
     const size_t total_b = live_trimmed_mix_wf_.max_val.size();
     for (int s = 0; s < kNumStems; ++s) {
@@ -1946,7 +2180,11 @@ void WorkstationUI::start_tempo_warp_async(bool enable, double target_bpm) {
     if (!enable) {
         project_.session.tempo_warp.enabled = false;
         project_.session.rebuild_tempo_warp();
-        rebuild_waveform_envelopes();
+        chord_edge_drag_kind_  = ChordEdgeKind::None;
+    chord_edge_drag_idx_   = -1;
+    chord_edge_drag_moved_ = false;
+    chord_edit_idx_        = -1;
+    rebuild_waveform_envelopes();
         sync_audio_to_view_stage();
         status_msg_ = "Restored original recording timing.";
         return;
@@ -2032,6 +2270,95 @@ bool WorkstationUI::load_song_backup_dir(const std::filesystem::path& song_dir) 
     }
 }
 
+void WorkstationUI::start_load_project_file_async(const std::filesystem::path& project_path) {
+    if (is_busy() || project_path.empty()) return;
+    if (worker_thread_.joinable()) worker_thread_.join();
+
+    if (has_session_ && song_backup_enabled_) {
+        save_active_song_backup_metadata(true);
+    }
+
+    audio_.stop();
+    clear_live_job_visuals();
+    active_job_kind_ = ActiveJobKind::LoadBackup;
+
+    worker_cancel_requested_.store(false, std::memory_order_release);
+    worker_busy_.store(true, std::memory_order_release);
+    worker_progress_.store(0.03f, std::memory_order_relaxed);
+    worker_start_tp_ = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lk(worker_mutex_);
+        worker_job_title_        = project_path.filename().string();
+        worker_stage_msg_        = "Opening Project";
+        worker_detail_msg_       = "Loading " + project_path.filename().string() + "...";
+        worker_error_.clear();
+        worker_cancelled_notice_ = false;
+        completed_session_.reset();
+        completed_single_stem_.reset();
+        completed_dereverb_vocals_.reset();
+        completed_reanalyze_chords_.reset();
+        completed_loaded_project_.reset();
+        completed_downloaded_models_dir_.clear();
+    }
+    status_msg_ = "Opening project: " + project_path.filename().string() + "...";
+
+    worker_thread_ = std::thread([this, project_path]() {
+        try {
+            auto prog_cb = [this](float p, const std::string& stage, const std::string& detail) {
+                worker_progress_.store(std::clamp(p, 0.0f, 0.99f), std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                if (!stage.empty())  worker_stage_msg_  = stage;
+                if (!detail.empty()) worker_detail_msg_ = detail;
+            };
+
+            StemProject loaded = load_project(project_path, prog_cb, &worker_cancel_requested_);
+            CompletedLoadedProject done;
+            done.origin       = LoadedProjectOrigin::ProjectFile;
+            done.project      = std::move(loaded);
+            done.project_path = project_path;
+
+            prog_cb(0.82f, "Building Waveforms", "Generating source waveform...");
+            done.source_waveform = build_waveform_envelope(done.project.session.source_audio, 256);
+            const auto& act_st   = done.project.session.active_stems();
+            for (int s = 0; s < kNumStems; ++s) {
+                if (worker_cancel_requested_.load(std::memory_order_acquire)) break;
+                const size_t idx = static_cast<size_t>(s);
+                if (!act_st[idx].empty()) {
+                    prog_cb(0.84f + 0.09f * (static_cast<float>(s) / static_cast<float>(kNumStems)),
+                            "Building Waveforms",
+                            std::string("Rendering ") + kStemRouting[idx].display_name + " waveform...");
+                    done.stem_waveforms[idx] = build_waveform_envelope(act_st[idx], 256);
+                }
+            }
+            if (!worker_cancel_requested_.load(std::memory_order_acquire) &&
+                done.project.session.harmony.analyzed &&
+                !done.project.session.harmony.chords.empty()) {
+                prog_cb(0.95f, "Synthesizing Chords", "Preparing chords preview track...");
+                done.project.session.rebuild_chords_synth_audio();
+                done.chords_waveform  = build_waveform_envelope(done.project.session.chords_synth_audio, 256);
+                done.chords_synth_sig = compute_chords_synth_signature(done.project.session);
+            }
+
+            if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                worker_cancelled_notice_ = true;
+            } else {
+                worker_progress_.store(0.99f, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                completed_loaded_project_ = std::move(done);
+            }
+        } catch (const std::exception& e) {
+            std::lock_guard<std::mutex> lk(worker_mutex_);
+            if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                worker_cancelled_notice_ = true;
+            } else {
+                worker_error_ = e.what();
+            }
+        }
+        worker_busy_.store(false, std::memory_order_release);
+    });
+}
+
 void WorkstationUI::start_open_recent_backup_async(const std::filesystem::path& song_dir) {
     if (is_busy() || song_dir.empty()) return;
     if (worker_thread_.joinable()) worker_thread_.join();
@@ -2046,32 +2373,76 @@ void WorkstationUI::start_open_recent_backup_async(const std::filesystem::path& 
 
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
-    worker_progress_.store(0.15f, std::memory_order_relaxed);
+    worker_progress_.store(0.03f, std::memory_order_relaxed);
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_           = song_dir.filename().string();
-        worker_stage_msg_           = "Opening Recent Backup";
-        worker_detail_msg_          = "Loading source, stems & edits from " + song_dir.filename().string() + "...";
+        worker_job_title_        = song_dir.filename().string();
+        worker_stage_msg_        = "Opening Recent Backup";
+        worker_detail_msg_       = "Loading " + song_dir.filename().string() + "...";
         worker_error_.clear();
-        worker_cancelled_notice_    = false;
+        worker_cancelled_notice_ = false;
         completed_session_.reset();
         completed_single_stem_.reset();
+        completed_dereverb_vocals_.reset();
+        completed_reanalyze_chords_.reset();
         completed_loaded_project_.reset();
-        completed_loaded_backup_dir_.clear();
         completed_downloaded_models_dir_.clear();
     }
+    status_msg_ = "Opening recent backup: " + song_dir.filename().string() + "...";
 
     worker_thread_ = std::thread([this, song_dir]() {
         try {
-            StemProject loaded = load_song_backup(song_dir);
-            worker_progress_.store(0.95f, std::memory_order_relaxed);
-            std::lock_guard<std::mutex> lk(worker_mutex_);
-            completed_loaded_project_    = std::move(loaded);
-            completed_loaded_backup_dir_ = song_dir;
+            auto prog_cb = [this](float p, const std::string& stage, const std::string& detail) {
+                worker_progress_.store(std::clamp(p, 0.0f, 0.99f), std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                if (!stage.empty())  worker_stage_msg_  = stage;
+                if (!detail.empty()) worker_detail_msg_ = detail;
+            };
+
+            StemProject loaded = load_song_backup(song_dir, prog_cb, &worker_cancel_requested_);
+            CompletedLoadedProject done;
+            done.origin     = LoadedProjectOrigin::SongBackup;
+            done.project    = std::move(loaded);
+            done.backup_dir = song_dir;
+
+            prog_cb(0.82f, "Building Waveforms", "Generating source waveform...");
+            done.source_waveform = build_waveform_envelope(done.project.session.source_audio, 256);
+            const auto& act_st   = done.project.session.active_stems();
+            for (int s = 0; s < kNumStems; ++s) {
+                if (worker_cancel_requested_.load(std::memory_order_acquire)) break;
+                const size_t idx = static_cast<size_t>(s);
+                if (!act_st[idx].empty()) {
+                    prog_cb(0.84f + 0.09f * (static_cast<float>(s) / static_cast<float>(kNumStems)),
+                            "Building Waveforms",
+                            std::string("Rendering ") + kStemRouting[idx].display_name + " waveform...");
+                    done.stem_waveforms[idx] = build_waveform_envelope(act_st[idx], 256);
+                }
+            }
+            if (!worker_cancel_requested_.load(std::memory_order_acquire) &&
+                done.project.session.harmony.analyzed &&
+                !done.project.session.harmony.chords.empty()) {
+                prog_cb(0.95f, "Synthesizing Chords", "Preparing chords preview track...");
+                done.project.session.rebuild_chords_synth_audio();
+                done.chords_waveform  = build_waveform_envelope(done.project.session.chords_synth_audio, 256);
+                done.chords_synth_sig = compute_chords_synth_signature(done.project.session);
+            }
+
+            if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                worker_cancelled_notice_ = true;
+            } else {
+                worker_progress_.store(0.99f, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                completed_loaded_project_ = std::move(done);
+            }
         } catch (const std::exception& e) {
             std::lock_guard<std::mutex> lk(worker_mutex_);
-            worker_error_ = e.what();
+            if (worker_cancel_requested_.load(std::memory_order_acquire)) {
+                worker_cancelled_notice_ = true;
+            } else {
+                worker_error_ = e.what();
+            }
         }
         worker_busy_.store(false, std::memory_order_release);
     });
@@ -2156,7 +2527,6 @@ void WorkstationUI::start_download_models_async(
         completed_session_.reset();
         completed_single_stem_.reset();
         completed_loaded_project_.reset();
-        completed_loaded_backup_dir_.clear();
         completed_downloaded_models_dir_.clear();
         model_dl_log_.clear();
         model_dl_log_.push_back("Models not found — running " + model_setup_.downloader_script_path.string());
@@ -2326,9 +2696,8 @@ void WorkstationUI::poll_worker_and_queued_actions() {
         std::optional<CompletedSingleStem>     done_stem;
         std::optional<CompletedDereverbVocals>  done_derev;
         std::optional<CompletedReanalyzeChords> done_reharm;
-        std::optional<StemProject>              done_loaded_proj;
-        std::filesystem::path                  done_loaded_dir;
-        std::filesystem::path                  done_models_dir;
+        std::optional<CompletedLoadedProject>   done_loaded_proj;
+        std::filesystem::path                   done_models_dir;
         std::string err_msg;
         bool was_cancelled = false;
         {
@@ -2351,9 +2720,7 @@ void WorkstationUI::poll_worker_and_queued_actions() {
             }
             if (completed_loaded_project_.has_value()) {
                 done_loaded_proj = std::move(completed_loaded_project_);
-                done_loaded_dir  = std::move(completed_loaded_backup_dir_);
                 completed_loaded_project_.reset();
-                completed_loaded_backup_dir_.clear();
             }
             if (!completed_downloaded_models_dir_.empty()) {
                 done_models_dir = std::move(completed_downloaded_models_dir_);
@@ -2388,11 +2755,16 @@ void WorkstationUI::poll_worker_and_queued_actions() {
                 sess.harmony     = std::move(done_reharm->after);
                 capo_sugg_dirty_ = true;
                 simp_cache_sig_  = 0;
+                auto_guitar_setup_applied_live_ = false;
+                auto_guitar_setup_user_locked_  = false;
+                std::string auto_note;
+                const bool switched = maybe_auto_apply_guitar_setup(/*is_final_analysis=*/true, 1.0, &auto_note);
                 history_.record_applied(std::make_unique<HarmonyTransitionCommand>(
                     "Re-Analyze Chords", std::move(done_reharm->before), sess.harmony));
                 ensure_chords_synth_synced();
                 status_msg_ = "Re-analyzed chords (" + sess.harmony.key.label(tr) + ", " +
-                              std::to_string(sess.harmony.chords.size()) + " chords).";
+                              std::to_string(sess.harmony.chords.size()) + " chords)" +
+                              (switched && !auto_note.empty() ? (" — Guitar: " + auto_note) : std::string{}) + ".";
             }
         } else if (done_derev.has_value() && has_session_) {
             clear_live_job_visuals();
@@ -2429,14 +2801,217 @@ void WorkstationUI::poll_worker_and_queued_actions() {
             status_msg_ = msg;
         } else if (done_loaded_proj.has_value()) {
             clear_live_job_visuals();
-            active_backup_dir_ = done_loaded_dir;
-            set_project(std::move(*done_loaded_proj), {}, true);
-            if (song_backup_enabled_) {
-                save_active_song_backup_metadata(false);
-                refresh_recent_song_backups();
+            auto done = std::move(*done_loaded_proj);
+            if (done.origin == LoadedProjectOrigin::StartupRestore) {
+                startup_restore_in_flight_ = false;
+                if (!done.has_session) {
+                    if (!done.warning_msg.empty()) status_msg_ = done.warning_msg;
+                } else {
+                    project_              = std::move(done.project);
+                    current_project_path_ = std::move(done.project_path);
+                    has_session_          = true;
+                    history_.clear();
+                    audio_cache_id_ = done.audio_cache_id;
+                    {
+                        std::lock_guard<std::mutex> lk(cache_mutex_);
+                        audio_cache_written_id_ = done.audio_cache_id;
+                    }
+                    if (project_.session.workflow_stage == WorkflowStage::Empty) {
+                        bool has_stems = false;
+                        for (const auto& sb : project_.session.stems_audio) {
+                            if (!sb.empty()) { has_stems = true; break; }
+                        }
+                        project_.session.workflow_stage = has_stems ? WorkflowStage::Studio : WorkflowStage::BeatSetup;
+                    }
+                    if (project_.session.workflow_stage >= WorkflowStage::Studio && project_.session.extracted_stem_mask == 0) {
+                        uint16_t inferred = 0;
+                        for (int s = 0; s < kNumStems; ++s) {
+                            const size_t idx = static_cast<size_t>(s);
+                            if (!project_.session.stems_audio[idx].empty() && project_.session.stem_rms_db[idx] > -58.0f) {
+                                inferred |= static_cast<uint16_t>(1u << s);
+                            }
+                        }
+                        project_.session.extracted_stem_mask = inferred;
+                    }
+                    if (project_.session.source_beat_grid.beats_sec.empty()) {
+                        project_.session.source_beat_grid = project_.session.beat_grid;
+                    }
+                    if (project_.session.initial_beat_grid.beats_sec.empty()) {
+                        project_.session.initial_beat_grid = project_.session.source_beat_grid;
+                    }
+                    if (project_.session.song_end_sec <= project_.session.song_start_sec + 0.1) {
+                        project_.session.song_start_sec = 0.0;
+                        project_.session.song_end_sec   = !project_.session.source_audio.empty()
+                                                              ? project_.session.source_audio.duration_sec()
+                                                              : project_.session.duration_sec;
+                    }
+                    view_stage_ = project_.ui.view_stage;
+                    if (view_stage_ == WorkflowStage::Empty ||
+                        (view_stage_ == WorkflowStage::Studio && project_.session.workflow_stage < WorkflowStage::Studio)) {
+                        view_stage_ = project_.session.workflow_stage;
+                    }
+                    apply_ui_state_from_project(project_.ui);
+                    auto_guitar_setup_user_locked_  = (project_.ui.guitar_capo_fret != 0 || project_.ui.guitar_tuning != 0);
+                    auto_guitar_setup_applied_live_ = true;
+                    if (selected_pivot_index_ >= static_cast<int>(project_.session.source_beat_grid.bar_pivots.size())) {
+                        selected_pivot_index_ = std::max(0, static_cast<int>(project_.session.source_beat_grid.bar_pivots.size()) - 1);
+                    }
+                    need_zoom_to_fit_      = false;
+                    capo_sugg_dirty_       = true;
+                    simp_cache_sig_        = 0;
+                    chord_edge_drag_kind_  = ChordEdgeKind::None;
+                    chord_edge_drag_idx_   = -1;
+                    chord_edge_drag_moved_ = false;
+                    chord_edit_idx_        = -1;
+
+                    // O(1) handoff of precomputed waveforms & chord synth audio from worker thread!
+                    source_waveform_  = std::move(done.source_waveform);
+                    waveforms_        = std::move(done.stem_waveforms);
+                    chords_waveform_  = std::move(done.chords_waveform);
+                    chords_synth_sig_ = done.chords_synth_sig;
+                    if (!project_.session.chords_synth_audio.empty()) {
+                        audio_.update_chords_synth_audio(project_.session.chords_synth_audio);
+                        audio_.sync_chords_mixer(project_.session.chords_mixer);
+                    } else {
+                        ensure_chords_synth_synced();
+                    }
+
+                    sync_audio_to_view_stage();
+                    audio_.set_metronome(project_.ui.metronome_enabled);
+                    audio_.set_metronome_volume(project_.ui.metronome_volume);
+                    const double active_dur = (view_stage_ == WorkflowStage::BeatSetup)
+                                                  ? std::max(0.0, project_.session.source_audio.duration_sec())
+                                                  : std::max(0.0, project_.session.active_duration_sec());
+                    audio_.seek_seconds(std::clamp(project_.ui.playhead_sec, 0.0, active_dur));
+
+                    if (song_backup_enabled_ && !backup_root_dir_.empty() && !project_.session.source_path.empty()) {
+                        active_backup_dir_ = resolve_song_backup_dir(backup_root_dir_, project_.session.source_path);
+                    }
+                    sync_ui_state_to_project();
+                    last_saved_state_json_ = serialize_current_last_state_json(nullptr);
+                    last_autosave_tp_      = std::chrono::steady_clock::now();
+
+                    const std::string title = project_.session.source_path.empty()
+                                                  ? std::string("previous session")
+                                                  : project_.session.source_path.filename().string();
+                    status_msg_ = done.warning_msg.empty()
+                                      ? ("Restored last session: " + title)
+                                      : ("Restored " + title + " — " + done.warning_msg);
+                }
+            } else {
+                // Fast O(1) handoff for SongBackup or ProjectFile!
+                startup_restore_in_flight_ = false;
+                auto apply_precomputed = [&](StemProject proj, const std::filesystem::path& proj_path) {
+                    project_              = std::move(proj);
+                    current_project_path_ = proj_path;
+                    has_session_          = true;
+                    history_.clear();
+                    if (project_.session.workflow_stage == WorkflowStage::Empty) {
+                        bool has_stems = false;
+                        for (const auto& sb : project_.session.stems_audio) {
+                            if (!sb.empty()) { has_stems = true; break; }
+                        }
+                        project_.session.workflow_stage = has_stems ? WorkflowStage::Studio : WorkflowStage::BeatSetup;
+                    }
+                    if (project_.session.workflow_stage >= WorkflowStage::Studio && project_.session.extracted_stem_mask == 0) {
+                        uint16_t inferred = 0;
+                        for (int s = 0; s < kNumStems; ++s) {
+                            const size_t idx = static_cast<size_t>(s);
+                            if (!project_.session.stems_audio[idx].empty() && project_.session.stem_rms_db[idx] > -58.0f) {
+                                inferred |= static_cast<uint16_t>(1u << s);
+                            }
+                        }
+                        project_.session.extracted_stem_mask = inferred;
+                    }
+                    if (project_.session.source_beat_grid.beats_sec.empty()) {
+                        project_.session.source_beat_grid = project_.session.beat_grid;
+                    }
+                    if (project_.session.initial_beat_grid.beats_sec.empty()) {
+                        project_.session.initial_beat_grid = project_.session.source_beat_grid;
+                    }
+                    if (project_.session.song_end_sec <= project_.session.song_start_sec + 0.1) {
+                        project_.session.song_start_sec = 0.0;
+                        project_.session.song_end_sec   = !project_.session.source_audio.empty()
+                                                              ? project_.session.source_audio.duration_sec()
+                                                              : project_.session.duration_sec;
+                    }
+                    apply_ui_state_from_project(project_.ui);
+                    auto_guitar_setup_user_locked_  = (project_.ui.guitar_capo_fret != 0 || project_.ui.guitar_tuning != 0);
+                    auto_guitar_setup_applied_live_ = true;
+                    view_stage_ = (project_.ui.view_stage != WorkflowStage::Empty &&
+                                   !(project_.ui.view_stage == WorkflowStage::Studio && project_.session.workflow_stage < WorkflowStage::Studio))
+                                      ? project_.ui.view_stage
+                                      : project_.session.workflow_stage;
+                    need_zoom_to_fit_      = false;
+                    capo_sugg_dirty_       = true;
+                    simp_cache_sig_        = 0;
+                    chord_edge_drag_kind_  = ChordEdgeKind::None;
+                    chord_edge_drag_idx_   = -1;
+                    chord_edge_drag_moved_ = false;
+                    chord_edit_idx_        = -1;
+
+                    if (view_stage_ == WorkflowStage::Studio) {
+                        const auto& stems = project_.session.active_stems();
+                        if (stems[static_cast<size_t>(project_.ui.selected_stem)].empty() ||
+                            project_.session.stem_rms_db[static_cast<size_t>(project_.ui.selected_stem)] < -50.0f) {
+                            int best = static_cast<int>(StemKind::Vocals);
+                            float best_rms = -120.0f;
+                            for (int s = 0; s < kNumStems; ++s) {
+                                if (!stems[static_cast<size_t>(s)].empty() && project_.session.stem_rms_db[static_cast<size_t>(s)] > best_rms) {
+                                    best_rms = project_.session.stem_rms_db[static_cast<size_t>(s)];
+                                    best     = s;
+                                }
+                            }
+                            project_.ui.selected_stem = static_cast<StemKind>(best);
+                        }
+                    }
+
+                    source_waveform_  = std::move(done.source_waveform);
+                    waveforms_        = std::move(done.stem_waveforms);
+                    chords_waveform_  = std::move(done.chords_waveform);
+                    chords_synth_sig_ = done.chords_synth_sig;
+                    if (!project_.session.chords_synth_audio.empty()) {
+                        audio_.update_chords_synth_audio(project_.session.chords_synth_audio);
+                        audio_.sync_chords_mixer(project_.session.chords_mixer);
+                    } else {
+                        ensure_chords_synth_synced();
+                    }
+                    sync_audio_to_view_stage();
+                    audio_.set_metronome(project_.ui.metronome_enabled);
+                    audio_.set_metronome_volume(project_.ui.metronome_volume);
+                    const double active_dur = (view_stage_ == WorkflowStage::BeatSetup)
+                                                  ? std::max(0.0, project_.session.source_audio.duration_sec())
+                                                  : std::max(0.0, project_.session.active_duration_sec());
+                    audio_.seek_seconds(std::clamp(project_.ui.playhead_sec, 0.0, active_dur));
+                    schedule_audio_cache_sync();
+                };
+
+                if (done.origin == LoadedProjectOrigin::SongBackup) {
+                    active_backup_dir_ = done.backup_dir;
+                    apply_precomputed(std::move(done.project), {});
+                    if (song_backup_enabled_) {
+                        save_active_song_backup_metadata(false);
+                        refresh_recent_song_backups();
+                    }
+                    last_autosave_tp_ = {};
+                    status_msg_       = "Opened recent backup: " + done.backup_dir.filename().string();
+                } else {
+                    const auto proj_path = done.project_path;
+                    apply_precomputed(std::move(done.project), proj_path);
+                    if (song_backup_enabled_ && !backup_root_dir_.empty()) {
+                        active_backup_dir_ = resolve_song_backup_dir(
+                            backup_root_dir_,
+                            project_.session.source_path.empty() ? proj_path : project_.session.source_path);
+                        SongBackupWriteOptions bopts;
+                        bopts.write_source_copy = true;
+                        bopts.write_stems       = (project_.session.workflow_stage >= WorkflowStage::Studio);
+                        bopts.write_chord_chart = true;
+                        schedule_song_backup_sync(bopts);
+                    }
+                    last_autosave_tp_ = {};
+                    status_msg_       = "Opened project: " + proj_path.filename().string();
+                }
             }
-            last_autosave_tp_ = {};
-            status_msg_       = "Opened recent backup: " + done_loaded_dir.filename().string();
         } else if (done_stem.has_value() && has_session_) {
             clear_live_job_visuals();
             const size_t idx = static_cast<size_t>(done_stem->stem);
@@ -2483,11 +3058,18 @@ void WorkstationUI::poll_worker_and_queued_actions() {
             const bool is_new_audio = (next_proj.session.workflow_stage == WorkflowStage::BeatSetup);
             if (is_new_audio) {
                 next_proj.ui.guitar_capo_fret = 0;
+                next_proj.ui.guitar_tuning    = 0;
+                auto_guitar_setup_applied_live_ = false;
+                auto_guitar_setup_user_locked_  = false;
             }
             const auto keep_path  = is_new_audio
                                         ? std::filesystem::path{}
                                         : current_project_path_;
             set_project(std::move(next_proj), keep_path);
+            std::string auto_guitar_note;
+            if (finished_kind == ActiveJobKind::SeparateStems) {
+                maybe_auto_apply_guitar_setup(/*is_final_analysis=*/true, 1.0, &auto_guitar_note);
+            }
             if (song_backup_enabled_ && !backup_root_dir_.empty()) {
                 if (is_new_audio || active_backup_dir_.empty()) {
                     active_backup_dir_ = resolve_song_backup_dir(backup_root_dir_, project_.session.source_path);
@@ -2510,10 +3092,13 @@ void WorkstationUI::poll_worker_and_queued_actions() {
                               project_.session.beat_grid.beat_unit);
                 status_msg_ = msg;
             } else if (project_.session.tempo_warp.enabled) {
-                char msg[160];
-                std::snprintf(msg, sizeof(msg), "Studio Ready — Tempo Straightened to %.2f BPM (phase-locked).",
-                              project_.session.tempo_warp.target_bpm);
+                char msg[192];
+                std::snprintf(msg, sizeof(msg), "Studio Ready — Tempo Straightened to %.2f BPM%s.",
+                              project_.session.tempo_warp.target_bpm,
+                              auto_guitar_note.empty() ? " (phase-locked)" : (" | Guitar: " + auto_guitar_note).c_str());
                 status_msg_ = msg;
+            } else if (!auto_guitar_note.empty()) {
+                status_msg_ = "Stems ready — auto-applied Guitar " + auto_guitar_note + " (Ctrl+E to export).";
             } else {
                 status_msg_ = "Stems ready — mix, paint duck regions, inspect chords & guitar capo, or press Ctrl+E to export.";
             }
@@ -2555,6 +3140,14 @@ void WorkstationUI::poll_worker_and_queued_actions() {
                                              ? err_msg
                                              : "Model download was cancelled before completion. Click Retry to resume downloading.";
                 }
+            } else if (failed_kind == ActiveJobKind::LoadBackup) {
+                const bool was_startup = startup_restore_in_flight_;
+                startup_restore_in_flight_ = false;
+                clear_live_job_visuals();
+                status_msg_ = !err_msg.empty()
+                                  ? ("Load failed: " + err_msg)
+                                  : (was_startup ? "Session restore cancelled — ready to open a song." : "Project load cancelled.");
+                return;
             } else {
                 clear_live_job_visuals();
             }
@@ -2562,8 +3155,9 @@ void WorkstationUI::poll_worker_and_queued_actions() {
         }
     }
 
-    // 2. Drain external file drop / native dialog queue (wait while first-run model download is still running!)
-    if (!(is_busy() && active_job_kind_ == ActiveJobKind::DownloadModels) &&
+    // 2. Drain external file drop / native dialog queue (wait while model download or project restore is running!)
+    if (!(is_busy() && (active_job_kind_ == ActiveJobKind::DownloadModels ||
+                        active_job_kind_ == ActiveJobKind::LoadBackup)) &&
         !(model_setup_checked_ && !model_setup_.models_ready)) {
         std::vector<QueuedExternalAction> pending;
         {
@@ -2581,7 +3175,7 @@ void WorkstationUI::poll_worker_and_queued_actions() {
             } else if (act.action == "export_chords") {
                 export_chord_chart_file(act.path, export_chords_roman_);
             } else if (act.action == "open_project" || act.path.extension() == ".stem" || act.path.extension() == ".json") {
-                load_project_file(act.path);
+                start_load_project_file_async(act.path);
             } else {
                 start_open_audio_async(act.path);
             }
@@ -2669,14 +3263,14 @@ void WorkstationUI::handle_global_shortcuts() {
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_E) && view_stage_ == WorkflowStage::Studio) {
         open_export_modal();
     }
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) {
+    if (!is_any_timeline_drag_active() && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Z)) {
         if (io.KeyShift) {
             if (history_.redo(project_.session)) apply_undo_redo_sync();
         } else {
             if (history_.undo(project_.session)) apply_undo_redo_sync();
         }
     }
-    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) {
+    if (!is_any_timeline_drag_active() && io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Y)) {
         if (history_.redo(project_.session)) apply_undo_redo_sync();
     }
 
@@ -2877,15 +3471,24 @@ void WorkstationUI::render_top_toolbar() {
                 ImGui::BeginDisabled(!fission_small_installed_);
                 ImGui::RadioButton("Stem Fission Small (4s Fast SOTA)", &separator_model_mode_, 5);
                 ImGui::EndDisabled();
-                ImGui::BeginDisabled(!fission_large_installed_);
-                ImGui::RadioButton("Stem Fission Large (4s Studio SOTA)", &separator_model_mode_, 6);
-                ImGui::EndDisabled();
                 ImGui::BeginDisabled(!fission_small_installed_ && !fission_large_installed_);
                 ImGui::RadioButton("Stem Fission + HTDemucs (6s SOTA)", &separator_model_mode_, 7);
                 ImGui::EndDisabled();
-                if (!fission_small_installed_ || !fission_large_installed_ || !fission_dereverb_installed_) {
-                    if (ImGui::SmallButton("Install Stem Fission Models (~2.5 GB)")) {
+                ImGui::BeginDisabled(!fission_large_installed_);
+                ImGui::RadioButton("Stem Fission Large (4s Optional, Very Slow)", &separator_model_mode_, 6);
+                ImGui::EndDisabled();
+                if (!fission_large_installed_ && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Optional model (~1.1 GB GGUF) — highest quality but very slow.\nInstall below or run: download_models.py --models fission_large");
+                }
+                if (!fission_small_installed_ || !fission_dereverb_installed_) {
+                    if (ImGui::SmallButton("Install Stem Fission Small + De-Reverb (~1.4 GB)")) {
                         start_download_models_subset_async("fission");
+                        ImGui::CloseCurrentPopup();
+                    }
+                }
+                if (!fission_large_installed_) {
+                    if (ImGui::SmallButton("Install Optional v1-Large (~1.1 GB, slow)")) {
+                        start_download_models_subset_async("fission_large");
                         ImGui::CloseCurrentPopup();
                     }
                 }
@@ -3304,11 +3907,13 @@ void WorkstationUI::render_status_bar() {
 void WorkstationUI::render_empty_landing() {
     const auto& th   = current_daw_theme();
     const ImVec2 av  = ImGui::GetContentRegionAvail();
+    const bool loading_project    = is_busy() && (active_job_kind_ == ActiveJobKind::LoadBackup);
     const bool models_downloading = is_busy() && (active_job_kind_ == ActiveJobKind::DownloadModels);
     const bool models_missing     = model_setup_checked_ && !model_setup_.models_ready;
     const bool show_model_setup   = models_downloading || models_missing;
     const float cw   = std::min(680.0f, std::max(360.0f, av.x - 24.0f));
-    const float ch   = std::min(show_model_setup ? 426.0f : 358.0f, std::max(280.0f, av.y - 24.0f));
+    const float ch   = std::min(show_model_setup ? 426.0f : (loading_project ? 310.0f : 358.0f),
+                                std::max(260.0f, av.y - 24.0f));
     ImGui::SetCursorPos(ImVec2(std::max(12.0f, std::floor((av.x - cw) * 0.5f)),
                                std::max(12.0f, std::floor((av.y - ch) * 0.5f))));
 
@@ -3334,6 +3939,101 @@ void WorkstationUI::render_empty_landing() {
     ImGui::Spacing();
 
     const float inner_w = cw - 52.0f;
+    if (loading_project) {
+        const float p         = std::clamp(worker_progress_.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        const bool cancelling = is_cancelling();
+        std::string title, stage, detail;
+        {
+            std::lock_guard<std::mutex> lk(worker_mutex_);
+            title  = worker_job_title_;
+            stage  = worker_stage_msg_;
+            detail = worker_detail_msg_;
+        }
+        const double elapsed_s = std::max(
+            0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - worker_start_tp_).count());
+
+        const ImVec4 lead_c = cancelling ? th.danger : th.accent;
+        ImGui::TextColored(lead_c, "%s",
+                           cancelling ? "Cancelling Session Load..."
+                                      : (stage.empty() ? "Restoring Previous Session" : stage.c_str()));
+        if (!title.empty()) {
+            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
+            ImGui::TextColored(th.text_primary, "%s", title.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        ImGui::Spacing();
+
+        // Crisp full-width loading progress bar with shimmer & high-contrast percentage + elapsed time
+        const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+        const float  bh  = 24.0f;
+        const ImVec2 bp1(bp0.x + inner_w, bp0.y + bh);
+        dl->AddRectFilled(bp0, bp1, detail::to_u32(th.bg_canvas), 5.0f);
+        const float fill_w = std::max(p > 0.005f ? 6.0f : 0.0f, inner_w * p);
+        if (fill_w > 0.0f) {
+            const ImVec2 fp1(bp0.x + fill_w, bp1.y);
+            dl->AddRectFilled(bp0, fp1, detail::to_u32(lead_c, th.is_light ? 0.88f : 0.84f), 5.0f);
+            if (!cancelling && fill_w > 24.0f) {
+                const float sweep = static_cast<float>(std::fmod(ImGui::GetTime() * 0.85, 1.4)) - 0.2f;
+                const float gx0   = bp0.x + sweep * fill_w;
+                dl->PushClipRect(bp0, fp1, true);
+                dl->AddRectFilledMultiColor(ImVec2(gx0, bp0.y), ImVec2(gx0 + 38.0f, bp1.y),
+                                            detail::to_u32(ImVec4(1, 1, 1, 0), 0.0f),
+                                            detail::to_u32(ImVec4(1, 1, 1, 1), 0.22f),
+                                            detail::to_u32(ImVec4(1, 1, 1, 1), 0.22f),
+                                            detail::to_u32(ImVec4(1, 1, 1, 0), 0.0f));
+                dl->PopClipRect();
+            }
+        }
+        dl->AddRect(bp0, bp1, detail::to_u32(th.border, 0.88f), 5.0f);
+
+        char pct_lbl[64];
+        if (cancelling) {
+            std::snprintf(pct_lbl, sizeof(pct_lbl), "CANCELLING...");
+        } else {
+            std::snprintf(pct_lbl, sizeof(pct_lbl), "%.0f%%  (%02d:%02d)",
+                          p * 100.0f, static_cast<int>(elapsed_s) / 60, static_cast<int>(elapsed_s) % 60);
+        }
+        if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
+        const ImVec2 ts = ImGui::CalcTextSize(pct_lbl);
+        const float tx  = bp0.x + (inner_w - ts.x) * 0.5f;
+        const float ty  = bp0.y + (bh - ts.y) * 0.5f;
+        const float sx  = bp0.x + fill_w;
+        if (fill_w > 0.5f) {
+            dl->PushClipRect(bp0, ImVec2(sx, bp1.y), true);
+            dl->AddText(ImVec2(tx, ty), detail::to_u32(detail::contrast_ink(lead_c)), pct_lbl);
+            dl->PopClipRect();
+        }
+        if (sx < bp1.x - 0.5f) {
+            dl->PushClipRect(ImVec2(sx, bp0.y), bp1, true);
+            dl->AddText(ImVec2(tx, ty), detail::to_u32(th.text_primary), pct_lbl);
+            dl->PopClipRect();
+        }
+        if (ui_fonts().mono) ImGui::PopFont();
+        ImGui::Dummy(ImVec2(inner_w, bh));
+
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", detail.empty() ? "Reading audio cache and preparing studio tracks..." : detail.c_str());
+
+        ImGui::Spacing();
+        ImGui::Spacing();
+        ImGui::BeginDisabled(cancelling);
+        ImGui::PushStyleColor(ImGuiCol_Button, th.bg_button);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::mix_col(th.bg_button, th.danger, 0.35f));
+        ImGui::PushStyleColor(ImGuiCol_Text, th.text_primary);
+        if (ImGui::Button(cancelling ? "Stopping..." : "Cancel & Start Fresh", ImVec2(178.0f, 32.0f))) {
+            cancel_active_job();
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, 12.0f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.0f);
+        ImGui::TextDisabled("Press Esc anytime to cancel");
+
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        return;
+    }
     if (show_model_setup) {
         if (models_downloading) {
             ImGui::TextColored(th.accent, "First-Run Setup — Downloading Required AI Models");
@@ -4000,6 +4700,36 @@ void WorkstationUI::render_beat_setup_stage() {
         }
     }
 
+    // While Ctrl-dragging a pivot, render faint accent ticks for that pivot's own BPM snap grid
+    if (!live_beat_scan && beat_drag_target_ == BeatDragTarget::PivotMarker && beat_drag_moved_ &&
+        beat_drag_snap_kind_ == PivotDragSnapKind::BpmGrid &&
+        beat_drag_index_ < beat_drag_before_.source_beat_grid.bar_pivots.size()) {
+        const auto& orig_pv  = beat_drag_before_.source_beat_grid.bar_pivots[beat_drag_index_];
+        const double beat_s  = 60.0 / std::clamp(orig_pv.bpm > 1.0 ? orig_pv.bpm : 120.0, 30.0, 300.0);
+        const double step_b  = (snap_grid_div_ == SnapGridDiv::Bar)
+                                   ? static_cast<double>(std::clamp(orig_pv.beats_per_bar, 1, 16))
+                                   : ((snap_grid_div_ == SnapGridDiv::HalfBeat)
+                                          ? 0.5
+                                          : ((snap_grid_div_ == SnapGridDiv::QuarterBeat) ? 0.25 : 1.0));
+        const double step_s  = beat_s * step_b;
+        if (step_s * px_per_s >= 5.0) {
+            const long long k0 = static_cast<long long>(std::floor((view_t0 - orig_pv.time_sec) / step_s));
+            const long long k1 = static_cast<long long>(std::ceil((view_t1 - orig_pv.time_sec) / step_s));
+            for (long long k = k0; k <= k1; ++k) {
+                const double gt = orig_pv.time_sec + static_cast<double>(k) * step_s;
+                if (gt < 0.0 || gt > src_dur) continue;
+                const float gx = time_to_x(gt);
+                const bool is_bar_step = (orig_pv.beats_per_bar > 0) &&
+                                         (std::abs(std::fmod(static_cast<double>(k) * step_b,
+                                                             static_cast<double>(orig_pv.beats_per_bar))) < 1e-3);
+                dl->AddLine(ImVec2(gx, is_bar_step ? (r_max.y - 12.0f) : (r_max.y - 7.0f)),
+                            ImVec2(gx, r_max.y),
+                            detail::to_u32(th.accent, is_bar_step ? 0.85f : 0.48f),
+                            is_bar_step ? 1.5f : 1.0f);
+            }
+        }
+    }
+
     const ImVec4 gold_pivot = detail::legible_gold(th);
     float last_bar_lbl_x = -1e9f;
     if (!grid.downbeats_sec.empty()) {
@@ -4011,29 +4741,46 @@ void WorkstationUI::render_beat_setup_stage() {
             size_t piv_idx     = 0;
             const bool is_piv  = is_bar_pivot(grid, bt, &piv_idx, 0.025);
             const bool is_sel  = is_piv && (static_cast<int>(piv_idx) == selected_pivot_index_);
+            const bool is_drag_piv = is_piv && (beat_drag_target_ == BeatDragTarget::PivotMarker) &&
+                                     (beat_drag_live_piv_idx_ == piv_idx);
             const bool is_hov  =
-                (is_piv && ((hov_pre.target == BeatDragTarget::PivotMarker && hov_pre.index == piv_idx) ||
-                            (beat_drag_target_ == BeatDragTarget::PivotMarker && beat_drag_index_ == piv_idx))) ||
+                (is_piv && ((hov_pre.target == BeatDragTarget::PivotMarker && hov_pre.index == piv_idx) || is_drag_piv)) ||
                 (!is_piv && hov_pre.target == BeatDragTarget::ShadowMarker && hov_pre.index == bar_i);
             const float cy     = r_max.y - 11.0f;
 
             if (is_piv) {
                 const auto& pv     = grid.bar_pivots[piv_idx];
-                const ImVec4 pv_v  = (is_sel || is_hov) ? detail::hover_shift(gold_pivot, th.is_light, is_hov ? 0.18f : 0.09f) : gold_pivot;
+                const bool merging = is_drag_piv && beat_drag_moved_ &&
+                                     beat_drag_snap_kind_ == PivotDragSnapKind::OtherPivotMerge;
+                const bool snapped = is_drag_piv && beat_drag_moved_ &&
+                                     beat_drag_snap_kind_ != PivotDragSnapKind::None && !merging;
+                const ImVec4 pv_v  = merging
+                                         ? th.danger
+                                         : ((is_sel || is_hov) ? detail::hover_shift(gold_pivot, th.is_light, is_hov ? 0.18f : 0.09f)
+                                                               : gold_pivot);
                 const ImU32 line_c = detail::to_u32(pv_v, 1.0f);
                 if (is_hov) {
-                    dl->AddLine(ImVec2(x, r_min.y + 18.0f), ImVec2(x, w_max.y), detail::to_u32(pv_v, 0.30f), 7.0f);
+                    dl->AddLine(ImVec2(x, r_min.y + 18.0f), ImVec2(x, w_max.y),
+                                detail::to_u32(pv_v, merging ? 0.42f : 0.30f), merging ? 9.0f : 7.0f);
                 }
                 dl->AddLine(ImVec2(x, r_min.y + 18.0f), ImVec2(x, w_max.y), line_c, is_hov ? 3.0f : (is_sel ? 2.4f : 1.8f));
                 const float dx_c = std::max(r_min.x + 7.5f, x);
                 const float rad  = is_hov ? 8.0f : 6.5f;
-                if (is_hov) {
+                if (merging) {
+                    dl->AddCircle(ImVec2(dx_c, cy), rad + 4.5f, detail::to_u32(th.danger, 0.95f), 20, 2.2f);
+                } else if (snapped) {
+                    dl->AddCircle(ImVec2(dx_c, cy), rad + 3.5f, detail::to_u32(th.accent, 0.92f), 18, 2.0f);
+                } else if (is_hov) {
                     dl->AddCircle(ImVec2(dx_c, cy), rad + 3.0f, detail::to_u32(th.text_primary, 0.80f), 16, 1.6f);
                 }
                 dl->AddQuadFilled(ImVec2(dx_c, cy - rad), ImVec2(dx_c + rad - 0.5f, cy),
                                   ImVec2(dx_c, cy + rad), ImVec2(dx_c - rad + 0.5f, cy), line_c);
-                char p_lbl[48];
-                std::snprintf(p_lbl, sizeof(p_lbl), "%zu (%.1f %d/%d)", bar_i + 1, pv.bpm, pv.beats_per_bar, pv.beat_unit);
+                char p_lbl[64];
+                if (merging) {
+                    std::snprintf(p_lbl, sizeof(p_lbl), "%zu MERGE (%.1f %d/%d)", bar_i + 1, pv.bpm, pv.beats_per_bar, pv.beat_unit);
+                } else {
+                    std::snprintf(p_lbl, sizeof(p_lbl), "%zu (%.1f %d/%d)", bar_i + 1, pv.bpm, pv.beats_per_bar, pv.beat_unit);
+                }
                 dl->AddText(ImVec2(dx_c + rad + 4.0f, r_max.y - 19.0f), line_c, p_lbl);
                 last_bar_lbl_x = dx_c + rad + 4.0f + ImGui::CalcTextSize(p_lbl).x + 8.0f;
             } else {
@@ -4120,10 +4867,10 @@ void WorkstationUI::render_beat_setup_stage() {
                 ImGui::SetTooltip("END Trim Marker — drag to trim outro (Hold Alt to bypass Snap)");
             } else if (hov.target == BeatDragTarget::PivotMarker && hov.index < grid.bar_pivots.size()) {
                 const auto& pv = grid.bar_pivots[hov.index];
-                ImGui::SetTooltip("Bar %d Pivot (%.2f BPM, %d/%d)\nClick to select | Drag to shift | Right-click for menu",
+                ImGui::SetTooltip("Bar %d Pivot (%.2f BPM, %d/%d)\nDrag to move & snap (drop on another pivot to merge) | Ctrl+Drag = BPM grid | Right-click = menu / cancel drag",
                                   hov.bar_num, pv.bpm, pv.beats_per_bar, pv.beat_unit);
             } else if (hov.target == BeatDragTarget::ShadowMarker) {
-                ImGui::SetTooltip("Shadow Bar %d — drag to fine-tune Pivot BPM | Double-click to promote to Pivot", hov.bar_num);
+                ImGui::SetTooltip("Shadow Bar %d — drag to fine-tune Pivot BPM (Right-click while dragging cancels) | Double-click to promote to Pivot", hov.bar_num);
             }
         }
 
@@ -4141,25 +4888,35 @@ void WorkstationUI::render_beat_setup_stage() {
             record_beat_edit("Convert Shadow to Pivot", before);
         } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             if (hov.target == BeatDragTarget::StartMarker || hov.target == BeatDragTarget::EndMarker) {
-                beat_drag_target_   = hov.target;
-                beat_drag_start_mx_ = mp.x;
-                beat_drag_orig_time_= hov.time_sec;
-                beat_drag_moved_    = false;
-                beat_drag_before_   = capture_beat_snapshot();
+                beat_drag_target_       = hov.target;
+                beat_drag_orig_sel_piv_ = selected_pivot_index_;
+                beat_drag_snap_kind_    = PivotDragSnapKind::None;
+                beat_drag_merged_orig_  = -1;
+                beat_drag_start_mx_     = mp.x;
+                beat_drag_orig_time_    = hov.time_sec;
+                beat_drag_moved_        = false;
+                beat_drag_before_       = capture_beat_snapshot();
             } else if (hov.target == BeatDragTarget::PivotMarker) {
-                beat_drag_target_     = BeatDragTarget::PivotMarker;
-                beat_drag_index_      = hov.index;
-                beat_drag_start_mx_   = mp.x;
-                beat_drag_orig_time_  = hov.time_sec;
-                beat_drag_moved_      = false;
-                selected_pivot_index_ = static_cast<int>(hov.index);
-                beat_drag_before_     = capture_beat_snapshot();
+                beat_drag_target_       = BeatDragTarget::PivotMarker;
+                beat_drag_index_        = hov.index;
+                beat_drag_live_piv_idx_ = hov.index;
+                beat_drag_orig_sel_piv_ = selected_pivot_index_;
+                beat_drag_snap_kind_    = PivotDragSnapKind::None;
+                beat_drag_merged_orig_  = -1;
+                beat_drag_start_mx_     = mp.x;
+                beat_drag_orig_time_    = hov.time_sec;
+                beat_drag_moved_        = false;
+                selected_pivot_index_   = static_cast<int>(hov.index);
+                beat_drag_before_       = capture_beat_snapshot();
             } else if (hov.target == BeatDragTarget::ShadowMarker) {
                 size_t owner_pi = 0; int bar_k = 0;
                 if (find_shadow_owner_pivot(grid, hov.time_sec, owner_pi, bar_k)) {
                     beat_drag_before_       = capture_beat_snapshot();
                     beat_drag_target_       = BeatDragTarget::ShadowMarker;
                     beat_drag_index_        = owner_pi;
+                    beat_drag_orig_sel_piv_ = selected_pivot_index_;
+                    beat_drag_snap_kind_    = PivotDragSnapKind::None;
+                    beat_drag_merged_orig_  = -1;
                     shadow_drag_bar_offset_ = bar_k;
                     beat_drag_start_mx_     = mp.x;
                     beat_drag_orig_time_    = hov.time_sec;
@@ -4175,6 +4932,33 @@ void WorkstationUI::render_beat_setup_stage() {
 
     if (ImGui::BeginPopup("##BeatMarkerCtx")) {
         if (beat_ctx_pivot_idx_ >= 0 && beat_ctx_pivot_idx_ < static_cast<int>(grid.bar_pivots.size())) {
+            if (ImGui::MenuItem("Auto-Align to Transients", nullptr, false, !sess.source_audio.empty())) {
+                const auto before = capture_beat_snapshot();
+                const auto ares   = auto_align_pivot_to_transients(
+                    grid, static_cast<size_t>(beat_ctx_pivot_idx_), sess.source_audio,
+                    sess.song_start_sec, sess.song_end_sec, sess.dynamic_tempo);
+                if (ares.applied) {
+                    notify_grid_edited();
+                    record_beat_edit("Auto-Align Pivot to Transients", before);
+                    char msg[192];
+                    std::snprintf(msg, sizeof(msg),
+                                  "Auto-aligned P%d: %+.1f ms, %.2f -> %.2f BPM (%d/%d bars on beat edges).",
+                                  beat_ctx_pivot_idx_ + 1,
+                                  (ares.new_time_sec - ares.old_time_sec) * 1000.0,
+                                  ares.old_bpm, ares.new_bpm,
+                                  ares.bars_aligned, ares.bars_checked);
+                    status_msg_ = msg;
+                } else {
+                    char msg[160];
+                    std::snprintf(msg, sizeof(msg),
+                                  "Pivot P%d is already locked onto beat edges (%d/%d bars aligned).",
+                                  beat_ctx_pivot_idx_ + 1, ares.bars_aligned, ares.bars_checked);
+                    status_msg_ = msg;
+                }
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                ImGui::SetTooltip("Fine-tune this pivot's offset & BPM so its bar and beat markers land on acoustic beat transients");
+            }
             if (ImGui::MenuItem("Remove Pivot", "Del", false, grid.bar_pivots.size() > 1)) {
                 const auto before = capture_beat_snapshot();
                 if (remove_bar_pivot(grid, static_cast<size_t>(beat_ctx_pivot_idx_), src_dur, sess.dynamic_tempo)) {
@@ -4214,15 +4998,22 @@ void WorkstationUI::render_beat_setup_stage() {
         ImGui::EndPopup();
     }
 
-    // Pure delta-based drag with 3px deadzone — single clicking NEVER moves a marker! Escape cancels cleanly.
-    if (beat_drag_target_ != BeatDragTarget::None && ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+    // Pure delta-based drag with 3px deadzone — single clicking NEVER moves a marker!
+    // Right-click or Escape cancels any active marker drag cleanly.
+    if (beat_drag_target_ != BeatDragTarget::None &&
+        (ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::IsMouseClicked(ImGuiMouseButton_Right))) {
         sess.source_beat_grid = beat_drag_before_.source_beat_grid;
         sess.song_start_sec   = beat_drag_before_.song_start_sec;
         sess.song_end_sec     = beat_drag_before_.song_end_sec;
+        selected_pivot_index_ = std::clamp(
+            beat_drag_orig_sel_piv_, 0,
+            std::max(0, static_cast<int>(sess.source_beat_grid.bar_pivots.size()) - 1));
         notify_grid_edited();
-        beat_drag_target_ = BeatDragTarget::None;
-        beat_drag_moved_  = false;
-        status_msg_       = "Cancelled beat marker drag.";
+        beat_drag_target_      = BeatDragTarget::None;
+        beat_drag_moved_       = false;
+        beat_drag_snap_kind_   = PivotDragSnapKind::None;
+        beat_drag_merged_orig_ = -1;
+        status_msg_            = "Cancelled beat marker drag.";
     } else if (beat_drag_target_ != BeatDragTarget::None && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
         const float dx_px = mp.x - beat_drag_start_mx_;
@@ -4236,32 +5027,86 @@ void WorkstationUI::render_beat_setup_stage() {
                 sess.song_start_sec = std::clamp(st, 0.0, std::max(0.0, sess.song_end_sec - 0.5));
                 notify_grid_edited();
                 char cb[24]; format_short_clock(sess.song_start_sec, cb, sizeof(cb));
-                ImGui::SetTooltip("START: %s", cb);
+                ImGui::SetTooltip("START: %s  |  Right-click / Esc cancels", cb);
             } else if (beat_drag_target_ == BeatDragTarget::EndMarker) {
                 const double et = snap_time_to_grid(raw_t, grid, src_dur, io.KeyAlt);
                 sess.song_end_sec = std::clamp(et, std::min(src_dur, sess.song_start_sec + 0.5), src_dur);
                 notify_grid_edited();
                 char cb[24]; format_short_clock(sess.song_end_sec, cb, sizeof(cb));
-                ImGui::SetTooltip("END: %s", cb);
+                ImGui::SetTooltip("END: %s  |  Right-click / Esc cancels", cb);
             } else if (beat_drag_target_ == BeatDragTarget::PivotMarker) {
-                move_bar_pivot(grid, beat_drag_index_, raw_t, src_dur, sess.dynamic_tempo);
+                const auto& orig_bg = beat_drag_before_.source_beat_grid;
+                const int orig_bpb  = (beat_drag_index_ < orig_bg.bar_pivots.size())
+                                          ? std::clamp(orig_bg.bar_pivots[beat_drag_index_].beats_per_bar, 1, 16)
+                                          : std::clamp(grid.beats_per_bar, 1, 16);
+                const double step_beats = (snap_grid_div_ == SnapGridDiv::Bar)
+                                              ? static_cast<double>(orig_bpb)
+                                              : ((snap_grid_div_ == SnapGridDiv::HalfBeat)
+                                                     ? 0.5
+                                                     : ((snap_grid_div_ == SnapGridDiv::QuarterBeat) ? 0.25 : 1.0));
+                const double pivot_snap_tol  = std::min(13.0 / static_cast<double>(px_per_s), 0.35);
+                const double marker_snap_tol = std::min(10.0 / static_cast<double>(px_per_s), 0.25);
+
+                const PivotDragResult dres = preview_drag_bar_pivot(
+                    orig_bg, beat_drag_index_, raw_t, src_dur,
+                    sess.song_start_sec, sess.song_end_sec,
+                    pivot_snap_tol, marker_snap_tol,
+                    io.KeyCtrl, step_beats,
+                    grid, sess.dynamic_tempo);
+                beat_drag_live_piv_idx_ = dres.new_pivot_index;
+                beat_drag_snap_kind_    = dres.snap_kind;
+                beat_drag_merged_orig_  = dres.merged_orig_index;
+                selected_pivot_index_   = static_cast<int>(dres.new_pivot_index);
                 notify_grid_edited();
-                char cb[24]; format_short_clock(raw_t, cb, sizeof(cb));
-                ImGui::SetTooltip("Pivot P%zu: %s (%+.3fs)", beat_drag_index_ + 1, cb, raw_t - beat_drag_orig_time_);
+
+                char cb[24];
+                format_short_clock(dres.applied_time_sec, cb, sizeof(cb));
+                if (dres.snap_kind == PivotDragSnapKind::OtherPivotMerge) {
+                    ImGui::SetTooltip("Pivot P%zu -> Merge onto P%d (%s) — deletes P%d  |  Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, dres.merged_orig_index + 1, cb, dres.merged_orig_index + 1);
+                } else if (dres.snap_kind == PivotDragSnapKind::BpmGrid) {
+                    const char* unit = (snap_grid_div_ == SnapGridDiv::Bar) ? "bar(s)" : "beat(s)";
+                    const double disp_off = (snap_grid_div_ == SnapGridDiv::Bar)
+                                                ? dres.grid_step_offset
+                                                : (dres.grid_step_offset * step_beats);
+                    ImGui::SetTooltip("Pivot P%zu: %s  [Ctrl: BPM Grid %+.2g %s]  |  Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, cb, disp_off, unit);
+                } else if (dres.snap_kind == PivotDragSnapKind::StartMarker) {
+                    ImGui::SetTooltip("Pivot P%zu: %s  [Snapped to START]  |  Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, cb);
+                } else if (dres.snap_kind == PivotDragSnapKind::EndMarker) {
+                    ImGui::SetTooltip("Pivot P%zu: %s  [Snapped to END]  |  Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, cb);
+                } else if (dres.snap_kind == PivotDragSnapKind::ShadowBar) {
+                    ImGui::SetTooltip("Pivot P%zu: %s  [Snapped to Bar %d]  |  Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, cb, dres.snapped_bar_num);
+                } else {
+                    ImGui::SetTooltip("Pivot P%zu: %s (%+.3fs)  |  Ctrl = BPM grid | Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, cb, dres.applied_time_sec - beat_drag_orig_time_);
+                }
             } else if (beat_drag_target_ == BeatDragTarget::ShadowMarker) {
                 adjust_pivot_bpm_from_shadow(grid, beat_drag_index_, shadow_drag_bar_offset_, raw_t, src_dur, sess.dynamic_tempo);
                 notify_grid_edited();
                 if (beat_drag_index_ < grid.bar_pivots.size()) {
-                    ImGui::SetTooltip("Pivot P%zu BPM: %.2f", beat_drag_index_ + 1, grid.bar_pivots[beat_drag_index_].bpm);
+                    ImGui::SetTooltip("Pivot P%zu BPM: %.2f  |  Right-click / Esc cancels",
+                                      beat_drag_index_ + 1, grid.bar_pivots[beat_drag_index_].bpm);
                 }
             }
         }
     } else if (beat_drag_target_ != BeatDragTarget::None) {
         if (beat_drag_moved_) {
-            record_beat_edit("Edit Beat Grid", beat_drag_before_);
+            const bool merged = (beat_drag_target_ == BeatDragTarget::PivotMarker &&
+                                 beat_drag_snap_kind_ == PivotDragSnapKind::OtherPivotMerge);
+            record_beat_edit(merged ? "Merge Bar Pivot" : "Edit Beat Grid", beat_drag_before_);
+            if (merged) {
+                status_msg_ = "Merged pivot onto P" + std::to_string(beat_drag_merged_orig_ + 1) +
+                              " (deleted non-dragged pivot; Ctrl+Z to undo).";
+            }
         }
-        beat_drag_target_ = BeatDragTarget::None;
-        beat_drag_moved_  = false;
+        beat_drag_target_      = BeatDragTarget::None;
+        beat_drag_moved_       = false;
+        beat_drag_snap_kind_   = PivotDragSnapKind::None;
+        beat_drag_merged_orig_ = -1;
     }
 
     ImGui::SetCursorScreenPos(ImVec2(origin.x, w_max.y + 4.0f));
@@ -4274,7 +5119,7 @@ void WorkstationUI::render_beat_setup_stage() {
     if (live_beat_scan) {
         ImGui::TextColored(th.accent, "Live beat analysis running — processed sections light up as BPM pivots & bar markers lock in (wheel zooms, Esc cancels)");
     } else {
-        ImGui::TextDisabled("Gold = Pivot (drag to move, click to edit BPM/Metrum) | Blue = Shadow (drag to tune BPM) | Straighten Tempo warps all stems to constant BPM");
+        ImGui::TextDisabled("Gold = Pivot (drag to snap/merge, Ctrl+Drag = BPM grid) | Blue = Shadow (drag to tune BPM) | Right-click / Esc cancels drag");
     }
     ImGui::EndChild();
 }
@@ -4676,7 +5521,7 @@ void WorkstationUI::render_studio_stage() {
     const int guitar_tr          = transpose_i - capo_fret;
     const int shape_lbl_tr       = guitar_tr + tuning_spec.shape_offset;
 
-    // Keep whole-song Capo Suggestion cached (recomputed only on harmony/transpose/tuning change)
+    // Keep whole-song Capo & Tuning Suggestions cached (recomputed only on harmony/transpose/tuning change)
     if (sess.harmony.analyzed && !sess.harmony.chords.empty()) {
         if (capo_sugg_dirty_ ||
             cached_capo_tr_ != transpose_i ||
@@ -4685,6 +5530,7 @@ void WorkstationUI::render_studio_stage() {
             cached_capo_key_mode_ != static_cast<int>(sess.harmony.key.mode) ||
             cached_capo_tuning_ != project_.ui.guitar_tuning) {
             cached_capo_sugg_     = suggest_guitar_capo(sess.harmony, transpose_i, 7, gtr_tuning);
+            cached_setup_sugg_    = suggest_guitar_setup(sess.harmony, transpose_i, 7);
             cached_capo_tr_       = transpose_i;
             cached_capo_chords_n_ = sess.harmony.chords.size();
             cached_capo_key_pc_   = sess.harmony.key.tonic_pc;
@@ -4838,8 +5684,9 @@ void WorkstationUI::render_studio_stage() {
                     const auto& ts  = guitar_tuning_spec(static_cast<GuitarTuning>(ti));
                     const bool is_s = (project_.ui.guitar_tuning == ti);
                     if (ImGui::Selectable(ts.display_name, is_s)) {
-                        project_.ui.guitar_tuning = ti;
-                        capo_sugg_dirty_          = true;
+                        project_.ui.guitar_tuning      = ti;
+                        capo_sugg_dirty_               = true;
+                        auto_guitar_setup_user_locked_ = true;
                     }
                     if (is_s) ImGui::SetItemDefaultFocus();
                 }
@@ -4858,7 +5705,8 @@ void WorkstationUI::render_studio_stage() {
             ImGui::SetNextItemWidth(86.0f);
             if (capo_fret > 0) ImGui::PushStyleColor(ImGuiCol_FrameBg, detail::mix_col(th.bg_input, th.warning_gold, 0.25f));
             if (ImGui::Combo("##gtr_capo_top", &project_.ui.guitar_capo_fret, kCapoLabels, 12)) {
-                project_.ui.guitar_capo_fret = std::clamp(project_.ui.guitar_capo_fret, 0, 11);
+                project_.ui.guitar_capo_fret   = std::clamp(project_.ui.guitar_capo_fret, 0, 11);
+                auto_guitar_setup_user_locked_ = true;
             }
             if (capo_fret > 0) ImGui::PopStyleColor();
             if (ImGui::IsItemHovered()) {
@@ -4881,7 +5729,7 @@ void WorkstationUI::render_studio_stage() {
                 return std::string(pitch_class_name(pc)) + m;
             };
 
-            // Row 2: Played key readout + quick Off button OR one-click Capo Suggestion pill!
+            // Row 2: Played key readout + quick Off/Std button OR one-click Capo/Tuning Suggestion pill!
             ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 8.0f, g_hdr_y + 27.0f));
             if (live_sep_all && sess.harmony.chords.empty()) {
                 ImGui::TextDisabled("Detecting chords live...");
@@ -4890,8 +5738,34 @@ void WorkstationUI::render_studio_stage() {
                                    compact_key_str(shape_lbl_tr).c_str(), capo_fret);
                 ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 220.0f, g_hdr_y + 26.0f));
                 if (ImGui::Button("Off##clr_capo_top", ImVec2(34.0f, 18.0f))) {
-                    project_.ui.guitar_capo_fret = 0;
+                    project_.ui.guitar_capo_fret   = 0;
+                    auto_guitar_setup_user_locked_ = true;
                 }
+            } else if (gtr_tuning == GuitarTuning::Standard && cached_setup_sugg_.recommended &&
+                       cached_setup_sugg_.tuning != GuitarTuning::Standard && cached_setup_sugg_.capo_fret == 0) {
+                const auto& sug_spec = guitar_tuning_spec(cached_setup_sugg_.tuning);
+                char sbtn[96];
+                const std::string skey = compact_key_str(transpose_i + sug_spec.shape_offset);
+                std::snprintf(sbtn, sizeof(sbtn), "Try %s (%s, %d%% open)##apply_tuning_sugg",
+                              sug_spec.short_name, skey.c_str(), cached_setup_sugg_.open_pct_at_setup);
+                const ImVec4 pill_bg  = detail::mix_col(th.bg_button, th.cta_green, th.is_light ? 0.32f : 0.26f);
+                const ImVec4 pill_hov = detail::mix_col(th.bg_button_hover, th.cta_green, th.is_light ? 0.46f : 0.42f);
+                const ImVec4 pill_fg  = th.is_light ? detail::contrast_ink(pill_bg) : th.cta_green;
+                ImGui::PushStyleColor(ImGuiCol_Button, pill_bg);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pill_hov);
+                ImGui::PushStyleColor(ImGuiCol_Text, pill_fg);
+                if (ImGui::Button(sbtn, ImVec2(246.0f, 19.0f))) {
+                    project_.ui.guitar_tuning      = static_cast<int>(cached_setup_sugg_.tuning);
+                    project_.ui.guitar_capo_fret   = 0;
+                    capo_sugg_dirty_               = true;
+                    auto_guitar_setup_user_locked_ = true;
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Suggested tuning: %s — plays in %s, raising open/easy chords from %d%% to %d%%!\nClick to apply.",
+                                      sug_spec.display_name, cached_setup_sugg_.played_key_label.c_str(),
+                                      cached_setup_sugg_.open_pct_at_default, cached_setup_sugg_.open_pct_at_setup);
+                }
+                ImGui::PopStyleColor(3);
             } else if (cached_capo_sugg_.recommended) {
                 char sbtn[96];
                 const std::string skey = compact_key_str(transpose_i - cached_capo_sugg_.capo_fret + tuning_spec.shape_offset);
@@ -4905,7 +5779,8 @@ void WorkstationUI::render_studio_stage() {
                 ImGui::PushStyleColor(ImGuiCol_ButtonHovered, pill_hov);
                 ImGui::PushStyleColor(ImGuiCol_Text, pill_fg);
                 if (ImGui::Button(sbtn, ImVec2(246.0f, 19.0f))) {
-                    project_.ui.guitar_capo_fret = cached_capo_sugg_.capo_fret;
+                    project_.ui.guitar_capo_fret   = cached_capo_sugg_.capo_fret;
+                    auto_guitar_setup_user_locked_ = true;
                 }
                 if (ImGui::IsItemHovered()) {
                     ImGui::SetTooltip("Suggested for %s: plays in %s, raising open/easy chords from %d%% to %d%%!\nClick to apply Capo %d.",
@@ -4915,6 +5790,15 @@ void WorkstationUI::render_studio_stage() {
                                       cached_capo_sugg_.capo_fret);
                 }
                 ImGui::PopStyleColor(3);
+            } else if (alt_tuning) {
+                ImGui::TextColored(th.cta_green, "Plays in %s (%d%% open)",
+                                   compact_key_str(shape_lbl_tr).c_str(), cached_capo_sugg_.open_pct_at_0);
+                ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 220.0f, g_hdr_y + 26.0f));
+                if (ImGui::Button("Std##clr_tun_top", ImVec2(34.0f, 18.0f))) {
+                    project_.ui.guitar_tuning      = 0;
+                    capo_sugg_dirty_               = true;
+                    auto_guitar_setup_user_locked_ = true;
+                }
             } else {
                 ImGui::TextDisabled("No capo needed (%d%% open)", cached_capo_sugg_.open_pct_at_0);
             }
@@ -4927,7 +5811,8 @@ void WorkstationUI::render_studio_stage() {
                 std::snprintf(alt_btn, sizeof(alt_btn), "Suggested: Capo %d (%s)##apply_capo_alt",
                               cached_capo_sugg_.capo_fret, skey.c_str());
                 if (ImGui::SmallButton(alt_btn)) {
-                    project_.ui.guitar_capo_fret = cached_capo_sugg_.capo_fret;
+                    project_.ui.guitar_capo_fret   = cached_capo_sugg_.capo_fret;
+                    auto_guitar_setup_user_locked_ = true;
                 }
             } else if (alt_tuning) {
                 ImGui::TextColored(th.cta_green, "%s", tuning_spec.notes_label);
@@ -4972,6 +5857,9 @@ void WorkstationUI::render_studio_stage() {
         }
 
         // Draw Beat-Synced Chords label lane + Guitar Chord Diagrams lane directly below!
+        ChordEdgeKind hov_edge_kind = ChordEdgeKind::None;
+        int           hov_edge_idx  = -1;
+        double        hov_edge_t    = 0.0;
         if (ch_h > 0.0f) {
             const float cy0     = l0.y + sec_h;
             const float cy_lbl1 = cy0 + ch_lbl_h;
@@ -5022,29 +5910,92 @@ void WorkstationUI::render_studio_stage() {
                 }
             }
 
-            const int cur_ch_idx  = live_sep_all ? -1 : find_chord_index_at(sess.harmony.chords, play_s);
-            const int hov_ch_idx  = (!live_sep_all && in_ch_or_gtr) ? find_chord_index_at(sess.harmony.chords, hov_lane_t) : -1;
+            // Hit-test resizable chord block edges (shared boundary with neighbor, plus outer first/last edges)
+            const auto& chords_vec = sess.harmony.chords;
+            if (!live_sep_all && !chords_vec.empty()) {
+                if (chord_edge_drag_kind_ != ChordEdgeKind::None) {
+                    hov_edge_kind = chord_edge_drag_kind_;
+                    hov_edge_idx  = chord_edge_drag_idx_;
+                    if (hov_edge_kind == ChordEdgeKind::SharedBoundary &&
+                        hov_edge_idx >= 0 && hov_edge_idx < static_cast<int>(chords_vec.size())) {
+                        hov_edge_t = chords_vec[static_cast<size_t>(hov_edge_idx)].end_sec;
+                    } else if (hov_edge_kind == ChordEdgeKind::FirstStart) {
+                        hov_edge_t = chords_vec.front().start_sec;
+                    } else if (hov_edge_kind == ChordEdgeKind::LastEnd) {
+                        hov_edge_t = chords_vec.back().end_sec;
+                    } else {
+                        hov_edge_kind = ChordEdgeKind::None;
+                    }
+                } else if (in_ch_or_gtr && loop_drag_target_ == LoopDragTarget::None && !duck_dragging_) {
+                    float best_d = 1e9f;
+                    auto try_edge = [&](ChordEdgeKind kind, int idx, double et, float grab_px) {
+                        const float ex = time_to_x(et);
+                        if (ex < l0.x - 2.0f || ex > l1.x + 2.0f) return;
+                        const float d = std::abs(mp.x - ex);
+                        if (d <= grab_px && d < best_d) {
+                            best_d        = d;
+                            hov_edge_kind = kind;
+                            hov_edge_idx  = idx;
+                            hov_edge_t    = et;
+                        }
+                    };
+
+                    auto it_e = std::lower_bound(
+                        chords_vec.begin(), chords_vec.end(), view_t0 - 0.5,
+                        [](const ChordEvent& c, double t) { return c.end_sec < t; });
+                    for (; it_e != chords_vec.end() && it_e->start_sec <= view_t1 + 0.5; ++it_e) {
+                        const int ci = static_cast<int>(std::distance(chords_vec.begin(), it_e));
+                        const float cw_l = time_to_x(it_e->end_sec) - time_to_x(it_e->start_sec);
+                        if (ci == 0) {
+                            const float g0 = std::min(5.5f, std::max(2.0f, 0.25f * cw_l));
+                            try_edge(ChordEdgeKind::FirstStart, 0, it_e->start_sec, g0);
+                        }
+                        if (ci + 1 < static_cast<int>(chords_vec.size())) {
+                            const auto& nxt = chords_vec[static_cast<size_t>(ci + 1)];
+                            if (std::abs(nxt.start_sec - it_e->end_sec) < 0.05) {
+                                const float cw_r = time_to_x(nxt.end_sec) - time_to_x(nxt.start_sec);
+                                const float gp   = std::min(6.0f, std::max(2.0f, 0.28f * std::min(cw_l, cw_r)));
+                                try_edge(ChordEdgeKind::SharedBoundary, ci, it_e->end_sec, gp);
+                            }
+                        } else {
+                            const float gn = std::min(5.5f, std::max(2.0f, 0.25f * cw_l));
+                            try_edge(ChordEdgeKind::LastEnd, ci, it_e->end_sec, gn);
+                        }
+                    }
+                }
+            }
+
+            const bool edge_active = (hov_edge_kind != ChordEdgeKind::None);
+            const int cur_ch_idx   = live_sep_all ? -1 : find_chord_index_at(chords_vec, play_s);
+            const int hov_ch_idx   = (!live_sep_all && in_ch_or_gtr && !edge_active)
+                                         ? find_chord_index_at(chords_vec, hov_lane_t)
+                                         : -1;
             const ImVec4 gold_lbl = detail::legible_gold(th);
 
             auto it_ch = std::lower_bound(
-                sess.harmony.chords.begin(), sess.harmony.chords.end(), view_t0,
+                chords_vec.begin(), chords_vec.end(), view_t0,
                 [](const ChordEvent& c, double t) { return c.end_sec < t; });
-            for (; it_ch != sess.harmony.chords.end() && it_ch->start_sec <= view_t1; ++it_ch) {
-                const size_t ci = static_cast<size_t>(std::distance(sess.harmony.chords.begin(), it_ch));
+            for (; it_ch != chords_vec.end() && it_ch->start_sec <= view_t1; ++it_ch) {
+                const size_t ci = static_cast<size_t>(std::distance(chords_vec.begin(), it_ch));
                 const auto& ch  = *it_ch;
                 const float x0  = std::max(l0.x, time_to_x(ch.start_sec));
                 const float x1  = std::min(l1.x, time_to_x(ch.end_sec));
                 if (x1 <= x0 + 2.0f) continue;
                 const float cw  = x1 - x0;
                 const bool cur  = (static_cast<int>(ci) == cur_ch_idx);
-                const bool hov  = (static_cast<int>(ci) == hov_ch_idx);
+                const bool edge_adj = edge_active && (
+                    (hov_edge_kind == ChordEdgeKind::SharedBoundary &&
+                     (static_cast<int>(ci) == hov_edge_idx || static_cast<int>(ci) == hov_edge_idx + 1)) ||
+                    (hov_edge_kind == ChordEdgeKind::FirstStart && ci == 0) ||
+                    (hov_edge_kind == ChordEdgeKind::LastEnd && static_cast<int>(ci) == hov_edge_idx));
+                const bool hov  = (static_cast<int>(ci) == hov_ch_idx) || edge_adj;
                 const ImVec4 base_c = cur ? th.accent : top_tint(ch);
-                const ImVec4 bgc    = hov ? detail::hover_shift(base_c, th.is_light, 0.11f) : base_c;
+                const ImVec4 bgc    = hov ? detail::hover_shift(base_c, th.is_light, edge_adj ? 0.08f : 0.11f) : base_c;
                 const ImVec2 p0(x0 + 1.0f, cy0 + 1.0f);
                 const ImVec2 p1(x1 - 1.0f, cy_lbl1 - 1.0f);
                 dl->AddRectFilled(p0, p1, detail::to_u32(bgc, (cur || hov) ? 0.96f : 0.92f), 3.0f);
                 dl->AddRect(p0, p1,
-                            detail::to_u32(hov ? th.text_primary : (cur ? gold_lbl : th.border), 0.92f),
+                            detail::to_u32(edge_adj ? gold_lbl : (hov ? th.text_primary : (cur ? gold_lbl : th.border)), 0.92f),
                             3.0f, (cur || hov) ? 1.6f : 1.0f);
                 if (cw >= 14.0f) {
                     const std::string lbl = ch.label(transpose_i);
@@ -5071,7 +6022,7 @@ void WorkstationUI::render_studio_stage() {
                                            : (hov ? detail::hover_shift(th.bg_header, th.is_light, 0.07f) : th.bg_header);
                     dl->AddRectFilled(gp0, gp1, detail::to_u32(gbg, 0.94f), 3.0f);
                     dl->AddRect(gp0, gp1,
-                                detail::to_u32(hov ? th.text_primary : (cur ? gold_lbl : th.border_subtle), (cur || hov) ? 0.96f : 0.78f),
+                                detail::to_u32(edge_adj ? gold_lbl : (hov ? th.text_primary : (cur ? gold_lbl : th.border_subtle)), (cur || hov) ? 0.96f : 0.78f),
                                 3.0f, (cur || hov) ? 1.5f : 1.0f);
 
                     dl->PushClipRect(ImVec2(gp0.x + 1.5f, gp0.y + 1.0f), ImVec2(gp1.x - 1.5f, gp1.y - 1.0f), true);
@@ -5118,6 +6069,21 @@ void WorkstationUI::render_studio_stage() {
                 }
             }
 
+            // Highlight active / hovered chord edge resize handle across Chord + Guitar lanes
+            if (edge_active) {
+                const float ex = time_to_x(hov_edge_t);
+                if (ex >= l0.x - 2.0f && ex <= l1.x + 2.0f) {
+                    const bool dragging_now = (chord_edge_drag_kind_ != ChordEdgeKind::None);
+                    const ImVec4 col        = dragging_now ? th.text_primary : gold_lbl;
+                    dl->AddLine(ImVec2(ex, cy0 + 1.0f), ImVec2(ex, gy1 - 1.0f),
+                                detail::to_u32(col, dragging_now ? 0.98f : 0.90f),
+                                dragging_now ? 2.8f : 2.2f);
+                    const float pill_cy = 0.5f * (cy0 + cy_lbl1);
+                    dl->AddRectFilled(ImVec2(ex - 2.5f, pill_cy - 6.5f), ImVec2(ex + 2.5f, pill_cy + 6.5f),
+                                      detail::to_u32(col, 0.96f), 2.0f);
+                }
+            }
+
             // Synthesized Sine/Triangle Chords waveform strip directly underneath chord blocks!
             if (ch_wf_h > 4.0f) {
                 const float wy0  = cy_lbl1 + 0.5f;
@@ -5157,12 +6123,14 @@ void WorkstationUI::render_studio_stage() {
         dl->AddLine(ImVec2(px_play, l0.y), ImVec2(px_play, l1.y), detail::to_u32(th.playhead), 1.6f);
         dl->PopClipRect();
 
-        // Click / double-click / zoom interaction on Section, Chord & Guitar lanes
+        // Click / double-click / edge-resize / zoom interaction on Section, Chord & Guitar lanes
         ImGui::SetCursorScreenPos(l0);
         ImGui::InvisibleButton("##harmony_lanes_hit", ImVec2(wave_w, lanes_h),
                                ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight | ImGuiButtonFlags_MouseButtonMiddle);
-        if (ImGui::IsItemHovered()) {
-            if (!live_sep_all) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (ImGui::IsItemHovered() && chord_edge_drag_kind_ == ChordEdgeKind::None) {
+            if (!live_sep_all) {
+                ImGui::SetMouseCursor(hov_edge_kind != ChordEdgeKind::None ? ImGuiMouseCursor_ResizeEW : ImGuiMouseCursor_Hand);
+            }
             if (std::abs(io.MouseWheel) > 0.0f) {
                 const double anchor_t = x_to_time(mp.x);
                 const float new_px = std::clamp(project_.ui.timeline_px_per_sec * std::pow(1.18f, io.MouseWheel), 3.0f, 600.0f);
@@ -5180,7 +6148,35 @@ void WorkstationUI::render_studio_stage() {
             const double ct = std::clamp(x_to_time(mp.x), 0.0, dur);
             const bool in_sec = (sec_h > 0.0f && mp.y < l0.y + sec_h);
             const bool in_gtr = (gtr_h > 0.0f && mp.y >= l0.y + sec_h + ch_h);
-            if (in_sec) {
+            if (hov_edge_kind != ChordEdgeKind::None && !sess.harmony.chords.empty()) {
+                if (hov_edge_kind == ChordEdgeKind::SharedBoundary &&
+                    hov_edge_idx >= 0 && hov_edge_idx + 1 < static_cast<int>(sess.harmony.chords.size())) {
+                    const auto& cl = sess.harmony.chords[static_cast<size_t>(hov_edge_idx)];
+                    const auto& cr = sess.harmony.chords[static_cast<size_t>(hov_edge_idx + 1)];
+                    ImGui::SetTooltip("Resize boundary: %s | %s — drag to adjust (Alt bypasses Snap)",
+                                      cl.label(transpose_i).c_str(), cr.label(transpose_i).c_str());
+                } else {
+                    const auto& ce = (hov_edge_kind == ChordEdgeKind::FirstStart)
+                                         ? sess.harmony.chords.front()
+                                         : sess.harmony.chords.back();
+                    ImGui::SetTooltip("Resize chord edge (%s) — drag to adjust (Alt bypasses Snap)",
+                                      ce.label(transpose_i).c_str());
+                }
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                    chord_edge_drag_kind_  = hov_edge_kind;
+                    chord_edge_drag_idx_   = hov_edge_idx;
+                    chord_edge_drag_moved_ = false;
+                    chord_edge_start_mx_   = mp.x;
+                    chord_edge_orig_t_     = hov_edge_t;
+                    chord_edge_before_ha_  = sess.harmony;
+                } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                    const int ci = find_chord_index_at(sess.harmony.chords, ct);
+                    if (ci >= 0) {
+                        chord_edit_idx_ = ci;
+                        ImGui::OpenPopup("##ChordEditPop");
+                    }
+                }
+            } else if (in_sec) {
                 for (const auto& sec : sess.harmony.sections) {
                     if (ct >= sec.start_sec && ct < sec.end_sec) {
                         ImGui::SetTooltip("%s (click to jump, double-click to loop)", sec.label.c_str());
@@ -5201,13 +6197,13 @@ void WorkstationUI::render_studio_stage() {
                 if (ci >= 0) {
                     const auto& ch = sess.harmony.chords[static_cast<size_t>(ci)];
                     if (in_gtr && (capo_fret > 0 || tuning_spec.shape_offset != 0)) {
-                        ImGui::SetTooltip("Guitar [%s]: %s shape (Capo %d -> sounds %s)\nClick = seek | Double-click = loop | Right-click = edit / simplify",
+                        ImGui::SetTooltip("Guitar [%s]: %s shape (Capo %d -> sounds %s)\nDrag edges = resize | Click = seek | Double-click = loop | Right-click = edit",
                                           tuning_spec.short_name, ch.label(shape_lbl_tr).c_str(), capo_fret, ch.label(transpose_i).c_str());
                     } else if (in_gtr && gtr_tuning != GuitarTuning::Standard) {
-                        ImGui::SetTooltip("Guitar [%s (%s)]: %s\nClick = seek | Double-click = loop | Right-click = edit / simplify",
+                        ImGui::SetTooltip("Guitar [%s (%s)]: %s\nDrag edges = resize | Click = seek | Double-click = loop | Right-click = edit",
                                           tuning_spec.short_name, tuning_spec.notes_label, ch.label(transpose_i).c_str());
                     } else {
-                        ImGui::SetTooltip("Chord: %s (click = seek, dbl-click = loop, right-click = edit / simplify)", ch.label(transpose_i).c_str());
+                        ImGui::SetTooltip("Chord: %s (drag edges = resize | click = seek | dbl-click = loop | right-click = edit)", ch.label(transpose_i).c_str());
                     }
                     if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                         project_.ui.loop_start_sec = ch.start_sec;
@@ -5224,6 +6220,70 @@ void WorkstationUI::render_studio_stage() {
                 }
             }
             } // !live_sep_all
+        }
+
+        // Active chord block edge drag handling (mouse-delta based, Esc cancels, single Undo commit on release)
+        if (chord_edge_drag_kind_ != ChordEdgeKind::None) {
+            if (live_sep_all || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+                sess.harmony           = chord_edge_before_ha_;
+                chord_edge_drag_kind_  = ChordEdgeKind::None;
+                chord_edge_drag_idx_   = -1;
+                chord_edge_drag_moved_ = false;
+            } else if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+                const float dx_px = mp.x - chord_edge_start_mx_;
+                if (!chord_edge_drag_moved_ && std::abs(dx_px) >= 3.0f) chord_edge_drag_moved_ = true;
+                if (chord_edge_drag_moved_) {
+                    const double raw_t     = chord_edge_orig_t_ + static_cast<double>(dx_px) / px_per_s;
+                    const double snapped_t = snap_time_to_grid(raw_t, bg, dur, io.KeyAlt);
+                    resize_chord_edge(sess.harmony.chords, chord_edge_drag_kind_, chord_edge_drag_idx_, snapped_t, dur, 0.10);
+
+                    double cur_t = snapped_t;
+                    char tbuf[24];
+                    if (chord_edge_drag_kind_ == ChordEdgeKind::SharedBoundary &&
+                        chord_edge_drag_idx_ >= 0 &&
+                        chord_edge_drag_idx_ + 1 < static_cast<int>(sess.harmony.chords.size())) {
+                        const auto& cl = sess.harmony.chords[static_cast<size_t>(chord_edge_drag_idx_)];
+                        const auto& cr = sess.harmony.chords[static_cast<size_t>(chord_edge_drag_idx_ + 1)];
+                        cur_t = cl.end_sec;
+                        format_short_clock(cur_t, tbuf, sizeof(tbuf));
+                        ImGui::SetTooltip("%s  |  %s  (%s)%s",
+                                          cl.label(transpose_i).c_str(), cr.label(transpose_i).c_str(),
+                                          tbuf, io.KeyAlt ? "  [Free]" : "");
+                    } else if (!sess.harmony.chords.empty()) {
+                        const auto& ce = (chord_edge_drag_kind_ == ChordEdgeKind::FirstStart)
+                                             ? sess.harmony.chords.front()
+                                             : sess.harmony.chords.back();
+                        cur_t = (chord_edge_drag_kind_ == ChordEdgeKind::FirstStart) ? ce.start_sec : ce.end_sec;
+                        format_short_clock(cur_t, tbuf, sizeof(tbuf));
+                        ImGui::SetTooltip("%s edge  (%s)%s",
+                                          ce.label(transpose_i).c_str(), tbuf, io.KeyAlt ? "  [Free]" : "");
+                    }
+                }
+            } else {
+                const bool moved = chord_edge_drag_moved_;
+                bool actually_changed = false;
+                if (moved && sess.harmony.chords.size() == chord_edge_before_ha_.chords.size()) {
+                    for (size_t i = 0; i < sess.harmony.chords.size(); ++i) {
+                        if (std::abs(sess.harmony.chords[i].start_sec - chord_edge_before_ha_.chords[i].start_sec) > 1e-4 ||
+                            std::abs(sess.harmony.chords[i].end_sec   - chord_edge_before_ha_.chords[i].end_sec)   > 1e-4) {
+                            actually_changed = true;
+                            break;
+                        }
+                    }
+                }
+                chord_edge_drag_kind_  = ChordEdgeKind::None;
+                chord_edge_drag_idx_   = -1;
+                chord_edge_drag_moved_ = false;
+                if (actually_changed) {
+                    capo_sugg_dirty_ = true;
+                    simp_cache_sig_  = 0;
+                    history_.record_applied(std::make_unique<HarmonyTransitionCommand>(
+                        "Resize Chord Boundary", chord_edge_before_ha_, sess.harmony));
+                    ensure_chords_synth_synced();
+                    status_msg_ = "Resized chord block boundary.";
+                }
+            }
         }
         render_chord_edit_popup("##ChordEditPop");
     }
@@ -6039,7 +7099,7 @@ void WorkstationUI::render_path_modal_popups() {
             const std::filesystem::path p(path_input_buf_.data());
             if (!p.empty()) {
                 if (popup_mode_ == PathPopupMode::OpenAudio)    start_open_audio_async(p);
-                if (popup_mode_ == PathPopupMode::OpenProject)  load_project_file(p);
+                if (popup_mode_ == PathPopupMode::OpenProject)  start_load_project_file_async(p);
                 if (popup_mode_ == PathPopupMode::SaveProject)  save_project_file(p, save_embed_stems_);
                 if (popup_mode_ == PathPopupMode::ExportMix)    export_mixdown_file(p, export_preset_, export_format_);
                 if (popup_mode_ == PathPopupMode::ExportStems)  export_stems_folder(p, export_format_, export_include_silent_);
@@ -6075,22 +7135,86 @@ void WorkstationUI::render_chord_edit_popup(const char* popup_id) {
         int r_idx = ch.root_pc + 1;
         if (ImGui::Combo("Root", &r_idx, kRoots, 13)) {
             const auto before = sess.harmony;
-            ch.root_pc = r_idx - 1; ch.bass_pc = ch.root_pc; ch.user_edited = true;
+            ch.root_pc = r_idx - 1;
+            ch.bass_pc = ch.root_pc;
+            if (ch.root_pc < 0) ch.quality.clear();
+            ch.user_edited = true;
             capo_sugg_dirty_ = true;
+            simp_cache_sig_  = 0;
             history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Edit Chord Root", before, sess.harmony));
         }
 
         static const char* kQuals[14] = {"", "m", "7", "maj7", "m7", "6", "m6", "sus4", "sus2", "dim", "dim7", "m7b5", "aug", "5"};
+        ImGui::BeginDisabled(ch.root_pc < 0);
         if (ImGui::BeginCombo("Quality", ch.quality.empty() ? "Major" : ch.quality.c_str())) {
             for (const char* q : kQuals) {
                 if (ImGui::Selectable(q[0] ? q : "Major", ch.quality == q)) {
                     const auto before = sess.harmony;
                     ch.quality = q; ch.user_edited = true;
                     capo_sugg_dirty_ = true;
+                    simp_cache_sig_  = 0;
                     history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Edit Chord Quality", before, sess.harmony));
                 }
             }
             ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        const bool can_split    = (ch.end_sec - ch.start_sec >= 0.20);
+        const bool can_redetect = !is_busy() && (!sess.active_trimmed_source().empty() || sess.extracted_stem_mask != 0);
+        const bool can_delete   = (ch.root_pc >= 0);
+
+        if (ImGui::MenuItem("Split in Half", nullptr, false, can_split)) {
+            const auto before          = sess.harmony;
+            const std::string orig_lbl = ch.label(tr);
+            if (split_chord_in_half(sess.harmony.chords, chord_edit_idx_, &sess.active_beat_grid(), 0.10)) {
+                capo_sugg_dirty_ = true;
+                simp_cache_sig_  = 0;
+                history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Split Chord Block", before, sess.harmony));
+                ensure_chords_synth_synced();
+                status_msg_ = "Split " + orig_lbl + " block in half.";
+            }
+            // Vector insertion may reallocate `ch` reference; exit popup cleanly this frame.
+            ImGui::EndPopup();
+            return;
+        }
+        if (ImGui::MenuItem("Redetect Chord", nullptr, false, can_redetect)) {
+            const auto before          = sess.harmony;
+            const std::string prev_lbl = ch.label(tr);
+            const int prev_root = (chord_edit_idx_ > 0)
+                                      ? sess.harmony.chords[static_cast<size_t>(chord_edit_idx_ - 1)].root_pc
+                                      : -1;
+            const int next_root = (chord_edit_idx_ + 1 < static_cast<int>(sess.harmony.chords.size()))
+                                      ? sess.harmony.chords[static_cast<size_t>(chord_edit_idx_ + 1)].root_pc
+                                      : -1;
+            const ChordEvent detected = redetect_chord_in_range(
+                sess.active_stems(), sess.active_trimmed_source(), sess.harmony,
+                ch.start_sec, ch.end_sec, prev_root, next_root);
+            const bool changed = (detected.root_pc != ch.root_pc ||
+                                  detected.quality != ch.quality ||
+                                  detected.bass_pc != ch.bass_pc);
+            ch = detected;
+            capo_sugg_dirty_ = true;
+            simp_cache_sig_  = 0;
+            if (changed) {
+                history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Redetect Chord", before, sess.harmony));
+                ensure_chords_synth_synced();
+                status_msg_ = "Redetected chord: " + prev_lbl + " -> " + ch.label(tr);
+            } else {
+                status_msg_ = "Redetected chord: " + ch.label(tr) + " (unchanged)";
+            }
+        }
+        if (ImGui::MenuItem("Delete (Set to N)", nullptr, false, can_delete)) {
+            const auto before          = sess.harmony;
+            const std::string prev_lbl = ch.label(tr);
+            if (clear_chord_to_no_chord(sess.harmony.chords, chord_edit_idx_)) {
+                capo_sugg_dirty_ = true;
+                simp_cache_sig_  = 0;
+                history_.record_applied(std::make_unique<HarmonyTransitionCommand>("Delete Chord (Set to N)", before, sess.harmony));
+                ensure_chords_synth_synced();
+                status_msg_ = "Cleared chord " + prev_lbl + " to N.";
+            }
         }
 
         ImGui::Separator();

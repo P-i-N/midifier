@@ -2,8 +2,10 @@
 
 #include "core/pipeline.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 
@@ -73,8 +75,16 @@ void save_project(
     const StemProject&           project,
     bool                         embed_stems = true);
 
+// Optional progress callback for asynchronous project / backup / last-state loading.
+// `progress` is in [0.0, 1.0].
+using ProjectLoadProgressCallback =
+    std::function<void(float progress, const std::string& stage, const std::string& detail)>;
+
 // Auto-detects `STEMPJ02` `.stem` binary bundles (v2 & legacy v3) vs JSON workspace sessions.
-StemProject load_project(const std::filesystem::path& path);
+StemProject load_project(
+    const std::filesystem::path&       path,
+    const ProjectLoadProgressCallback& progress_cb = {},
+    const std::atomic<bool>*           cancel_flag = nullptr);
 
 // Returns platform-appropriate persistent state directory (`$STEM_STATE_DIR`, `$XDG_CONFIG_HOME/stem`,
 // `$HOME/.config/stem`, or `%APPDATA%/stem`).
@@ -109,9 +119,11 @@ std::optional<AppWindowState> load_last_window_state(const std::filesystem::path
 // Loads saved UI preferences and (when `load_audio_session == true` and available) full audio + stems + edits.
 // Returns std::nullopt if no state file exists or if the file is unreadable/corrupt.
 std::optional<LastSessionState> load_last_state(
-    const std::filesystem::path& state_dir,
-    bool                         load_audio_session = true,
-    std::string*                 out_warning        = nullptr);
+    const std::filesystem::path&       state_dir,
+    bool                               load_audio_session = true,
+    std::string*                       out_warning        = nullptr,
+    const ProjectLoadProgressCallback& progress_cb        = {},
+    const std::atomic<bool>*           cancel_flag        = nullptr);
 
 // ============================================================================
 // Automatic Per-Song Backup Library (`~/.stem/<song_name>/`)
@@ -165,6 +177,9 @@ void save_song_backup_metadata(
 std::vector<SongBackupSummary> list_recent_song_backups(const std::filesystem::path& backup_root);
 
 // Loads a complete StemProject (source audio, stems, beats, harmony, edits & UI state) from `song_dir`.
-StemProject load_song_backup(const std::filesystem::path& song_dir);
+StemProject load_song_backup(
+    const std::filesystem::path&       song_dir,
+    const ProjectLoadProgressCallback& progress_cb = {},
+    const std::atomic<bool>*           cancel_flag = nullptr);
 
 } // namespace stem

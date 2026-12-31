@@ -68,6 +68,14 @@ std::filesystem::path discover_models_dir(const std::filesystem::path& override_
         cur = cur.parent_path();
     }
 
+#ifdef _WIN32
+    if (const char* home = std::getenv("USERPROFILE"); home && *home) {
+        std::filesystem::path h(home);
+        for (const auto& cand : {h / ".stem" / "models", h / "AppData" / "Local" / "stem" / "models"}) {
+            if (has_manifest(cand)) return std::filesystem::weakly_canonical(cand);
+        }
+    }
+#endif
     if (const char* home = std::getenv("HOME"); home && *home) {
         std::filesystem::path h(home);
         for (const auto& cand : {h / ".stem/models", h / ".local/share/stem/models",
@@ -343,7 +351,13 @@ std::vector<std::filesystem::path> StemSession::export_stems(
                 }
             }
             if (std::abs(master.speed - 1.0f) > 1e-4f || std::abs(total_semi) > 1e-4f) {
-                out_buf = pitch_time_process_stereo(out_buf, master.speed, total_semi, master.preserve_formants);
+                const PitchTimeProfile prof =
+                    (s == static_cast<int>(StemKind::Drums))
+                        ? PitchTimeProfile::Drums
+                        : (s == static_cast<int>(StemKind::Vocals)
+                               ? PitchTimeProfile::Vocal
+                               : PitchTimeProfile::Harmonic);
+                out_buf = pitch_time_process_stereo(out_buf, master.speed, total_semi, master.preserve_formants, 0.0f, 0.0f, prof);
             }
         }
 

@@ -14,6 +14,9 @@
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -91,7 +94,18 @@ std::vector<std::filesystem::path> candidate_bin_dirs() {
         }
     }
 
-#ifndef _WIN32
+#ifdef _WIN32
+    if (const char* userprof = std::getenv("USERPROFILE"); userprof && userprof[0]) {
+        const std::filesystem::path h(userprof);
+        push_unique(h / ".local" / "bin");
+        push_unique(h / ".cargo" / "bin");
+        push_unique(h / "scoop" / "shims");
+    }
+    if (const char* localapp = std::getenv("LOCALAPPDATA"); localapp && localapp[0]) {
+        const std::filesystem::path la(localapp);
+        push_unique(la / "Microsoft" / "WinGet" / "Links");
+    }
+#else
     if (const char* home = std::getenv("HOME"); home && home[0]) {
         const std::filesystem::path h(home);
         push_unique(h / ".local" / "bin");
@@ -139,7 +153,112 @@ struct ProbeResult {
     std::string output;
 };
 
-#ifndef _WIN32
+#ifdef _WIN32
+std::string quote_win_arg(const std::string& arg) {
+    if (arg.empty()) return "\"\"";
+    if (arg.find_first_of(" \t\n\v\"") == std::string::npos) return arg;
+    std::string out = "\"";
+    size_t backslashes = 0;
+    for (char c : arg) {
+        if (c == '\\') {
+            ++backslashes;
+        } else if (c == '"') {
+            out.append(backslashes * 2 + 1, '\\');
+            out.push_back('"');
+            backslashes = 0;
+        } else {
+            out.append(backslashes, '\\');
+            out.push_back(c);
+            backslashes = 0;
+        }
+    }
+    out.append(backslashes * 2, '\\');
+    out.push_back('"');
+    return out;
+}
+
+std::string build_win_cmdline(const std::vector<std::string>& argv) {
+    std::string cmd;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i > 0) cmd.push_back(' ');
+        cmd += quote_win_arg(argv[i]);
+    }
+    return cmd;
+}
+
+ProbeResult run_quick_probe(const std::vector<std::string>& argv, int timeout_ms = 4000) {
+    ProbeResult res;
+    if (argv.empty()) return res;
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength        = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE h_read = nullptr, h_write = nullptr;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) return res;
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb         = sizeof(si);
+    si.dwFlags    = STARTF_USESTDHANDLES;
+    si.hStdOutput = h_write;
+    si.hStdError  = h_write;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+
+    std::string cmdline = build_win_cmdline(argv);
+    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+    cmd_buf.push_back('\0');
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessA(
+        argv[0].c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(h_write);
+    if (!ok) {
+        CloseHandle(h_read);
+        return res;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    char buf[1024];
+    for (;;) {
+        DWORD avail = 0;
+        if (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD got = 0;
+            const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+            if (ReadFile(h_read, buf, want, &got, nullptr) && got > 0) {
+                if (res.output.size() < 4096) res.output.append(buf, static_cast<size_t>(got));
+                continue;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 15) == WAIT_OBJECT_0) {
+            while (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD got = 0;
+                const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(buf)));
+                if (ReadFile(h_read, buf, want, &got, nullptr) && got > 0) {
+                    if (res.output.size() < 4096) res.output.append(buf, static_cast<size_t>(got));
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 500);
+            break;
+        }
+    }
+
+    DWORD ec_win = 1;
+    if (GetExitCodeProcess(pi.hProcess, &ec_win) && ec_win != STILL_ACTIVE) {
+        res.exit_code = static_cast<int>(ec_win);
+    }
+    CloseHandle(h_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return res;
+}
+#else
 ProbeResult run_quick_probe(const std::vector<std::string>& argv, int timeout_ms = 4000) {
     ProbeResult res;
     if (argv.empty()) return res;
@@ -235,13 +354,6 @@ PythonRuntimeStatus probe_python_binary(const std::filesystem::path& py_path) {
     PythonRuntimeStatus st;
     if (!is_executable_file(py_path)) return st;
 
-#ifdef _WIN32
-    st.available       = true;
-    st.has_numpy       = true;
-    st.executable_path = py_path;
-    st.version_text    = "Python 3";
-    return st;
-#else
     static constexpr const char* kProbeCode =
         "import sys\n"
         "print(f'PYVER={sys.version_info[0]}.{sys.version_info[1]}.{sys.version_info[2]}')\n"
@@ -277,20 +389,11 @@ PythonRuntimeStatus probe_python_binary(const std::filesystem::path& py_path) {
             "or install `uv`, then retry.";
     }
     return st;
-#endif
 }
 
 PythonRuntimeStatus probe_uv_binary(const std::filesystem::path& uv_path) {
     PythonRuntimeStatus st;
     if (!is_executable_file(uv_path)) return st;
-#ifdef _WIN32
-    st.available       = true;
-    st.has_numpy       = true;
-    st.using_uv        = true;
-    st.executable_path = uv_path;
-    st.version_text    = "uv";
-    return st;
-#else
     const ProbeResult pr = run_quick_probe({uv_path.string(), "--version"}, 3000);
     if (pr.exit_code == 0 && pr.output.find("uv") != std::string::npos) {
         st.available       = true;
@@ -300,7 +403,6 @@ PythonRuntimeStatus probe_uv_binary(const std::filesystem::path& uv_path) {
         st.version_text    = trim_copy(pr.output.substr(0, pr.output.find('\n')));
     }
     return st;
-#endif
 }
 
 bool parse_step_header(const std::string& line, int& out_idx, int& out_total, std::string& out_name) {
@@ -467,11 +569,18 @@ PythonRuntimeStatus detect_python_for_models(
     std::vector<std::filesystem::path> py_candidates;
     const auto exe_dir = current_executable_dir();
     if (!exe_dir.empty()) {
+#ifdef _WIN32
+        py_candidates.push_back(exe_dir / ".venv" / "Scripts" / "python.exe");
+        if (exe_dir.has_parent_path()) {
+            py_candidates.push_back(exe_dir.parent_path() / "python" / ".venv" / "Scripts" / "python.exe");
+        }
+#else
         py_candidates.push_back(exe_dir / ".venv" / "bin" / "python3");
         py_candidates.push_back(exe_dir / ".venv" / "bin" / "python");
         if (exe_dir.has_parent_path()) {
             py_candidates.push_back(exe_dir.parent_path() / "python" / ".venv" / "bin" / "python");
         }
+#endif
     }
     for (const auto& p : find_all_executables({"python3", "python"})) {
         py_candidates.push_back(p);
@@ -610,41 +719,6 @@ std::filesystem::path run_model_downloader_script(
     emit(0.01f, 0, 4, "Downloading Required Models",
          "Starting " + setup.downloader_script_path.filename().string() + " (" + setup.python.version_text + ")...");
 
-#ifdef _WIN32
-    throw std::runtime_error("Automatic subprocess execution of download_models.py is currently implemented for POSIX/Linux.");
-#else
-    int pipefd[2] = {-1, -1};
-    if (::pipe(pipefd) != 0) {
-        throw std::runtime_error("Failed to create pipe for download_models.py");
-    }
-
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
-        throw std::runtime_error("Failed to fork process for download_models.py");
-    }
-
-    if (pid == 0) {
-        ::setpgid(0, 0);
-        ::setenv("PYTHONUNBUFFERED", "1", 1);
-        ::dup2(pipefd[1], STDOUT_FILENO);
-        ::dup2(pipefd[1], STDERR_FILENO);
-        ::close(pipefd[0]);
-        ::close(pipefd[1]);
-
-        std::vector<char*> c_argv;
-        c_argv.reserve(argv.size() + 1);
-        for (const auto& a : argv) c_argv.push_back(const_cast<char*>(a.c_str()));
-        c_argv.push_back(nullptr);
-        ::execv(argv[0].c_str(), c_argv.data());
-        ::_exit(127);
-    }
-
-    ::close(pipefd[1]);
-    const int fl = ::fcntl(pipefd[0], F_GETFL, 0);
-    if (fl >= 0) ::fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
-
     int         cur_idx   = 0;
     int         cur_total = 4;
     std::string cur_model = "AI Models";
@@ -701,7 +775,125 @@ std::filesystem::path run_model_downloader_script(
     };
 
     bool cancelled = false;
-    bool eof       = false;
+    int  exit_code = -1;
+
+#ifdef _WIN32
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength        = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE h_read = nullptr, h_write = nullptr;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        throw std::runtime_error("Failed to create pipe for download_models.py");
+    }
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb         = sizeof(si);
+    si.dwFlags    = STARTF_USESTDHANDLES;
+    si.hStdOutput = h_write;
+    si.hStdError  = h_write;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+
+    SetEnvironmentVariableA("PYTHONUNBUFFERED", "1");
+    std::string cmdline = build_win_cmdline(argv);
+    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+    cmd_buf.push_back('\0');
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessA(
+        argv[0].c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
+    CloseHandle(h_write);
+    if (!ok) {
+        CloseHandle(h_read);
+        throw std::runtime_error("Failed to launch download_models.py (Win32 error " + std::to_string(GetLastError()) + ")");
+    }
+
+    char rbuf[2048];
+    auto drain_chunk = [&](const char* data, DWORD n) {
+        for (DWORD i = 0; i < n; ++i) {
+            const char ch = data[i];
+            if (ch == '\n' || ch == '\r') {
+                if (!partial.empty()) {
+                    handle_line(partial);
+                    partial.clear();
+                }
+            } else {
+                partial.push_back(ch);
+            }
+        }
+    };
+
+    for (;;) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            cancelled = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
+        }
+        DWORD avail = 0;
+        if (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD got = 0;
+            const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(rbuf)));
+            if (ReadFile(h_read, rbuf, want, &got, nullptr) && got > 0) {
+                drain_chunk(rbuf, got);
+                continue;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) {
+            while (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD got = 0;
+                const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(rbuf)));
+                if (ReadFile(h_read, rbuf, want, &got, nullptr) && got > 0) {
+                    drain_chunk(rbuf, got);
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (!partial.empty() && !cancelled) handle_line(partial);
+    DWORD win_ec = 1;
+    if (GetExitCodeProcess(pi.hProcess, &win_ec)) exit_code = static_cast<int>(win_ec);
+    CloseHandle(h_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (cancelled) throw PipelineCancelledException();
+#else
+    int pipefd[2] = {-1, -1};
+    if (::pipe(pipefd) != 0) {
+        throw std::runtime_error("Failed to create pipe for download_models.py");
+    }
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+        throw std::runtime_error("Failed to fork process for download_models.py");
+    }
+
+    if (pid == 0) {
+        ::setpgid(0, 0);
+        ::setenv("PYTHONUNBUFFERED", "1", 1);
+        ::dup2(pipefd[1], STDOUT_FILENO);
+        ::dup2(pipefd[1], STDERR_FILENO);
+        ::close(pipefd[0]);
+        ::close(pipefd[1]);
+
+        std::vector<char*> c_argv;
+        c_argv.reserve(argv.size() + 1);
+        for (const auto& a : argv) c_argv.push_back(const_cast<char*>(a.c_str()));
+        c_argv.push_back(nullptr);
+        ::execv(argv[0].c_str(), c_argv.data());
+        ::_exit(127);
+    }
+
+    ::close(pipefd[1]);
+    const int fl = ::fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) ::fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+    bool eof = false;
     char rbuf[2048];
     while (!eof) {
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -761,8 +953,9 @@ std::filesystem::path run_model_downloader_script(
     if (cancelled) {
         throw PipelineCancelledException();
     }
+    exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+#endif
 
-    const int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
     if (exit_code != 0) {
         std::ostringstream oss;
         oss << "download_models.py failed (exit code " << exit_code << ")";
@@ -780,7 +973,6 @@ std::filesystem::path run_model_downloader_script(
     emit(1.0f, cur_total, cur_total, "Models Ready",
          "All required AI models installed in " + setup.target_models_dir.string());
     return setup.target_models_dir;
-#endif
 }
 
 } // namespace stem

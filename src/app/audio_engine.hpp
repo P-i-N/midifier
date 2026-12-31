@@ -124,12 +124,42 @@ private:
         bool     is_downbeat = false;
     };
 
+    struct RawClickTrigger {
+        uint32_t in_offset   = 0;
+        bool     is_downbeat = false;
+    };
+
+    struct ScheduledClick {
+        int64_t delay_out   = 0;
+        bool    is_downbeat = false;
+    };
+
+    enum class DspMode : int {
+        Bypass             = 0,
+        FullMix            = 1,
+        ThreeBusDryDrums   = 2,
+        ThreeBusAllStretch = 3,
+    };
+
+    static constexpr size_t kMaxPendingClicks = 64;
+
     using StemsAudioArray   = std::array<StereoBuffer, kNumStems>;
     using DuckRegionsArray  = std::array<std::vector<DuckRegion>, kNumStems>;
     using ClickMarksVec     = std::vector<ClickMark>;
 
     void garbage_collect_retired_on_ui_thread();
-    void mix_source_block_on_audio_thread(float* out_l, float* out_r, uint32_t count);
+    void render_frames_chunk(float* out_interleaved_lr, uint32_t frame_count);
+    void mix_source_block_on_audio_thread(
+        float*           harm_l,
+        float*           harm_r,
+        float*           voc_l,
+        float*           voc_r,
+        float*           drum_l,
+        float*           drum_r,
+        uint32_t         count,
+        RawClickTrigger* click_triggers,
+        size_t           max_triggers,
+        size_t&          out_trigger_count);
 
     int         sample_rate_ = 44100;
     std::string last_device_error_;
@@ -219,13 +249,25 @@ private:
     int      count_in_beat_idx_    = 0;
     int      loop_wrap_counter_    = 0;
 
-    // Fractional time-stretch accumulator
-    double stretch_in_accum_   = 0.0;
-    float  last_transpose_st_  = 0.0f;
-    bool   last_formant_flag_  = true;
-    bool   stretch_was_active_ = false;
+    // Fractional time-stretch accumulator & 3-bus DSP state (owned exclusively by audio thread)
+    double  stretch_in_accum_  = 0.0;
+    float   last_transpose_st_ = 0.0f;
+    bool    last_formant_flag_ = true;
+    DspMode dsp_mode_          = DspMode::Bypass;
+
+    // Latency-compensated dry metronome click queue (added LAST, after pitch/time DSP!)
+    std::array<ScheduledClick, kMaxPendingClicks> pending_clicks_{};
+    size_t                                        pending_clicks_count_ = 0;
+
+    // Pre-allocated audio-thread bus buffers (zero heap allocations during real-time playback)
     std::vector<float> mix_buf_l_;
     std::vector<float> mix_buf_r_;
+    std::vector<float> voc_buf_l_;
+    std::vector<float> voc_buf_r_;
+    std::vector<float> drum_buf_l_;
+    std::vector<float> drum_buf_r_;
+    std::vector<float> bus_out_l_;
+    std::vector<float> bus_out_r_;
     std::vector<float> stretch_out_l_;
     std::vector<float> stretch_out_r_;
 };

@@ -470,6 +470,193 @@ int main(int argc, char** argv) {
                 require_cond(ha_pop.chords[7].root_pc == 4  && ha_pop.chords[7].quality == "",  "Bar 7 -> E");
             }
 
+            // (c3) Quiet bass-dropout breakdown consensus: Bass drops out mid-bar in a repeated chorus
+            //      while quiet keys carry an open-A pedal + ringing E reverb tail from the preceding bridge.
+            {
+                struct HalfBar {
+                    bool             has_bass;
+                    int              bass_midi;
+                    float            keys_gain;
+                    std::vector<int> notes;
+                    int              bleed_midi; // -1 if none
+                    float            bleed_amp;
+                };
+                // 12 bars (24 half-bars) @ 120 BPM 4/4 (1.0s per half-bar):
+                //   Bars 0..3:  Full-band Chorus 1 (A Bm | D | A Bm | D)
+                //   Bars 4..7:  Unique Bridge      (E | D | C#m | E)  -- must remain untouched!
+                //   Bars 8..11: Quiet breakdown Chorus 2 where Bass stops after bar 8 beat 2
+                //               and quiet Keys carry an A pedal + decaying E tail on bars 8.2 & 9.1.
+                const std::vector<HalfBar> hbars = {
+                    // Bars 0..3 (Full-band Chorus 1)
+                    {true, 45, 1.0f, {57, 61, 64}, -1, 0.0f},  {true, 47, 1.0f, {59, 62, 66}, -1, 0.0f}, // Bar 0: A | Bm
+                    {true, 38, 1.0f, {50, 54, 57}, -1, 0.0f},  {true, 38, 1.0f, {50, 54, 57}, -1, 0.0f}, // Bar 1: D
+                    {true, 45, 1.0f, {57, 61, 64}, -1, 0.0f},  {true, 47, 1.0f, {59, 62, 66}, -1, 0.0f}, // Bar 2: A | Bm
+                    {true, 38, 1.0f, {50, 54, 57}, -1, 0.0f},  {true, 38, 1.0f, {50, 54, 57}, -1, 0.0f}, // Bar 3: D
+                    // Bars 4..7 (Unique Bridge: E | D | C#m | E)
+                    {true, 40, 1.0f, {52, 56, 59}, -1, 0.0f},  {true, 40, 1.0f, {52, 56, 59}, -1, 0.0f}, // Bar 4: E
+                    {true, 38, 1.0f, {50, 54, 57}, -1, 0.0f},  {true, 38, 1.0f, {50, 54, 57}, -1, 0.0f}, // Bar 5: D
+                    {true, 37, 1.0f, {49, 52, 56}, -1, 0.0f},  {true, 37, 1.0f, {49, 52, 56}, -1, 0.0f}, // Bar 6: C#m
+                    {true, 40, 1.0f, {52, 56, 59}, -1, 0.0f},  {true, 40, 1.0f, {52, 56, 59}, -1, 0.0f}, // Bar 7: E
+                    // Bars 8..11 (Quiet breakdown Chorus 2: bass cuts out at bar 8.2!)
+                    {true,  45, 0.45f, {57, 61, 64}, -1, 0.0f}, {false, 47, 0.40f, {59, 62, 66, 69}, 64, 0.085f}, // Bar 8: A | Bm7 (+ringing E tail!)
+                    {false, 38, 0.38f, {57, 62, 66}, 64, 0.070f}, {false, 38, 0.38f, {57, 62, 66}, -1, 0.0f},     // Bar 9: D (+low A pedal & E tail!)
+                    {false, 45, 0.40f, {57, 61, 64}, -1, 0.0f}, {false, 47, 0.40f, {59, 62, 66, 69}, -1, 0.0f},   // Bar 10: A | Bm7
+                    {false, 38, 0.38f, {57, 62, 66}, -1, 0.0f}, {false, 38, 0.38f, {57, 62, 66}, -1, 0.0f},       // Bar 11: D
+                };
+                const int hb_samp  = kSr; // 1.0s per half-bar
+                const size_t total = hbars.size() * static_cast<size_t>(hb_samp);
+                std::array<stem::StereoBuffer, stem::kNumStems> st;
+                auto& keys = st[static_cast<size_t>(stem::StemKind::Keys)];
+                auto& bass = st[static_cast<size_t>(stem::StemKind::Bass)];
+                keys.sample_rate = bass.sample_rate = kSr;
+                keys.left.assign(total, 0.0f); keys.right.assign(total, 0.0f);
+                bass.left.assign(total, 0.0f); bass.right.assign(total, 0.0f);
+
+                for (size_t hi = 0; hi < hbars.size(); ++hi) {
+                    const auto& h = hbars[hi];
+                    const double fb = 440.0 * std::pow(2.0, (h.bass_midi - 69) / 12.0);
+                    for (int n = 0; n < hb_samp; ++n) {
+                        const double t = static_cast<double>(n) / kSr;
+                        const float bv = h.has_bass
+                            ? static_cast<float>(0.42 * std::sin(2.0 * 3.14159265 * fb * t) +
+                                                 0.10 * std::sin(4.0 * 3.14159265 * fb * t))
+                            : 0.0f;
+                        float kv = 0.0f;
+                        for (int m : h.notes) {
+                            const double fm = 440.0 * std::pow(2.0, (m - 69) / 12.0);
+                            kv += h.keys_gain * static_cast<float>(
+                                0.20 * std::sin(2.0 * 3.14159265 * fm * t) +
+                                0.07 * std::sin(4.0 * 3.14159265 * fm * t));
+                        }
+                        if (h.bleed_midi >= 0) {
+                            const double fbl = 440.0 * std::pow(2.0, (h.bleed_midi - 69) / 12.0);
+                            kv += h.bleed_amp * static_cast<float>(std::sin(2.0 * 3.14159265 * fbl * t));
+                        }
+                        const size_t pos = hi * static_cast<size_t>(hb_samp) + static_cast<size_t>(n);
+                        bass.left[pos] = bass.right[pos] = bv;
+                        keys.left[pos] = keys.right[pos] = kv;
+                    }
+                }
+                const auto bg = stem::make_regular_beat_grid(120.0, 4, 4, 0.0, static_cast<double>(total) / kSr);
+                const auto ha_brk = stem::analyze_harmony_from_stems(st, {}, bg);
+                std::cout << "  [M2 BRK]  Quiet bass-dropout breakdown -> Key=" << ha_brk.key.label() << " Chords:";
+                for (const auto& c : ha_brk.chords) std::cout << " " << c.label();
+                std::cout << "\n";
+                auto check_at = [&](double t_sec, int exp_root, const std::string& desc) {
+                    const auto* ch = stem::find_chord_at(ha_brk.chords, t_sec);
+                    require_cond(ch != nullptr && ch->root_pc == exp_root, desc);
+                };
+                // Bridge (bars 4..7 = 8s..16s) must NOT be corrupted by chorus consensus
+                check_at(9.0,  4, "Bridge bar 4 must remain E");
+                check_at(11.0, 2, "Bridge bar 5 must remain D");
+                check_at(13.0, 1, "Bridge bar 6 must remain C#m");
+                check_at(15.0, 4, "Bridge bar 7 must remain E");
+                // Quiet breakdown chorus (bars 8..11 = 16s..24s) must recover A Bm(7) | D | A Bm(7) | D
+                check_at(16.5, 9,  "Breakdown bar 8.1 must be A");
+                check_at(17.5, 11, "Breakdown bar 8.2 must recover Bm/Bm7 (not E tail)");
+                check_at(18.5, 2,  "Breakdown bar 9.1 must recover D (not open-A pedal)");
+                check_at(19.5, 2,  "Breakdown bar 9.2 must be D");
+                check_at(20.5, 9,  "Breakdown bar 10.1 must be A");
+                check_at(21.5, 11, "Breakdown bar 10.2 must be Bm/Bm7");
+                check_at(23.0, 2,  "Breakdown bar 11 must be D");
+            }
+
+            // (c4) Interactive chord block editing: edge resize with neighbor, split in half,
+            //      delete to "N", and single-block range redetection.
+            {
+                std::vector<stem::ChordEvent> chs = {
+                    {0.0, 2.0, 9,  "",  9,  0.95f, false}, // A
+                    {2.0, 4.0, 2,  "",  2,  0.95f, false}, // D
+                    {4.0, 5.0, 4,  "",  4,  0.95f, false}, // E
+                };
+
+                // 1. Shared boundary resize moves both adjacent chords together and clamps min duration
+                require_cond(stem::resize_chord_edge(chs, stem::ChordEdgeKind::SharedBoundary, 0, 2.5, 5.0, 0.10),
+                             "Shared boundary resize should succeed");
+                require_cond(std::abs(chs[0].end_sec - 2.5) < 1e-6 && std::abs(chs[1].start_sec - 2.5) < 1e-6,
+                             "Shared boundary must move both left end and right start together");
+                require_cond(chs[0].user_edited && chs[1].user_edited, "Resized neighbors must be marked user_edited");
+
+                // Clamping past neighbor's far edge must respect min_dur_sec (0.10s)
+                require_cond(stem::resize_chord_edge(chs, stem::ChordEdgeKind::SharedBoundary, 0, 4.9, 5.0, 0.10),
+                             "Clamped boundary resize should succeed");
+                require_cond(std::abs(chs[0].end_sec - 3.9) < 1e-6 && std::abs(chs[1].start_sec - 3.9) < 1e-6,
+                             "Shared boundary must clamp to right.end - min_dur");
+
+                // Outer edge resize
+                require_cond(stem::resize_chord_edge(chs, stem::ChordEdgeKind::FirstStart, 0, 0.25, 5.0, 0.10),
+                             "FirstStart resize should succeed");
+                require_cond(std::abs(chs[0].start_sec - 0.25) < 1e-6, "FirstStart must update chords[0].start_sec");
+                require_cond(stem::resize_chord_edge(chs, stem::ChordEdgeKind::LastEnd, 2, 4.75, 5.0, 0.10),
+                             "LastEnd resize should succeed");
+                require_cond(std::abs(chs[2].end_sec - 4.75) < 1e-6, "LastEnd must update chords.back().end_sec");
+
+                // 2. Split in half (with live beat snap near midpoint + exact midpoint without beat grid)
+                std::vector<stem::ChordEvent> sp = {{0.0, 2.0, 9, "", 9, 0.9f, false}};
+                stem::BeatGrid live_bg;
+                live_bg.beats_sec = {0.0, 0.51, 1.05, 1.52, 2.0};
+                require_cond(stem::split_chord_in_half(sp, 0, &live_bg, 0.10), "Split in half should succeed");
+                require_cond(sp.size() == 2 && std::abs(sp[0].end_sec - 1.05) < 1e-6 &&
+                                 std::abs(sp[1].start_sec - 1.05) < 1e-6 && std::abs(sp[1].end_sec - 2.0) < 1e-6,
+                             "Split should snap to beat within 12% of midpoint");
+                // Tiny block (< 2 * min_dur) cannot be split
+                std::vector<stem::ChordEvent> tiny = {{0.0, 0.15, 9, "", 9, 0.9f, false}};
+                require_cond(!stem::split_chord_in_half(tiny, 0, nullptr, 0.10), "Tiny block must refuse split");
+
+                // 3. Delete chord sets block to "N" while keeping time span
+                require_cond(stem::clear_chord_to_no_chord(sp, 1), "Delete should clear chord to N");
+                require_cond(sp[1].root_pc == -1 && sp[1].quality.empty() && sp[1].label() == "N" &&
+                                 std::abs(sp[1].start_sec - 1.05) < 1e-6 && std::abs(sp[1].end_sec - 2.0) < 1e-6,
+                             "Deleted chord must become N while preserving boundaries");
+                require_cond(!stem::clear_chord_to_no_chord(sp, 1), "Clearing an already-N block returns false");
+
+                // 4. Single-block range redetection on [0..1s A] [1..2s Bm] [2..4s D] [4..5s silence]
+                const size_t n5 = static_cast<size_t>(kSr * 5);
+                std::array<stem::StereoBuffer, stem::kNumStems> rst;
+                auto& rkeys = rst[static_cast<size_t>(stem::StemKind::Keys)];
+                auto& rbass = rst[static_cast<size_t>(stem::StemKind::Bass)];
+                rkeys.sample_rate = rbass.sample_rate = kSr;
+                rkeys.left.assign(n5, 0.0f); rkeys.right.assign(n5, 0.0f);
+                rbass.left.assign(n5, 0.0f); rbass.right.assign(n5, 0.0f);
+                auto paint_seg = [&](double a, double b, int b_midi, const std::vector<int>& notes) {
+                    const size_t s0 = static_cast<size_t>(a * kSr);
+                    const size_t s1 = std::min(n5, static_cast<size_t>(b * kSr));
+                    const double fb = 440.0 * std::pow(2.0, (b_midi - 69) / 12.0);
+                    for (size_t i = s0; i < s1; ++i) {
+                        const double t = static_cast<double>(i - s0) / kSr;
+                        const float bv = static_cast<float>(0.42 * std::sin(2.0 * 3.14159265 * fb * t));
+                        float kv = 0.0f;
+                        for (int m : notes) {
+                            const double fm = 440.0 * std::pow(2.0, (m - 69) / 12.0);
+                            kv += static_cast<float>(0.22 * std::sin(2.0 * 3.14159265 * fm * t));
+                        }
+                        rbass.left[i] = rbass.right[i] = bv;
+                        rkeys.left[i] = rkeys.right[i] = kv;
+                    }
+                };
+                paint_seg(0.0, 1.0, 45, {57, 61, 64}); // A
+                paint_seg(1.0, 2.0, 47, {59, 62, 66}); // Bm
+                paint_seg(2.0, 4.0, 38, {50, 54, 57}); // D
+                // [4.0, 5.0] left silent -> must detect "N"!
+
+                stem::HarmonicAnalysis ctx;
+                ctx.analyzed       = true;
+                ctx.key.tonic_pc   = 9; // A Major
+                ctx.key.mode       = stem::ScaleMode::Ionian;
+                ctx.key.confidence = 0.95f;
+
+                const auto rd0 = stem::redetect_chord_in_range(rst, {}, ctx, 0.0, 1.0, -1, 11);
+                const auto rd1 = stem::redetect_chord_in_range(rst, {}, ctx, 1.0, 2.0, 9, 2);
+                const auto rd2 = stem::redetect_chord_in_range(rst, {}, ctx, 2.0, 4.0, 11, -1);
+                const auto rd3 = stem::redetect_chord_in_range(rst, {}, ctx, 4.0, 5.0, 2, -1);
+                std::cout << "  [M2 EDIT] Redetect ranges -> "
+                          << rd0.label() << " | " << rd1.label() << " | " << rd2.label() << " | " << rd3.label() << "\n";
+                require_cond(rd0.root_pc == 9  && rd0.quality == "",  "Range [0..1s] must redetect A");
+                require_cond(rd1.root_pc == 11 && rd1.quality == "m", "Range [1..2s] must redetect Bm");
+                require_cond(rd2.root_pc == 2  && rd2.quality == "",  "Range [2..4s] must redetect D");
+                require_cond(rd3.root_pc == -1 && rd3.label() == "N", "Silent range [4..5s] must redetect N");
+            }
+
             // (d) Song Section SSM test on 16-bar A-B-A-B contrasting form
             std::array<stem::StereoBuffer, stem::kNumStems> sec_stems;
             const size_t n16 = 16ULL * kSr * 2ULL; // 32s = 16 bars @ 120 BPM
@@ -712,6 +899,36 @@ int main(int argc, char** argv) {
                 require_cond(!sug_eb.recommended && sug_eb.capo_fret == 0 && sug_eb.open_pct_at_0 == 100,
                              "Eb Standard plays F#-C#-D#m-B as 100% open G-D-Em-C shapes with no capo needed");
 
+                // (b2) Whole-song guitar setup recommendation across Standard+Capo and alternate tunings
+                {
+                    const auto setup_gb = stem::suggest_guitar_setup(ha_gb_eb, 0, 7);
+                    std::cout << "  [M2 SETUP] F#-C#-D#m-B -> tuning="
+                              << stem::guitar_tuning_spec(setup_gb.tuning).short_name
+                              << " capo=" << setup_gb.capo_fret
+                              << " open=" << setup_gb.open_pct_at_setup << "%\n";
+                    require_cond(setup_gb.recommended &&
+                                     setup_gb.tuning == stem::GuitarTuning::HalfStepDown &&
+                                     setup_gb.capo_fret == 0 &&
+                                     setup_gb.open_pct_at_setup == 100,
+                                 "suggest_guitar_setup() should recommend Eb Standard (Capo 0) for F#-C#-D#m-B");
+
+                    const auto setup_bb = stem::suggest_guitar_setup(ha_bb, 0, 7);
+                    std::cout << "  [M2 SETUP] Bb-F-Gm-Eb -> tuning="
+                              << stem::guitar_tuning_spec(setup_bb.tuning).short_name
+                              << " capo=" << setup_bb.capo_fret
+                              << " open=" << setup_bb.open_pct_at_setup << "%\n";
+                    require_cond(setup_bb.recommended &&
+                                     setup_bb.tuning == stem::GuitarTuning::Standard &&
+                                     setup_bb.capo_fret == 3,
+                                 "suggest_guitar_setup() should recommend Standard + Capo 3 for Bb-F-Gm-Eb");
+
+                    const auto setup_g = stem::suggest_guitar_setup(ha_g, 0, 7);
+                    require_cond(!setup_g.recommended &&
+                                     setup_g.tuning == stem::GuitarTuning::Standard &&
+                                     setup_g.capo_fret == 0,
+                                 "suggest_guitar_setup() should keep Standard + Capo 0 for open G Major");
+                }
+
                 // (c) Chord chart export with Open D + Capo 2
                 const auto od_md  = tmp_dir / "opend_capo2.md";
                 const auto od_cho = tmp_dir / "opend_capo2.cho";
@@ -941,7 +1158,8 @@ int main(int argc, char** argv) {
                 require_cond(b16 == 2 && b32 == 3, "Partial 2/4 and 3/4 bars subdivided into exact 2 and 3 beats");
             }
 
-            // 9e. Half-Time Bridge (200 BPM -> 8-bar 100 BPM bridge -> 200 BPM)
+            // 9e. Half-Time Feel Bridge (200 BPM -> 8-bar half-time feel -> 200 BPM):
+            //     Must stay in ONE consistent tempo octave (NO confusing 2x / 0.5x BPM jump!).
             {
                 std::vector<double> bs, ds;
                 double t = 0.30;
@@ -953,15 +1171,164 @@ int main(int argc, char** argv) {
                 }
                 const auto g = stem::build_tempo_grid(bs, ds, t + 2.0, true, 120.0);
                 const auto [mean_e, max_e] = eval_bar_err(g, ds);
-                std::cout << "  [M1 GRID5] Half-Time Bridge (200->100->200): pivs=" << g.bar_pivots.size()
-                          << " bpms=[" << g.bar_pivots[0].bpm << "," << g.bar_pivots[1].bpm << "," << g.bar_pivots[2].bpm
-                          << "] max=" << std::fixed << std::setprecision(1) << (max_e * 1000.0) << "ms\n";
-                require_cond(g.bar_pivots.size() == 3, "Half-time bridge yields 3 exact pivots");
-                require_cond(std::abs(g.bar_pivots[0].bpm - 200.0) < 0.2 &&
-                             std::abs(g.bar_pivots[1].bpm - 100.0) < 0.2 &&
-                             std::abs(g.bar_pivots[2].bpm - 200.0) < 0.2,
-                             "Bridge pivot drops to 100 BPM and returns to 200 BPM");
-                require_cond(max_e < 0.015, "All bars across half-time bridge aligned within 15ms");
+                std::cout << "  [M1 GRID5] Half-Time Feel Bridge (single octave 200 BPM): pivs=" << g.bar_pivots.size()
+                          << " p0_bpm=" << g.bar_pivots[0].bpm
+                          << " max=" << std::fixed << std::setprecision(1) << (max_e * 1000.0) << "ms\n";
+                require_cond(g.bar_pivots.size() <= 2, "Half-time feel bridge stays compact without octave fragmentation");
+                for (const auto& pv : g.bar_pivots) {
+                    require_cond(std::abs(pv.bpm - 200.0) < 1.5,
+                                 "All pivots stay in consistent 200 BPM octave (no sudden 0.5x/2x BPM jumps)");
+                }
+                require_cond(max_e < 0.015, "All bars across half-time feel bridge aligned within 15ms");
+            }
+
+            // 9f. Live-Band Bar-Structure Protection (Dada Patrasova regression):
+            //     Temporary Beat-1 <-> Beat-3 downbeat label flips + sparse half-rate bridge must NEVER
+            //     place mid-bar/off-beat pivots or flip BPM by 0.5x/2x!
+            {
+                std::vector<double> bs, ds, true_ds;
+                std::vector<float>  bp, dp;
+                double t = 0.54;
+                for (int bar = 0; bar < 80; ++bar) {
+                    const double bpm = (bar >= 18 && bar < 24) ? 235.0
+                                     : (bar >= 44 && bar < 50) ? 236.0
+                                                               : 241.0;
+                    const double bt = 60.0 / bpm;
+                    true_ds.push_back(t);
+                    const bool beat3_flip   = (bar >= 24 && bar < 38);
+                    const bool sparse_bridge = (bar >= 52 && bar < 68);
+                    if (sparse_bridge) {
+                        // Sparse half-rate beats (every 2 beats) + flipped downbeat every 2 bars on beat 3
+                        bs.push_back(t);            bp.push_back(0.99f);
+                        bs.push_back(t + 2.0 * bt); bp.push_back(0.99f);
+                        if (bar % 2 == 0) {
+                            ds.push_back(t + 2.0 * bt);
+                            dp.push_back(0.95f);
+                        }
+                    } else {
+                        for (int b = 0; b < 4; ++b) {
+                            bs.push_back(t + b * bt);
+                            bp.push_back(0.99f);
+                        }
+                        if (beat3_flip) {
+                            ds.push_back(t + 2.0 * bt); // neural net flipped onto beat 3!
+                            dp.push_back(0.98f);
+                        } else {
+                            ds.push_back(t);
+                            dp.push_back(0.99f);
+                        }
+                    }
+                    t += 4.0 * bt;
+                }
+                const double dur = t + 1.5;
+                std::vector<float> flat_rms(static_cast<size_t>(std::ceil(dur * 50.0)), -18.0f);
+                const auto g = stem::build_tempo_grid(bs, bp, ds, dp, dur, true, 120.0, &flat_rms, 50.0);
+                const auto [mean_e, max_e] = eval_bar_err(g, true_ds);
+                std::cout << "  [M1 GRID6] Live-Band Beat-3 Flip + Sparse Bridge: pivs=" << g.bar_pivots.size()
+                          << " mean=" << std::fixed << std::setprecision(1) << (mean_e * 1000.0)
+                          << "ms max=" << (max_e * 1000.0) << "ms\n";
+                require_cond(g.beats_per_bar == 4 && g.beat_unit == 4, "Detected 4/4 meter cleanly");
+                for (size_t i = 0; i < g.bar_pivots.size(); ++i) {
+                    const auto& pv = g.bar_pivots[i];
+                    require_cond(pv.bpm >= 225.0 && pv.bpm <= 255.0,
+                                 "Zero 0.5x/2x BPM octave flips across live-band + sparse bridge");
+                    if (i > 0) {
+                        const double dt_p   = pv.time_sec - g.bar_pivots[i - 1].time_sec;
+                        const double beats_d = dt_p * g.bar_pivots[i - 1].bpm / 60.0;
+                        const double rem4    = std::fmod(beats_d, 4.0);
+                        const double dist4   = std::min(rem4, 4.0 - rem4);
+                        require_cond(dist4 < 0.20,
+                                     "Every pivot respects 4/4 bar structure (multiple of 4 beats, never mid-bar)");
+                    }
+                }
+                require_cond(mean_e < 0.015 && max_e < 0.035,
+                             "True bar phase preserved across beat-3 flip & sparse bridge");
+            }
+
+            // 9g. Waveform Transition-Guided Pivots + Pause Re-entry + Ritardando (HAPPY & Waltz regression)
+            {
+                // Subtest A: 160 BPM 4/4 with 8s silence breakdown + phase shift + sparse 2-bar re-entry
+                std::vector<double> bs, ds, true_ds;
+                std::vector<float>  bp, dp;
+                const double bt = 60.0 / 160.0;
+                double t = 2.00;
+                for (int bar = 0; bar < 40; ++bar) {
+                    true_ds.push_back(t);
+                    ds.push_back(t); dp.push_back(0.99f);
+                    for (int b = 0; b < 4; ++b) { bs.push_back(t + b * bt); bp.push_back(0.99f); }
+                    t += 4.0 * bt;
+                }
+                const double break_start = t;
+                t += 8.20; // 8.2s free-time pause (not an integer multiple of bars!)
+                const double break_end = t;
+                for (int bar = 0; bar < 20; ++bar) {
+                    true_ds.push_back(t);
+                    if (bar == 0 || bar % 2 == 0) {
+                        ds.push_back(t); dp.push_back(0.96f);
+                    }
+                    bs.push_back(t);            bp.push_back(0.95f);
+                    bs.push_back(t + 2.0 * bt); bp.push_back(0.85f);
+                    t += 4.0 * bt;
+                }
+                const double dur = t + 2.0;
+                std::vector<float> rms(static_cast<size_t>(std::ceil(dur * 50.0)), -12.0f);
+                for (size_t f = 0; f < rms.size(); ++f) {
+                    const double ft = static_cast<double>(f) / 50.0;
+                    if (ft < 1.90 || (ft > break_start + 0.2 && ft < break_end - 0.1)) rms[f] = -46.0f;
+                }
+                const auto g = stem::build_tempo_grid(bs, bp, ds, dp, dur, true, 120.0, &rms, 50.0);
+                const auto [mean_e, max_e] = eval_bar_err(g, true_ds);
+                std::cout << "  [M1 GRID7a] 8s Breakdown Re-entry (160 BPM): pivs=" << g.bar_pivots.size()
+                          << " p0=" << std::fixed << std::setprecision(2) << g.bar_pivots[0].time_sec
+                          << "s@" << g.bar_pivots[0].bpm << " p1=" << (g.bar_pivots.size() > 1 ? g.bar_pivots[1].time_sec : -1.0)
+                          << "s@" << (g.bar_pivots.size() > 1 ? g.bar_pivots[1].bpm : 0.0)
+                          << " max=" << std::setprecision(1) << (max_e * 1000.0) << "ms\n";
+                require_cond(g.bar_pivots.size() == 2, "Breakdown pause yields exactly 2 pivots (start + re-entry)");
+                require_cond(std::abs(g.bar_pivots[1].time_sec - break_end) < 0.03, "Realignment pivot lands at waveform re-entry");
+                require_cond(std::abs(g.bar_pivots[0].bpm - 160.0) < 0.5 && std::abs(g.bar_pivots[1].bpm - 160.0) < 0.5,
+                             "Re-entry pivot stays at 160 BPM (never drops to 80 BPM)");
+                require_cond(max_e < 0.020, "All bars before and after 8s breakdown align within 20ms");
+            }
+            {
+                // Subtest B: 3/4 Waltz (168 BPM) -> dramatic 2.5s pause -> slow 128 BPM outro (no 84 BPM half-time!)
+                std::vector<double> bs, ds, true_ds;
+                std::vector<float>  bp, dp;
+                double t = 0.60;
+                for (int bar = 0; bar < 40; ++bar) {
+                    const double bt = 60.0 / 168.0;
+                    true_ds.push_back(t);
+                    ds.push_back(t); dp.push_back(0.99f);
+                    for (int b = 0; b < 3; ++b) { bs.push_back(t + b * bt); bp.push_back(0.99f); }
+                    t += 3.0 * bt;
+                }
+                const double pause_start = t;
+                t += 2.50;
+                const double pause_end = t;
+                for (int bar = 0; bar < 8; ++bar) {
+                    const double bt = 60.0 / 128.0;
+                    true_ds.push_back(t);
+                    ds.push_back(t); dp.push_back(0.98f);
+                    for (int b = 0; b < 3; ++b) { bs.push_back(t + b * bt); bp.push_back(0.98f); }
+                    t += 3.0 * bt;
+                }
+                const double dur = t + 2.0;
+                std::vector<float> rms(static_cast<size_t>(std::ceil(dur * 50.0)), -14.0f);
+                for (size_t f = 0; f < rms.size(); ++f) {
+                    const double ft = static_cast<double>(f) / 50.0;
+                    if (ft < 0.50 || (ft > pause_start + 0.15 && ft < pause_end - 0.10)) rms[f] = -36.0f;
+                }
+                const auto g = stem::build_tempo_grid(bs, bp, ds, dp, dur, true, 120.0, &rms, 50.0);
+                const auto [mean_e, max_e] = eval_bar_err(g, true_ds);
+                std::cout << "  [M1 GRID7b] 3/4 Waltz Ritardando Outro (168->128 BPM): pivs=" << g.bar_pivots.size()
+                          << " p0=" << std::fixed << std::setprecision(1) << g.bar_pivots[0].bpm
+                          << " p_last=" << g.bar_pivots.back().bpm
+                          << " max=" << (max_e * 1000.0) << "ms\n";
+                require_cond(g.beats_per_bar == 3 && g.beat_unit == 4, "Detected 3/4 waltz meter");
+                require_cond(g.bar_pivots.size() == 2, "Waltz pause + slow outro collapses to 2 clean pivots");
+                require_cond(std::abs(g.bar_pivots[0].bpm - 168.0) < 0.5 &&
+                             std::abs(g.bar_pivots[1].bpm - 128.0) < 0.8,
+                             "Tracks genuine 168 -> 128 BPM slowdown without 84 BPM half-time glitch");
+                require_cond(max_e < 0.020, "All waltz bars aligned within 20ms");
             }
         }
 

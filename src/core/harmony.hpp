@@ -16,6 +16,47 @@ HarmonicAnalysis analyze_harmony_from_stems(
     const StereoBuffer&                        fallback_mix,
     const BeatGrid&                            beat_grid);
 
+// Fast (<10 ms) single-block chord re-detection strictly inside [start_sec, end_sec] using the
+// separated harmonic + bass stems (or fallback_mix) and the song's key / vocabulary context.
+ChordEvent redetect_chord_in_range(
+    const std::array<StereoBuffer, kNumStems>& stems,
+    const StereoBuffer&                        fallback_mix,
+    const HarmonicAnalysis&                    existing_harmony,
+    double                                     start_sec,
+    double                                     end_sec,
+    int                                        prev_root_pc = -1,
+    int                                        next_root_pc = -1);
+
+// Interactive chord block boundary editing & structure helpers.
+enum class ChordEdgeKind : int {
+    None = 0,
+    SharedBoundary, // Shared boundary between chords[idx] (end) and chords[idx + 1] (start)
+    FirstStart,     // Outer left edge of chords[0]
+    LastEnd,        // Outer right edge of chords.back()
+};
+
+// Move a chord block edge (adjusting the contiguous neighbor together for SharedBoundary).
+// Returns true if the boundary moved.
+bool resize_chord_edge(
+    std::vector<ChordEvent>& chords,
+    ChordEdgeKind            edge_kind,
+    int                      idx,
+    double                   new_time_sec,
+    double                   max_dur_sec,
+    double                   min_dur_sec = 0.10);
+
+// Split chords[idx] into two contiguous blocks at its midpoint (optionally snapping to a beat
+// within 12% of the midpoint when beat_grid is provided). Returns true on success.
+bool split_chord_in_half(
+    std::vector<ChordEvent>& chords,
+    int                      idx,
+    const BeatGrid*          beat_grid   = nullptr,
+    double                   min_dur_sec = 0.10);
+
+// Clear chords[idx] to No Chord ("N") while keeping its [start_sec, end_sec] block span intact.
+// Returns true if the block was modified.
+bool clear_chord_to_no_chord(std::vector<ChordEvent>& chords, int idx);
+
 // Lookup active chord index / pointer at time `t_sec` (returns -1 / nullptr if none).
 // Uses boundary-safe half-open lookup biased slightly forward so exact border seeks always select the clicked chord.
 int find_chord_index_at(const std::vector<ChordEvent>& chords, double t_sec);
@@ -73,6 +114,22 @@ GuitarCapoSuggestion suggest_guitar_capo(
     int                     transpose_semi = 0,
     int                     max_capo_fret  = 7,
     GuitarTuning            tuning         = GuitarTuning::Standard);
+
+// Whole-song guitar setup recommendation across Standard + Capo (0..max_capo_fret) and
+// practical alternate tunings (Eb Standard, D Standard, Drop D).
+struct GuitarSetupSuggestion {
+    GuitarTuning tuning              = GuitarTuning::Standard;
+    int          capo_fret           = 0;
+    int          open_pct_at_default = 0;     // % open/easy chords in Standard Capo 0
+    int          open_pct_at_setup   = 0;     // % open/easy chords in suggested tuning + capo
+    std::string  played_key_label;            // Played chord shapes key (e.g. "G Major")
+    bool         recommended         = false; // true when switching capo or tuning meaningfully improves playability
+};
+
+GuitarSetupSuggestion suggest_guitar_setup(
+    const HarmonicAnalysis& harmony,
+    int                     transpose_semi = 0,
+    int                     max_capo_fret  = 7);
 
 // Evaluate physical guitar fingering difficulty for a 6-string voicing (0.0 = all open, higher = harder).
 double guitar_voicing_difficulty(const std::array<int, 6>& frets);

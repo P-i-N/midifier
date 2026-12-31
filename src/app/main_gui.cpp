@@ -909,6 +909,7 @@ int main(int argc, char** argv) {
         SDL_MaximizeWindow(window);
     }
     SDL_ShowWindow(window);
+    SDL_RaiseWindow(window);
 
     // Initialize Real-Time Studio Audio Engine
     stem::AudioEngine audio_engine(44100);
@@ -1023,9 +1024,9 @@ int main(int argc, char** argv) {
         workstation.set_window_state_provider([&]() { return win_state; });
         const bool models_already_ready = workstation.check_and_bootstrap_models_on_startup();
         if (!opt.no_restore) {
-            // If launched with an explicit audio/project path (or downloading models on first run),
-            // still restore preferences & window size, and restore the session only when models are ready.
-            workstation.restore_last_state(/*restore_session=*/models_already_ready && opt.open_path.empty());
+            // Restore lightweight UI preferences immediately (<1 ms) and load previous audio/stems
+            // asynchronously in the background so Frame 1 presents and the window is visible right away!
+            workstation.start_restore_last_state_async(/*restore_session=*/models_already_ready && opt.open_path.empty());
         }
 
         if (!opt.open_path.empty()) {

@@ -31,8 +31,29 @@ set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(GGML_CCACHE       OFF CACHE BOOL "" FORCE)
 
 set(STEM_TP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party")
+if(CMAKE_CROSSCOMPILING)
+    set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+endif()
 if(NOT Vulkan_INCLUDE_DIR AND EXISTS "${STEM_TP_DIR}/Vulkan-Headers/include/vulkan/vulkan.h")
     set(Vulkan_INCLUDE_DIR "${STEM_TP_DIR}/Vulkan-Headers/include" CACHE PATH "Vendored Vulkan-Headers" FORCE)
+endif()
+if(MINGW AND NOT Vulkan_LIBRARY AND EXISTS "${STEM_TP_DIR}/Vulkan-Headers/registry/vk.xml")
+    set(_stem_vk_implib_dir "${CMAKE_BINARY_DIR}/vk-implib")
+    set(_stem_vk_implib "${_stem_vk_implib_dir}/libvulkan-1.dll.a")
+    if(NOT EXISTS "${_stem_vk_implib}")
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_vulkan_win64_implib.py"
+                    --vk-xml "${STEM_TP_DIR}/Vulkan-Headers/registry/vk.xml"
+                    --out-dir "${_stem_vk_implib_dir}"
+            RESULT_VARIABLE _vk_implib_rc
+        )
+        if(NOT _vk_implib_rc EQUAL 0)
+            message(FATAL_ERROR "Failed to generate Windows Vulkan import library (exit ${_vk_implib_rc})")
+        endif()
+    endif()
+    set(Vulkan_LIBRARY "${_stem_vk_implib}" CACHE FILEPATH "Generated MinGW-w64 Vulkan import library" FORCE)
 endif()
 if(NOT GGML_VULKAN_SHADERC_SOURCE_DIR AND EXISTS "${STEM_TP_DIR}/shaderc/CMakeLists.txt")
     set(GGML_VULKAN_SHADERC_SOURCE_DIR "${STEM_TP_DIR}/shaderc" CACHE PATH "Vendored Shaderc sources" FORCE)
@@ -68,8 +89,6 @@ find_package(Vulkan REQUIRED)
 # ============================================================================
 # stem_core — Pure C++20 DSP, ggml-vulkan separation & beat inference, Stretch, Project I/O
 # ============================================================================
-add_library(stem_glibc_compat OBJECT src/core/linux_glibc_compat.c)
-
 add_library(stem_core STATIC
     src/core/audio_io.cpp
     src/core/beat_grid.cpp
@@ -100,11 +119,20 @@ target_link_libraries(stem_core PUBLIC
     ggml-cpu
     ggml-vulkan
     Threads::Threads
-    stem_glibc_compat
 )
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(stem_glibc_compat OBJECT src/core/linux_glibc_compat.c)
+    target_link_libraries(stem_core PUBLIC stem_glibc_compat)
+endif()
 
 if(UNIX AND NOT APPLE)
     target_link_libraries(stem_core PUBLIC dl m)
+endif()
+
+if(WIN32)
+    target_compile_definitions(stem_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(stem_core PUBLIC ole32)
 endif()
 
 find_package(OpenMP QUIET)
@@ -152,6 +180,8 @@ if(STEM_BUILD_GUI OR STEM_BUILD_TESTS)
         if(EXISTS "${STEM_TP_DIR}/SDL/CMakeLists.txt")
             set(SDL_SHARED OFF CACHE BOOL "" FORCE)
             set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+            set(SDL_TESTS  OFF CACHE BOOL "" FORCE)
+            set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
             set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
             add_subdirectory("${STEM_TP_DIR}/SDL" EXCLUDE_FROM_ALL)
         else()
@@ -163,6 +193,8 @@ if(STEM_BUILD_GUI OR STEM_BUILD_TESTS)
             )
             set(SDL_SHARED OFF CACHE BOOL "" FORCE)
             set(SDL_STATIC ON  CACHE BOOL "" FORCE)
+            set(SDL_TESTS  OFF CACHE BOOL "" FORCE)
+            set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
             set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
             FetchContent_MakeAvailable(SDL3)
         endif()
@@ -214,6 +246,9 @@ endif()
 
 if(STEM_BUILD_GUI)
     add_executable(stem src/app/main_gui.cpp)
+    if(WIN32)
+        set_target_properties(stem PROPERTIES WIN32_EXECUTABLE TRUE)
+    endif()
     target_link_libraries(stem PRIVATE stem_app)
     add_custom_command(TARGET stem POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different

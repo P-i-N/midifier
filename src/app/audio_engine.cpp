@@ -10,11 +10,57 @@
 
 namespace stem {
 
-struct AudioEngine::Impl {
-    signalsmith::stretch::SignalsmithStretch<float> stretch{42};
-};
-
 namespace {
+
+struct StereoDelayLine {
+    std::vector<float> buf_l;
+    std::vector<float> buf_r;
+    size_t delay = 0;
+    size_t pos   = 0;
+
+    void configure(size_t delay_samples) {
+        delay = delay_samples;
+        pos   = 0;
+        if (delay > 0) {
+            buf_l.assign(delay, 0.0f);
+            buf_r.assign(delay, 0.0f);
+        } else {
+            buf_l.clear();
+            buf_r.clear();
+        }
+    }
+
+    void reset() {
+        pos = 0;
+        if (!buf_l.empty()) {
+            std::fill(buf_l.begin(), buf_l.end(), 0.0f);
+            std::fill(buf_r.begin(), buf_r.end(), 0.0f);
+        }
+    }
+
+    void process(const float* in_l, const float* in_r, float* out_l, float* out_r, uint32_t count) {
+        if (count == 0) return;
+        if (delay == 0) {
+            if (in_l != out_l) std::memcpy(out_l, in_l, static_cast<size_t>(count) * sizeof(float));
+            if (in_r != out_r) std::memcpy(out_r, in_r, static_cast<size_t>(count) * sizeof(float));
+            return;
+        }
+        size_t p = pos;
+        const size_t d = delay;
+        float* dl = buf_l.data();
+        float* dr = buf_r.data();
+        for (uint32_t i = 0; i < count; ++i) {
+            const float xl = in_l[i];
+            const float xr = in_r[i];
+            out_l[i] = dl[p];
+            out_r[i] = dr[p];
+            dl[p] = xl;
+            dr[p] = xr;
+            if (++p >= d) p = 0;
+        }
+        pos = p;
+    }
+};
 
 void ma_data_callback(ma_device* device, void* p_output, const void* /*p_input*/, ma_uint32 frame_count) {
     auto* engine = static_cast<AudioEngine*>(device->pUserData);
@@ -26,10 +72,11 @@ void ma_data_callback(ma_device* device, void* p_output, const void* /*p_input*/
     engine->render_frames(out, frame_count);
 }
 
-constexpr double kTwoPi  = 6.28318530717958647692;
-constexpr double kPi     = 3.14159265358979323846;
-constexpr float  kHalfPi = 1.5707963267948966f;
-constexpr size_t kPreallocRtFrames = 16384;
+constexpr double   kTwoPi            = 6.28318530717958647692;
+constexpr double   kPi               = 3.14159265358979323846;
+constexpr float    kHalfPi           = 1.5707963267948966f;
+constexpr size_t   kPreallocRtFrames = 16384;
+constexpr uint32_t kMaxRtChunk       = 2048;
 
 struct PrecompDuck {
     double start_sec = 0.0;
@@ -40,14 +87,97 @@ struct PrecompDuck {
 
 } // namespace
 
+struct AudioEngine::Impl {
+    // Stem-aware real-time stretchers (all splitComputation = true for smooth low-jitter callbacks):
+    // - harm_stretch: 140ms / 28ms (5x overlap), 8kHz tonality limit, NO vocal formant warping
+    // - voc_stretch:  100ms / 20ms (5x overlap), 7.2kHz tonality limit, steady 300Hz 65% vocal formant preservation
+    // - drum_stretch:  60ms / 15ms (4x overlap), NEVER pitch-shifted (bypassed via drum_dry_dly at 1.0x speed!)
+    // - full_stretch: 120ms / 24ms (5x overlap), 8kHz tonality limit, NO vocal formant warping (Stage 1 / A-B)
+    signalsmith::stretch::SignalsmithStretch<float> harm_stretch{42};
+    signalsmith::stretch::SignalsmithStretch<float> voc_stretch{43};
+    signalsmith::stretch::SignalsmithStretch<float> drum_stretch{44};
+    signalsmith::stretch::SignalsmithStretch<float> full_stretch{45};
+
+    int three_bus_in_lat  = 0;
+    int three_bus_out_lat = 0;
+    int full_in_lat       = 0;
+    int full_out_lat      = 0;
+
+    StereoDelayLine harm_in_dly;
+    StereoDelayLine harm_out_dly;
+    StereoDelayLine voc_in_dly;
+    StereoDelayLine voc_out_dly;
+    StereoDelayLine drum_in_dly;
+    StereoDelayLine drum_out_dly;
+    StereoDelayLine drum_dry_dly;
+
+    void configure(int sample_rate) {
+        const float sr = static_cast<float>(sample_rate > 0 ? sample_rate : 44100);
+        harm_stretch.configure(2, std::max(512, static_cast<int>(std::lround(sr * 0.140f))),
+                               std::max(128, static_cast<int>(std::lround(sr * 0.028f))), true);
+        voc_stretch.configure(2,  std::max(512, static_cast<int>(std::lround(sr * 0.100f))),
+                               std::max(128, static_cast<int>(std::lround(sr * 0.020f))), true);
+        drum_stretch.configure(2, std::max(256, static_cast<int>(std::lround(sr * 0.060f))),
+                               std::max(64,  static_cast<int>(std::lround(sr * 0.015f))), true);
+        full_stretch.configure(2, std::max(512, static_cast<int>(std::lround(sr * 0.120f))),
+                               std::max(128, static_cast<int>(std::lround(sr * 0.024f))), true);
+
+        three_bus_in_lat  = std::max({harm_stretch.inputLatency(), voc_stretch.inputLatency(), drum_stretch.inputLatency()});
+        three_bus_out_lat = std::max({harm_stretch.outputLatency(), voc_stretch.outputLatency(), drum_stretch.outputLatency()});
+        full_in_lat       = full_stretch.inputLatency();
+        full_out_lat      = full_stretch.outputLatency();
+
+        harm_in_dly.configure(static_cast<size_t>(three_bus_in_lat - harm_stretch.inputLatency()));
+        harm_out_dly.configure(static_cast<size_t>(three_bus_out_lat - harm_stretch.outputLatency()));
+        voc_in_dly.configure(static_cast<size_t>(three_bus_in_lat - voc_stretch.inputLatency()));
+        voc_out_dly.configure(static_cast<size_t>(three_bus_out_lat - voc_stretch.outputLatency()));
+        drum_in_dly.configure(static_cast<size_t>(three_bus_in_lat - drum_stretch.inputLatency()));
+        drum_out_dly.configure(static_cast<size_t>(three_bus_out_lat - drum_stretch.outputLatency()));
+        drum_dry_dly.configure(static_cast<size_t>(three_bus_in_lat + three_bus_out_lat));
+
+        drum_stretch.setTransposeSemitones(0.0f);
+        drum_stretch.setFormantSemitones(0.0f, false);
+        harm_stretch.setFormantSemitones(0.0f, false);
+        full_stretch.setFormantSemitones(0.0f, false);
+        voc_stretch.setFormantBase(300.0f / sr);
+    }
+
+    void reset_drums() {
+        drum_stretch.reset();
+        drum_in_dly.reset();
+        drum_out_dly.reset();
+        drum_dry_dly.reset();
+    }
+
+    void reset_all() {
+        harm_stretch.reset();
+        voc_stretch.reset();
+        drum_stretch.reset();
+        full_stretch.reset();
+        harm_in_dly.reset();
+        harm_out_dly.reset();
+        voc_in_dly.reset();
+        voc_out_dly.reset();
+        drum_in_dly.reset();
+        drum_out_dly.reset();
+        drum_dry_dly.reset();
+    }
+};
+
 AudioEngine::AudioEngine(int sample_rate)
     : sample_rate_(sample_rate > 0 ? sample_rate : 44100),
       impl_(std::make_unique<Impl>()),
       mix_buf_l_(kPreallocRtFrames, 0.0f),
       mix_buf_r_(kPreallocRtFrames, 0.0f),
+      voc_buf_l_(kPreallocRtFrames, 0.0f),
+      voc_buf_r_(kPreallocRtFrames, 0.0f),
+      drum_buf_l_(kPreallocRtFrames, 0.0f),
+      drum_buf_r_(kPreallocRtFrames, 0.0f),
+      bus_out_l_(kPreallocRtFrames, 0.0f),
+      bus_out_r_(kPreallocRtFrames, 0.0f),
       stretch_out_l_(kPreallocRtFrames, 0.0f),
       stretch_out_r_(kPreallocRtFrames, 0.0f) {
-    impl_->stretch.presetDefault(2, static_cast<float>(sample_rate_), false);
+    impl_->configure(sample_rate_);
     for (auto& m : stem_meter_) m.store(0.0f, std::memory_order_relaxed);
 }
 
@@ -344,9 +474,29 @@ void AudioEngine::set_loop(bool enabled, double start_sec, double end_sec) {
     loop_enabled_.store(enabled && f1 > f0 + 1024, std::memory_order_release);
 }
 
-void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, uint32_t count) {
-    std::memset(out_l, 0, count * sizeof(float));
-    std::memset(out_r, 0, count * sizeof(float));
+void AudioEngine::mix_source_block_on_audio_thread(
+    float*           harm_l,
+    float*           harm_r,
+    float*           voc_l,
+    float*           voc_r,
+    float*           drum_l,
+    float*           drum_r,
+    uint32_t         count,
+    RawClickTrigger* click_triggers,
+    size_t           max_triggers,
+    size_t&          out_trigger_count) {
+    out_trigger_count = 0;
+    const bool split_buses = (voc_l != nullptr && voc_r != nullptr && drum_l != nullptr && drum_r != nullptr);
+    if (count > 0) {
+        std::memset(harm_l, 0, count * sizeof(float));
+        std::memset(harm_r, 0, count * sizeof(float));
+        if (split_buses) {
+            std::memset(voc_l,  0, count * sizeof(float));
+            std::memset(voc_r,  0, count * sizeof(float));
+            std::memset(drum_l, 0, count * sizeof(float));
+            std::memset(drum_r, 0, count * sizeof(float));
+        }
+    }
 
     const uint64_t total_f = total_frames_.load(std::memory_order_acquire);
     if (total_f == 0 || count == 0) return;
@@ -357,7 +507,6 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
     const uint64_t l0    = loop_start_frame_.load(std::memory_order_relaxed);
     const uint64_t l1    = loop_end_frame_.load(std::memory_order_relaxed);
     const bool metro_on  = metronome_enabled_.load(std::memory_order_acquire);
-    const float metro_v  = metronome_volume_.load(std::memory_order_relaxed);
 
     // Sync per-stem EQ filters if UI updated them
     bool any_solo = false;
@@ -415,16 +564,6 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
         click_cursor_ = static_cast<size_t>(it - active_clicks_->begin());
     };
 
-    auto trigger_click_osc = [&](double freq_hz, double dur_sec) {
-        const double dphi = kTwoPi * freq_hz * inv_sr;
-        click_len_ = std::max(1, static_cast<int>(sample_rate_ * dur_sec));
-        click_rem_ = click_len_;
-        click_cos_ = 1.0;
-        click_sin_ = 0.0;
-        click_dc_  = std::cos(dphi);
-        click_ds_  = std::sin(dphi);
-    };
-
     // Process in contiguous non-wrapping segments for cache-friendly stem-major SIMD mixing!
     uint32_t out_off = 0;
     while (out_off < count) {
@@ -456,8 +595,12 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
         const uint32_t seg_len = static_cast<uint32_t>(std::min<uint64_t>(count - out_off, seg_end - pos));
         if (seg_len == 0) break;
 
-        float* seg_l = out_l + out_off;
-        float* seg_r = out_r + out_off;
+        float* seg_harm_l = harm_l + out_off;
+        float* seg_harm_r = harm_r + out_off;
+        float* seg_voc_l  = split_buses ? (voc_l + out_off) : seg_harm_l;
+        float* seg_voc_r  = split_buses ? (voc_r + out_off) : seg_harm_r;
+        float* seg_drum_l = split_buses ? (drum_l + out_off) : seg_harm_l;
+        float* seg_drum_r = split_buses ? (drum_r + out_off) : seg_harm_r;
 
         if (src_mode || ab_orig) {
             if (active_source_ && pos < active_source_->num_frames()) {
@@ -467,8 +610,8 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
                 const float* src_r = (pos + avail <= active_source_->right.size())
                                          ? (active_source_->right.data() + static_cast<size_t>(pos))
                                          : src_l;
-                std::memcpy(seg_l, src_l, static_cast<size_t>(avail) * sizeof(float));
-                std::memcpy(seg_r, src_r, static_cast<size_t>(avail) * sizeof(float));
+                std::memcpy(seg_harm_l, src_l, static_cast<size_t>(avail) * sizeof(float));
+                std::memcpy(seg_harm_r, src_r, static_cast<size_t>(avail) * sizeof(float));
             }
         } else if (active_stems_) {
             const double seg_t0 = static_cast<double>(pos) * inv_sr;
@@ -486,6 +629,18 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
                 const float* in_r = (pos + avail <= sb->right.size())
                                         ? (sb->right.data() + static_cast<size_t>(pos))
                                         : in_l;
+
+                float* seg_l = seg_harm_l;
+                float* seg_r = seg_harm_r;
+                if (split_buses) {
+                    if (s == static_cast<int>(StemKind::Drums)) {
+                        seg_l = seg_drum_l;
+                        seg_r = seg_drum_r;
+                    } else if (s == static_cast<int>(StemKind::Vocals)) {
+                        seg_l = seg_voc_l;
+                        seg_r = seg_voc_r;
+                    }
+                }
 
                 const float gl      = s_gain[si] * s_pan_l[si];
                 const float gr      = s_gain[si] * s_pan_r[si];
@@ -564,7 +719,7 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
                 s_peak[si] = pk;
             }
 
-            // Synthesized Chords audio track (muted by default; respects Mute, Solo & Gain!)
+            // Synthesized Chords audio track routes into the Harmonic bus (respects Mute, Solo & Gain!)
             if (active_chords_synth_ && !ch_mute && (!any_solo || ch_solo) && pos < active_chords_synth_->num_frames()) {
                 const uint32_t avail = static_cast<uint32_t>(
                     std::min<uint64_t>(seg_len, active_chords_synth_->num_frames() - pos));
@@ -575,38 +730,28 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
                 for (uint32_t i = 0; i < avail; ++i) {
                     const float cl = in_l[i] * ch_gain;
                     const float cr = in_r[i] * ch_gain;
-                    seg_l[i] += cl;
-                    seg_r[i] += cr;
+                    seg_harm_l[i] += cl;
+                    seg_harm_r[i] += cr;
                     const float a = std::max(std::abs(cl), std::abs(cr));
                     if (a > ch_peak) ch_peak = a;
                 }
             }
         }
 
-        // Metronome click synthesizer (phasor oscillator — zero std::sin per sample!)
-        if (metro_on && active_clicks_) {
+        // Capture metronome beat triggers (exact source offsets) WITHOUT mixing clicks into pitch-shifted buses!
+        // Clicks are synthesized dry and latency-compensated LAST in render_frames_chunk().
+        if (metro_on && active_clicks_ && click_triggers) {
             const auto& clicks = *active_clicks_;
             while (click_cursor_ < clicks.size() && clicks[click_cursor_].frame < pos) {
                 ++click_cursor_;
             }
-            for (uint32_t i = 0; i < seg_len; ++i) {
-                const uint64_t f = pos + i;
-                if (click_cursor_ < clicks.size() && clicks[click_cursor_].frame == f) {
-                    const bool db = clicks[click_cursor_].is_downbeat;
-                    trigger_click_osc(db ? 1320.0 : 880.0, db ? 0.032 : 0.022);
-                    ++click_cursor_;
+            const uint64_t seg_end_f = pos + seg_len;
+            while (click_cursor_ < clicks.size() && clicks[click_cursor_].frame < seg_end_f) {
+                if (out_trigger_count < max_triggers) {
+                    const uint32_t rel = static_cast<uint32_t>(clicks[click_cursor_].frame - pos);
+                    click_triggers[out_trigger_count++] = {out_off + rel, clicks[click_cursor_].is_downbeat};
                 }
-                if (click_rem_ > 0) {
-                    const double env    = static_cast<double>(click_rem_) / static_cast<double>(click_len_);
-                    const float click_s = static_cast<float>(click_sin_ * env * env * 0.42 * metro_v);
-                    const double nc     = click_cos_ * click_dc_ - click_sin_ * click_ds_;
-                    const double ns     = click_sin_ * click_dc_ + click_cos_ * click_ds_;
-                    click_cos_ = nc;
-                    click_sin_ = ns;
-                    --click_rem_;
-                    seg_l[i] += click_s;
-                    seg_r[i] += click_s;
-                }
+                ++click_cursor_;
             }
         }
 
@@ -629,6 +774,16 @@ void AudioEngine::mix_source_block_on_audio_thread(float* out_l, float* out_r, u
 
 void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count) {
     if (frame_count == 0) return;
+    uint32_t done = 0;
+    while (done < frame_count) {
+        const uint32_t chunk = std::min<uint32_t>(frame_count - done, kMaxRtChunk);
+        render_frames_chunk(out_interleaved_lr + static_cast<size_t>(done) * 2, chunk);
+        done += chunk;
+    }
+}
+
+void AudioEngine::render_frames_chunk(float* out_interleaved_lr, uint32_t frame_count) {
+    if (frame_count == 0) return;
 
     // Non-blocking snapshot adoption from UI thread
     const uint64_t sv = staged_version_.load(std::memory_order_acquire);
@@ -641,8 +796,16 @@ void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count)
             active_clicks_       = staged_clicks_;
             active_version_      = sv;
             handoff_mutex_.unlock();
-            // Reset EQ states on buffer swap
+            // Reset EQ states and re-sync metronome cursor on buffer swap
             for (auto& eq : eq_filters_) eq.reset();
+            const uint64_t pf = transport_frame_.load(std::memory_order_acquire);
+            click_cursor_ = 0;
+            if (active_clicks_ && !active_clicks_->empty()) {
+                const auto it = std::lower_bound(
+                    active_clicks_->begin(), active_clicks_->end(), pf,
+                    [](const ClickMark& cm, uint64_t f) { return cm.frame < f; });
+                click_cursor_ = static_cast<size_t>(it - active_clicks_->begin());
+            }
         }
     }
 
@@ -658,9 +821,10 @@ void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count)
                 [](const ClickMark& cm, uint64_t f) { return cm.frame < f; });
             click_cursor_ = static_cast<size_t>(it - active_clicks_->begin());
         }
-        click_rem_        = 0;
-        stretch_in_accum_ = 0.0;
-        impl_->stretch.reset();
+        click_rem_            = 0;
+        pending_clicks_count_ = 0;
+        stretch_in_accum_     = 0.0;
+        impl_->reset_all();
         for (auto& eq : eq_filters_) eq.reset();
     }
 
@@ -678,6 +842,17 @@ void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count)
         return;
     }
 
+    const double inv_sr = 1.0 / static_cast<double>(sample_rate_);
+    auto trigger_click_osc = [&](double freq_hz, double dur_sec) {
+        const double dphi = kTwoPi * freq_hz * inv_sr;
+        click_len_ = std::max(1, static_cast<int>(sample_rate_ * dur_sec));
+        click_rem_ = click_len_;
+        click_cos_ = 1.0;
+        click_sin_ = 0.0;
+        click_dc_  = std::cos(dphi);
+        click_ds_  = std::sin(dphi);
+    };
+
     // Metronome Count-In pre-roll before releasing transport
     if (count_in_active_.load(std::memory_order_acquire)) {
         const uint64_t req_gen = count_in_req_gen_.load(std::memory_order_acquire);
@@ -690,25 +865,17 @@ void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count)
         }
         const float metro_v = std::max(0.5f, metronome_volume_.load(std::memory_order_relaxed));
         const int   bpb     = std::clamp(beats_per_bar_.load(std::memory_order_relaxed), 1, 16);
-        const double inv_sr = 1.0 / static_cast<double>(sample_rate_);
 
         for (uint32_t i = 0; i < frame_count; ++i) {
             if (count_in_samples_rem_ <= 0) {
                 if (count_in_beats_rem_ <= 0) {
                     count_in_active_.store(false, std::memory_order_release);
                     count_in_display_beat_.store(0, std::memory_order_relaxed);
-                    render_frames(out_interleaved_lr + i * 2, frame_count - i);
+                    render_frames_chunk(out_interleaved_lr + i * 2, frame_count - i);
                     return;
                 }
                 const bool is_db  = (count_in_beat_idx_ % bpb) == 0;
-                const double freq = is_db ? 1568.0 : 1046.5;
-                const double dphi = kTwoPi * freq * inv_sr;
-                click_len_        = std::max(1, static_cast<int>(sample_rate_ * 0.035));
-                click_rem_        = click_len_;
-                click_cos_        = 1.0;
-                click_sin_        = 0.0;
-                click_dc_         = std::cos(dphi);
-                click_ds_         = std::sin(dphi);
+                trigger_click_osc(is_db ? 1568.0 : 1046.5, 0.035);
                 count_in_samples_rem_ = count_in_beat_len_;
                 count_in_display_beat_.store((count_in_beat_idx_ % bpb) + 1, std::memory_order_relaxed);
                 ++count_in_beat_idx_;
@@ -731,61 +898,215 @@ void AudioEngine::render_frames(float* out_interleaved_lr, uint32_t frame_count)
         return;
     }
 
-    const float spd       = std::clamp(speed_.load(std::memory_order_relaxed), 0.50f, 1.50f);
-    const float total_st  = transpose_semi_.load(std::memory_order_relaxed) + fine_cents_.load(std::memory_order_relaxed) * 0.01f;
-    const bool  formants  = preserve_formants_.load(std::memory_order_relaxed);
-    const bool  need_dsp  = (std::abs(spd - 1.0f) > 1e-3f) || (std::abs(total_st) > 1e-3f);
+    const float spd        = std::clamp(speed_.load(std::memory_order_relaxed), 0.50f, 1.50f);
+    const float total_st   = transpose_semi_.load(std::memory_order_relaxed) + fine_cents_.load(std::memory_order_relaxed) * 0.01f;
+    const bool  formants   = preserve_formants_.load(std::memory_order_relaxed);
+    const bool  need_speed = std::abs(spd - 1.0f) > 1e-3f;
+    const bool  need_pitch = std::abs(total_st) > 1e-3f;
+    const bool  need_dsp   = need_speed || need_pitch;
+    const float eff_spd    = need_speed ? spd : 1.0f;
 
-    if (stretch_out_l_.size() < frame_count) {
-        stretch_out_l_.resize(frame_count);
-        stretch_out_r_.resize(frame_count);
+    const bool src_mode     = source_preview_mode_.load(std::memory_order_acquire);
+    const bool ab_orig      = ab_original_.load(std::memory_order_relaxed);
+    const bool studio_stems = !src_mode && !ab_orig && static_cast<bool>(active_stems_);
+
+    DspMode next_mode = DspMode::Bypass;
+    if (need_dsp) {
+        if (!studio_stems) {
+            next_mode = DspMode::FullMix;
+        } else if (!need_speed) {
+            next_mode = DspMode::ThreeBusDryDrums;
+        } else {
+            next_mode = DspMode::ThreeBusAllStretch;
+        }
     }
 
-    if (!need_dsp) {
-        if (stretch_was_active_) {
-            impl_->stretch.reset();
-            stretch_in_accum_   = 0.0;
-            stretch_was_active_ = false;
+    // Handle DSP routing mode transitions cleanly
+    if (next_mode != dsp_mode_) {
+        const bool drums_only_switch =
+            (dsp_mode_ == DspMode::ThreeBusDryDrums && next_mode == DspMode::ThreeBusAllStretch) ||
+            (dsp_mode_ == DspMode::ThreeBusAllStretch && next_mode == DspMode::ThreeBusDryDrums);
+        if (drums_only_switch) {
+            // Three-bus latency stays identical; only reset the Drums bus so Harm/Vocals never glitch!
+            impl_->reset_drums();
+            stretch_in_accum_ = 0.0;
+        } else {
+            impl_->reset_all();
+            stretch_in_accum_     = 0.0;
+            pending_clicks_count_ = 0;
+            last_transpose_st_    = total_st + 99.0f; // Force stretcher parameter sync
         }
-        mix_source_block_on_audio_thread(stretch_out_l_.data(), stretch_out_r_.data(), frame_count);
+        dsp_mode_ = next_mode;
+    }
+
+    std::array<RawClickTrigger, kMaxPendingClicks> raw_triggers{};
+    size_t raw_trigger_count = 0;
+    int eff_in_lat  = 0;
+    int eff_out_lat = 0;
+
+    if (dsp_mode_ == DspMode::Bypass) {
+        mix_source_block_on_audio_thread(
+            stretch_out_l_.data(), stretch_out_r_.data(),
+            nullptr, nullptr, nullptr, nullptr,
+            frame_count, raw_triggers.data(), raw_triggers.size(), raw_trigger_count);
     } else {
-        if (!stretch_was_active_) {
-            impl_->stretch.reset();
-            stretch_in_accum_   = 0.0;
-            stretch_was_active_ = true;
-            last_transpose_st_  = total_st + 99.0f; // Force update
-        }
+        // Sync transpose & vocal-only formant preservation parameters when changed
         if (std::abs(total_st - last_transpose_st_) > 1e-3f || formants != last_formant_flag_) {
-            impl_->stretch.setTransposeSemitones(total_st);
-            impl_->stretch.setFormantSemitones(0.0f, formants);
+            const float sr_f = static_cast<float>(sample_rate_);
+            // Harmonic & FullMix: high-resolution pitch shift with 8kHz tonality limit, NO vocal formant warp!
+            impl_->harm_stretch.setTransposeSemitones(total_st, 8000.0f / sr_f);
+            impl_->harm_stretch.setFormantSemitones(0.0f, false);
+            impl_->full_stretch.setTransposeSemitones(total_st, 8000.0f / sr_f);
+            impl_->full_stretch.setFormantSemitones(0.0f, false);
+
+            // Vocals: 7.2kHz tonality limit + natural 65% formant preservation with steady 300Hz envelope base
+            impl_->voc_stretch.setTransposeSemitones(total_st, 7200.0f / sr_f);
+            if (formants) {
+                impl_->voc_stretch.setFormantSemitones(total_st * 0.35f, true);
+                impl_->voc_stretch.setFormantBase(300.0f / sr_f);
+            } else {
+                impl_->voc_stretch.setFormantSemitones(0.0f, false);
+            }
+
+            // Drums: ALWAYS un-pitched (0 semitones, no formants)
+            impl_->drum_stretch.setTransposeSemitones(0.0f);
+            impl_->drum_stretch.setFormantSemitones(0.0f, false);
+
             last_transpose_st_ = total_st;
             last_formant_flag_ = formants;
         }
 
-        stretch_in_accum_ += static_cast<double>(frame_count) * static_cast<double>(spd);
-        const uint32_t in_frames = static_cast<uint32_t>(std::max(0.0, std::floor(stretch_in_accum_)));
-        stretch_in_accum_ -= static_cast<double>(in_frames);
-
-        if (mix_buf_l_.size() < std::max<uint32_t>(1, in_frames)) {
-            mix_buf_l_.resize(std::max<uint32_t>(256, in_frames));
-            mix_buf_r_.resize(std::max<uint32_t>(256, in_frames));
-        }
-        if (in_frames > 0) {
-            mix_source_block_on_audio_thread(mix_buf_l_.data(), mix_buf_r_.data(), in_frames);
+        uint32_t in_frames = frame_count;
+        if (need_speed) {
+            stretch_in_accum_ += static_cast<double>(frame_count) * static_cast<double>(eff_spd);
+            in_frames = static_cast<uint32_t>(std::max(0.0, std::floor(stretch_in_accum_)));
+            stretch_in_accum_ -= static_cast<double>(in_frames);
+        } else {
+            stretch_in_accum_ = 0.0;
         }
 
-        float* in_ptrs[2]  = {mix_buf_l_.data(), mix_buf_r_.data()};
-        float* out_ptrs[2] = {stretch_out_l_.data(), stretch_out_r_.data()};
-        impl_->stretch.process(in_ptrs, static_cast<int>(in_frames), out_ptrs, static_cast<int>(frame_count));
+        if (dsp_mode_ == DspMode::FullMix) {
+            if (in_frames > 0) {
+                mix_source_block_on_audio_thread(
+                    mix_buf_l_.data(), mix_buf_r_.data(),
+                    nullptr, nullptr, nullptr, nullptr,
+                    in_frames, raw_triggers.data(), raw_triggers.size(), raw_trigger_count);
+            }
+            float* in_ptrs[2]  = {mix_buf_l_.data(), mix_buf_r_.data()};
+            float* out_ptrs[2] = {stretch_out_l_.data(), stretch_out_r_.data()};
+            impl_->full_stretch.process(in_ptrs, static_cast<int>(in_frames), out_ptrs, static_cast<int>(frame_count));
+            eff_in_lat  = impl_->full_in_lat;
+            eff_out_lat = impl_->full_out_lat;
+        } else {
+            // Stem-aware 3-bus processing: Harmonic + Vocals + un-pitched Drums, all sample-aligned to (three_bus_in_lat, three_bus_out_lat)!
+            if (in_frames > 0) {
+                mix_source_block_on_audio_thread(
+                    mix_buf_l_.data(), mix_buf_r_.data(),
+                    voc_buf_l_.data(), voc_buf_r_.data(),
+                    drum_buf_l_.data(), drum_buf_r_.data(),
+                    in_frames, raw_triggers.data(), raw_triggers.size(), raw_trigger_count);
+            }
+
+            // Bus 1: Harmonic instruments (+ Chords synth) -> stretch_out_l/r
+            if (in_frames > 0) {
+                impl_->harm_in_dly.process(mix_buf_l_.data(), mix_buf_r_.data(), mix_buf_l_.data(), mix_buf_r_.data(), in_frames);
+            }
+            {
+                float* in_ptrs[2]  = {mix_buf_l_.data(), mix_buf_r_.data()};
+                float* out_ptrs[2] = {stretch_out_l_.data(), stretch_out_r_.data()};
+                impl_->harm_stretch.process(in_ptrs, static_cast<int>(in_frames), out_ptrs, static_cast<int>(frame_count));
+            }
+            impl_->harm_out_dly.process(stretch_out_l_.data(), stretch_out_r_.data(), stretch_out_l_.data(), stretch_out_r_.data(), frame_count);
+
+            // Bus 2: Vocals -> bus_out_l/r -> sum into stretch_out_l/r
+            if (in_frames > 0) {
+                impl_->voc_in_dly.process(voc_buf_l_.data(), voc_buf_r_.data(), voc_buf_l_.data(), voc_buf_r_.data(), in_frames);
+            }
+            {
+                float* in_ptrs[2]  = {voc_buf_l_.data(), voc_buf_r_.data()};
+                float* out_ptrs[2] = {bus_out_l_.data(), bus_out_r_.data()};
+                impl_->voc_stretch.process(in_ptrs, static_cast<int>(in_frames), out_ptrs, static_cast<int>(frame_count));
+            }
+            impl_->voc_out_dly.process(bus_out_l_.data(), bus_out_r_.data(), bus_out_l_.data(), bus_out_r_.data(), frame_count);
+            for (uint32_t i = 0; i < frame_count; ++i) {
+                stretch_out_l_[i] += bus_out_l_[i];
+                stretch_out_r_[i] += bus_out_r_[i];
+            }
+
+            // Bus 3: Drums (NEVER pitch-shifted!) -> bus_out_l/r -> sum into stretch_out_l/r
+            if (dsp_mode_ == DspMode::ThreeBusDryDrums) {
+                // Speed == 1.0: bit-exact dry studio drums delayed to match Harmonic/Vocals exact latency!
+                impl_->drum_dry_dly.process(drum_buf_l_.data(), drum_buf_r_.data(), bus_out_l_.data(), bus_out_r_.data(), frame_count);
+            } else {
+                // Speed != 1.0: crisp transient-preserving time-stretch at 0 semitones
+                if (in_frames > 0) {
+                    impl_->drum_in_dly.process(drum_buf_l_.data(), drum_buf_r_.data(), drum_buf_l_.data(), drum_buf_r_.data(), in_frames);
+                }
+                float* in_ptrs[2]  = {drum_buf_l_.data(), drum_buf_r_.data()};
+                float* out_ptrs[2] = {bus_out_l_.data(), bus_out_r_.data()};
+                impl_->drum_stretch.process(in_ptrs, static_cast<int>(in_frames), out_ptrs, static_cast<int>(frame_count));
+                impl_->drum_out_dly.process(bus_out_l_.data(), bus_out_r_.data(), bus_out_l_.data(), bus_out_r_.data(), frame_count);
+            }
+            for (uint32_t i = 0; i < frame_count; ++i) {
+                stretch_out_l_[i] += bus_out_l_[i];
+                stretch_out_r_[i] += bus_out_r_[i];
+            }
+
+            eff_in_lat  = impl_->three_bus_in_lat;
+            eff_out_lat = impl_->three_bus_out_lat;
+        }
     }
 
-    const float mg      = std::clamp(master_gain_.load(std::memory_order_relaxed), 0.0f, 2.0f);
-    const bool  lim_on  = limiter_enabled_.load(std::memory_order_relaxed);
+    // Schedule dry metronome clicks with exact DSP latency compensation so clicks land locked to stretched beats!
+    const bool  metro_on = metronome_enabled_.load(std::memory_order_acquire);
+    const float metro_v  = metronome_volume_.load(std::memory_order_relaxed);
+    if (!metro_on) {
+        pending_clicks_count_ = 0;
+        click_rem_            = 0;
+    } else {
+        for (size_t t = 0; t < raw_trigger_count; ++t) {
+            if (pending_clicks_count_ >= kMaxPendingClicks) break;
+            const auto& tr = raw_triggers[t];
+            const int64_t delay_out = (dsp_mode_ == DspMode::Bypass)
+                                          ? static_cast<int64_t>(tr.in_offset)
+                                          : std::llround((static_cast<double>(tr.in_offset) + static_cast<double>(eff_in_lat)) /
+                                                             static_cast<double>(eff_spd) +
+                                                         static_cast<double>(eff_out_lat));
+            pending_clicks_[pending_clicks_count_++] = {std::max<int64_t>(0, delay_out), tr.is_downbeat};
+        }
+    }
+
+    const float mg     = std::clamp(master_gain_.load(std::memory_order_relaxed), 0.0f, 2.0f);
+    const bool  lim_on = limiter_enabled_.load(std::memory_order_relaxed);
     float pk_l = 0.0f, pk_r = 0.0f;
 
+    // FINAL MIX STAGE: add dry, un-pitched metronome clicks LAST, then apply master gain + limiter!
     for (uint32_t i = 0; i < frame_count; ++i) {
-        float l = stretch_out_l_[i] * mg;
-        float r = stretch_out_r_[i] * mg;
+        float click_s = 0.0f;
+        if (metro_on) {
+            for (size_t c = 0; c < pending_clicks_count_; ) {
+                if (pending_clicks_[c].delay_out <= 0) {
+                    const bool db = pending_clicks_[c].is_downbeat;
+                    trigger_click_osc(db ? 1320.0 : 880.0, db ? 0.032 : 0.022);
+                    pending_clicks_[c] = pending_clicks_[--pending_clicks_count_];
+                } else {
+                    --pending_clicks_[c].delay_out;
+                    ++c;
+                }
+            }
+            if (click_rem_ > 0) {
+                const double env = static_cast<double>(click_rem_) / static_cast<double>(click_len_);
+                click_s = static_cast<float>(click_sin_ * env * env * 0.42 * metro_v);
+                const double nc = click_cos_ * click_dc_ - click_sin_ * click_ds_;
+                const double ns = click_sin_ * click_dc_ + click_cos_ * click_ds_;
+                click_cos_ = nc;
+                click_sin_ = ns;
+                --click_rem_;
+            }
+        }
+
+        float l = (stretch_out_l_[i] + click_s) * mg;
+        float r = (stretch_out_r_[i] + click_s) * mg;
         if (lim_on) {
             l = soft_limit_sample(l);
             r = soft_limit_sample(r);

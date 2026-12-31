@@ -57,7 +57,7 @@ inline const char* separator_kind_display_name(SeparatorKind k) {
         case SeparatorKind::RoFormerKaraoke:   return "Mel-Band RoFormer (Ultra Karaoke)";
         case SeparatorKind::RoFormerHybrid:    return "RoFormer + HTDemucs (Clean Band)";
         case SeparatorKind::StemFissionSmall:  return "Stem Fission Small (4s Fast SOTA)";
-        case SeparatorKind::StemFissionLarge:  return "Stem Fission Large (4s Studio SOTA)";
+        case SeparatorKind::StemFissionLarge:  return "Stem Fission Large (4s Optional / Slow)";
         case SeparatorKind::StemFissionHybrid: return "Stem Fission + HTDemucs (6s SOTA)";
     }
     return "HTDemucs 6s";

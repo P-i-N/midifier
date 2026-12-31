@@ -13,9 +13,11 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace stem {
 
@@ -378,13 +380,36 @@ StereoBuffer read_stereo_chunk(std::istream& is) {
     return sb;
 }
 
-void finalize_loaded_session(StemSession& sess) {
+void check_load_cancelled(const std::atomic<bool>* cancel_flag) {
+    if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+        throw std::runtime_error("Cancelled by user.");
+    }
+}
+
+void report_load_progress(
+    const ProjectLoadProgressCallback& cb,
+    float                              p,
+    const std::string&                 stage,
+    const std::string&                 detail) {
+    if (cb) cb(std::clamp(p, 0.0f, 1.0f), stage, detail);
+}
+
+void finalize_loaded_session(
+    StemSession&                       sess,
+    const ProjectLoadProgressCallback& progress_cb = {},
+    const std::atomic<bool>*           cancel_flag = nullptr,
+    float                              p_start     = 0.72f,
+    float                              p_end       = 0.80f) {
+    check_load_cancelled(cancel_flag);
     if (sess.source_audio.empty() && !sess.source_path.empty() && std::filesystem::is_regular_file(sess.source_path)) {
+        report_load_progress(progress_cb, p_start, "Loading Source Audio",
+                             "Decoding " + sess.source_path.filename().string() + "...");
         try {
             sess.source_audio = load_audio_file(sess.source_path, sess.sample_rate > 0 ? sess.sample_rate : 44100);
         } catch (...) {
         }
     }
+    check_load_cancelled(cancel_flag);
     if (sess.source_audio.empty() && !sess.trimmed_source_audio.empty()) {
         sess.source_audio = sess.trimmed_source_audio;
     }
@@ -394,9 +419,13 @@ void finalize_loaded_session(StemSession& sess) {
             if (!st.empty()) { has_any_stem = true; break; }
         }
         if (has_any_stem) {
+            report_load_progress(progress_cb, 0.5f * (p_start + p_end), "Applying Tempo Warp",
+                                 "Rebuilding phase-locked tempo warp...");
             sess.rebuild_tempo_warp();
         }
     }
+    check_load_cancelled(cancel_flag);
+    report_load_progress(progress_cb, p_end, "Finalizing Session", "Preparing playback buffers...");
 }
 
 void write_stereo_file_atomic(const std::filesystem::path& target, const StereoBuffer& sb) {
@@ -468,7 +497,12 @@ void save_project(const std::filesystem::path& path, const StemProject& project,
     ofs << serialize_project_json(project, false, stems_rel).dump(2) << "\n";
 }
 
-StemProject load_project(const std::filesystem::path& path) {
+StemProject load_project(
+    const std::filesystem::path&       path,
+    const ProjectLoadProgressCallback& progress_cb,
+    const std::atomic<bool>*           cancel_flag) {
+    check_load_cancelled(cancel_flag);
+    report_load_progress(progress_cb, 0.04f, "Opening Project", "Reading " + path.filename().string() + "...");
     std::ifstream ifs(path, std::ios::binary);
     if (!ifs) throw std::runtime_error("Failed to open Stem project: " + path.string());
 
@@ -484,17 +518,24 @@ StemProject load_project(const std::filesystem::path& path) {
         if (!ifs.read(jstr.data(), static_cast<std::streamsize>(jlen))) {
             throw std::runtime_error("Truncated JSON header in .stem project");
         }
+        check_load_cancelled(cancel_flag);
         StemProject proj = deserialize_project_json(nlohmann::json::parse(jstr));
+        report_load_progress(progress_cb, 0.14f, "Loading Project Audio", "Reading source mix...");
         proj.session.trimmed_source_audio = read_stereo_chunk(ifs);
         const uint32_t n_stems = read_u32(ifs);
-        for (uint32_t i = 0; i < n_stems && i < static_cast<uint32_t>(kNumStems); ++i) {
+        const uint32_t count   = std::min<uint32_t>(n_stems, static_cast<uint32_t>(kNumStems));
+        for (uint32_t i = 0; i < count; ++i) {
+            check_load_cancelled(cancel_flag);
+            const float frac = static_cast<float>(i) / static_cast<float>(std::max<uint32_t>(1, count));
+            report_load_progress(progress_cb, 0.20f + 0.50f * frac, "Loading Project Stems",
+                                 std::string("Reading ") + kStemRouting[i].display_name + "...");
             proj.session.stems_audio[i] = read_stereo_chunk(ifs);
             if (!proj.session.stems_audio[i].empty()) {
                 proj.session.stem_rms_db[i] = compute_rms_db(proj.session.stems_audio[i]);
             }
         }
         // Any legacy v3 trailing pitch frame chunks are safely ignored.
-        finalize_loaded_session(proj.session);
+        finalize_loaded_session(proj.session, progress_cb, cancel_flag, 0.72f, 0.80f);
         return proj;
     }
 
@@ -506,19 +547,30 @@ StemProject load_project(const std::filesystem::path& path) {
     const std::string stems_rel = j.value("stems_dir", std::string{});
     if (!stems_rel.empty()) {
         const auto stems_dir = path.parent_path() / stems_rel;
+        check_load_cancelled(cancel_flag);
         if (std::filesystem::is_regular_file(stems_dir / "source_mix.wav")) {
+            report_load_progress(progress_cb, 0.15f, "Loading Project Audio", "Loading source_mix.wav...");
             proj.session.trimmed_source_audio = load_audio_file(stems_dir / "source_mix.wav", proj.session.sample_rate);
         }
+        std::vector<int> present;
         for (int i = 0; i < kNumStems; ++i) {
             std::ostringstream fn;
             fn << std::setw(2) << std::setfill('0') << i << "_" << kStemRouting[static_cast<size_t>(i)].slug << ".wav";
-            if (std::filesystem::is_regular_file(stems_dir / fn.str())) {
-                proj.session.stems_audio[static_cast<size_t>(i)] = load_audio_file(stems_dir / fn.str(), proj.session.sample_rate);
-                proj.session.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(proj.session.stems_audio[static_cast<size_t>(i)]);
-            }
+            if (std::filesystem::is_regular_file(stems_dir / fn.str())) present.push_back(i);
+        }
+        for (size_t k = 0; k < present.size(); ++k) {
+            check_load_cancelled(cancel_flag);
+            const int i = present[k];
+            const float frac = static_cast<float>(k) / static_cast<float>(std::max<size_t>(1, present.size()));
+            report_load_progress(progress_cb, 0.22f + 0.48f * frac, "Loading Project Stems",
+                                 std::string("Loading ") + kStemRouting[static_cast<size_t>(i)].display_name + "...");
+            std::ostringstream fn;
+            fn << std::setw(2) << std::setfill('0') << i << "_" << kStemRouting[static_cast<size_t>(i)].slug << ".wav";
+            proj.session.stems_audio[static_cast<size_t>(i)] = load_audio_file(stems_dir / fn.str(), proj.session.sample_rate);
+            proj.session.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(proj.session.stems_audio[static_cast<size_t>(i)]);
         }
     }
-    finalize_loaded_session(proj.session);
+    finalize_loaded_session(proj.session, progress_cb, cancel_flag, 0.72f, 0.80f);
     return proj;
 }
 
@@ -662,14 +714,18 @@ std::optional<AppWindowState> load_last_window_state(const std::filesystem::path
 }
 
 std::optional<LastSessionState> load_last_state(
-    const std::filesystem::path& state_dir,
-    bool                         load_audio_session,
-    std::string*                 out_warning) {
+    const std::filesystem::path&       state_dir,
+    bool                               load_audio_session,
+    std::string*                       out_warning,
+    const ProjectLoadProgressCallback& progress_cb,
+    const std::atomic<bool>*           cancel_flag) {
     if (state_dir.empty()) return std::nullopt;
     const auto path = state_dir / "last_state.json";
     if (!std::filesystem::is_regular_file(path)) return std::nullopt;
 
     try {
+        check_load_cancelled(cancel_flag);
+        report_load_progress(progress_cb, 0.04f, "Restoring Previous Session", "Reading saved session metadata...");
         std::ifstream ifs(path);
         if (!ifs) return std::nullopt;
         const auto root = nlohmann::json::parse(ifs);
@@ -693,7 +749,6 @@ std::optional<LastSessionState> load_last_state(
         }
 
         if (!load_audio_session || !out.has_session) {
-            out.has_session = false;
             return out;
         }
 
@@ -711,40 +766,66 @@ std::optional<LastSessionState> load_last_state(
         }
 
         if (cache_matches) {
-            const auto src_bin = cache_dir / "source.bin";
-            if (std::filesystem::is_regular_file(src_bin)) {
+            const auto src_bin  = cache_dir / "source.bin";
+            const auto trim_bin = cache_dir / "trimmed_source.bin";
+            const bool has_src  = std::filesystem::is_regular_file(src_bin);
+            const bool has_trim = std::filesystem::is_regular_file(trim_bin);
+            std::vector<int> cached_stems;
+            for (int i = 0; i < kNumStems; ++i) {
+                if (std::filesystem::is_regular_file(cache_dir / stem_cache_filename(i))) {
+                    cached_stems.push_back(i);
+                }
+            }
+            const int total_items = (has_src ? 1 : 0) + (has_trim ? 1 : 0) + static_cast<int>(cached_stems.size());
+            int done_items        = 0;
+            auto step_p = [&]() -> float {
+                return 0.08f + 0.62f * (static_cast<float>(done_items) / static_cast<float>(std::max(1, total_items)));
+            };
+
+            if (has_src) {
+                check_load_cancelled(cancel_flag);
+                report_load_progress(progress_cb, step_p(), "Restoring Previous Session", "Loading cached source audio...");
                 std::ifstream bfs(src_bin, std::ios::binary);
                 sess.source_audio = read_stereo_chunk(bfs);
+                ++done_items;
             }
-            const auto trim_bin = cache_dir / "trimmed_source.bin";
-            if (std::filesystem::is_regular_file(trim_bin)) {
+            if (has_trim) {
+                check_load_cancelled(cancel_flag);
+                report_load_progress(progress_cb, step_p(), "Restoring Previous Session", "Loading cached mix audio...");
                 std::ifstream bfs(trim_bin, std::ios::binary);
                 sess.trimmed_source_audio = read_stereo_chunk(bfs);
+                ++done_items;
             }
-            for (int i = 0; i < kNumStems; ++i) {
+            for (size_t k = 0; k < cached_stems.size(); ++k) {
+                check_load_cancelled(cancel_flag);
+                const int i = cached_stems[k];
+                report_load_progress(progress_cb, step_p(), "Restoring Stems",
+                                     std::string("Loading ") + kStemRouting[static_cast<size_t>(i)].display_name +
+                                         " (" + std::to_string(k + 1) + "/" + std::to_string(cached_stems.size()) + ")...");
                 const auto st_bin = cache_dir / stem_cache_filename(i);
-                if (std::filesystem::is_regular_file(st_bin)) {
-                    std::ifstream bfs(st_bin, std::ios::binary);
-                    sess.stems_audio[static_cast<size_t>(i)] = read_stereo_chunk(bfs);
-                    if (!sess.stems_audio[static_cast<size_t>(i)].empty()) {
-                        sess.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(sess.stems_audio[static_cast<size_t>(i)]);
-                    }
+                std::ifstream bfs(st_bin, std::ios::binary);
+                sess.stems_audio[static_cast<size_t>(i)] = read_stereo_chunk(bfs);
+                if (!sess.stems_audio[static_cast<size_t>(i)].empty()) {
+                    sess.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(sess.stems_audio[static_cast<size_t>(i)]);
                 }
+                ++done_items;
             }
         } else if (sess.workflow_stage == WorkflowStage::Studio &&
                    !out.current_project_path.empty() &&
                    std::filesystem::is_regular_file(out.current_project_path)) {
             // Fallback: if audio cache was pruned externally, recover audio payloads from saved .stem project
             try {
-                StemProject disk_proj = load_project(out.current_project_path);
+                StemProject disk_proj = load_project(out.current_project_path, progress_cb, cancel_flag);
                 sess.trimmed_source_audio = std::move(disk_proj.session.trimmed_source_audio);
                 sess.stems_audio          = std::move(disk_proj.session.stems_audio);
                 sess.source_audio         = std::move(disk_proj.session.source_audio);
-            } catch (...) {
+            } catch (const std::exception& e) {
+                if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw;
+                (void)e;
             }
         }
 
-        finalize_loaded_session(sess);
+        finalize_loaded_session(sess, progress_cb, cancel_flag, 0.72f, 0.80f);
 
         bool has_any_stem = false;
         for (const auto& sb : sess.stems_audio) {
@@ -771,6 +852,7 @@ std::optional<LastSessionState> load_last_state(
         }
         return out;
     } catch (...) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw;
         return std::nullopt;
     }
 }
@@ -1189,7 +1271,12 @@ std::vector<SongBackupSummary> list_recent_song_backups(const std::filesystem::p
     return out;
 }
 
-StemProject load_song_backup(const std::filesystem::path& song_dir) {
+StemProject load_song_backup(
+    const std::filesystem::path&       song_dir,
+    const ProjectLoadProgressCallback& progress_cb,
+    const std::atomic<bool>*           cancel_flag) {
+    check_load_cancelled(cancel_flag);
+    report_load_progress(progress_cb, 0.04f, "Opening Recent Backup", "Reading session.json...");
     const auto meta_path = song_dir / "session.json";
     if (!std::filesystem::is_regular_file(meta_path)) {
         throw std::runtime_error("Song backup missing session.json: " + song_dir.string());
@@ -1209,8 +1296,11 @@ StemProject load_song_backup(const std::filesystem::path& song_dir) {
     }
 
     // Load source audio from the backed-up copy first (works even if original file was moved/deleted!)
+    check_load_cancelled(cancel_flag);
     const auto backup_src = find_backup_source_audio(song_dir, source_hint);
     if (!backup_src.empty() && std::filesystem::is_regular_file(backup_src)) {
+        report_load_progress(progress_cb, 0.12f, "Loading Source Audio",
+                             "Decoding " + backup_src.filename().string() + "...");
         sess.source_audio = load_audio_file(backup_src, sr);
         if (sess.source_path.empty() || !std::filesystem::is_regular_file(sess.source_path)) {
             sess.source_path = backup_src;
@@ -1218,27 +1308,44 @@ StemProject load_song_backup(const std::filesystem::path& song_dir) {
     }
 
     // Load trimmed mix + separated stems from stems/
+    check_load_cancelled(cancel_flag);
     const std::string stems_rel = j.value("stems_dir", std::string{"stems"});
     const auto stems_dir        = stems_rel.empty() ? (song_dir / "stems") : (song_dir / stems_rel);
     if (std::filesystem::is_directory(stems_dir)) {
         if (std::filesystem::is_regular_file(stems_dir / "source_mix.wav")) {
+            report_load_progress(progress_cb, 0.24f, "Loading Mix Audio", "Loading source_mix.wav...");
             sess.trimmed_source_audio = load_audio_file(stems_dir / "source_mix.wav", sr);
         }
+        std::vector<int> present;
+        for (int i = 0; i < kNumStems; ++i) {
+            if (std::filesystem::is_regular_file(stems_dir / backup_stem_wav_filename(i))) present.push_back(i);
+        }
+        std::atomic<int> done_stems{0};
+        std::mutex       cb_mu;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1) num_threads(4)
 #endif
-        for (int i = 0; i < kNumStems; ++i) {
+        for (int k = 0; k < static_cast<int>(present.size()); ++k) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) continue;
+            const int i = present[static_cast<size_t>(k)];
             const auto st_path = stems_dir / backup_stem_wav_filename(i);
-            if (std::filesystem::is_regular_file(st_path)) {
-                sess.stems_audio[static_cast<size_t>(i)] = load_audio_file(st_path, sr);
-                if (sess.stem_rms_db[static_cast<size_t>(i)] <= -119.0f) {
-                    sess.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(sess.stems_audio[static_cast<size_t>(i)]);
-                }
+            sess.stems_audio[static_cast<size_t>(i)] = load_audio_file(st_path, sr);
+            if (sess.stem_rms_db[static_cast<size_t>(i)] <= -119.0f) {
+                sess.stem_rms_db[static_cast<size_t>(i)] = compute_rms_db(sess.stems_audio[static_cast<size_t>(i)]);
+            }
+            const int fin = ++done_stems;
+            if (progress_cb) {
+                std::lock_guard<std::mutex> lk(cb_mu);
+                const float frac = static_cast<float>(fin) / static_cast<float>(std::max<size_t>(1, present.size()));
+                report_load_progress(progress_cb, 0.28f + 0.44f * frac, "Loading Stems",
+                                     std::string("Loaded ") + kStemRouting[static_cast<size_t>(i)].display_name +
+                                         " (" + std::to_string(fin) + "/" + std::to_string(present.size()) + ")");
             }
         }
+        check_load_cancelled(cancel_flag);
     }
 
-    finalize_loaded_session(sess);
+    finalize_loaded_session(sess, progress_cb, cancel_flag, 0.72f, 0.80f);
     return proj;
 }
 

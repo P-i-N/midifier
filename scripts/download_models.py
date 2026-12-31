@@ -100,6 +100,8 @@ DEFORMER_STEM_SLUGS = [
 ]
 
 ALL_MODEL_KEYS = ("beat_this", "htdemucs", "deformer", "roformer")
+FISSION_DEFAULT_KEYS = ("fission_small", "fission_dereverb")
+FISSION_OPTIONAL_KEYS = ("fission_large",)
 FISSION_MODEL_KEYS = ("fission_small", "fission_large", "fission_dereverb")
 
 STEM_FISSION_BASE = "https://huggingface.co/facebook/stem-fission/resolve/main"
@@ -1419,15 +1421,21 @@ def print_model_table(specs: dict[str, ModelSpec], output_dir: Path) -> None:
         )
     print("  " + "-" * 106)
     print(f"  Total (core 4 models): ~{tot_dl} MiB raw download -> ~{tot_gg} MiB offline GGUF (pass --clean-cache to delete raw checkpoints)")
-    print("\nMeta Stem Fission SOTA separators (quantized GGUF, MIT — e.g. --models fission):")
+    print("\nMeta Stem Fission SOTA separators (quantized GGUF, MIT — --models fission installs Small + De-Reverb):")
     for key in FISSION_MODEL_KEYS:
         sp = specs[key]
         p = output_dir / sp.gguf_filename
-        status = "installed" if p.is_file() else "optional"
+        if p.is_file():
+            status = "installed"
+        elif key in FISSION_OPTIONAL_KEYS:
+            status = "opt/slow"
+        else:
+            status = "optional"
         size_str = _format_bytes(p.stat().st_size) if p.is_file() else f"~{sp.approx_gguf_mib} MiB"
+        extra = " [opt-in: --models fission_large]" if key in FISSION_OPTIONAL_KEYS else ""
         print(
             f"  {sp.key:18s} {status:10s} {sp.gguf_filename:36s} "
-            f"{size_str:>10s}  {sp.display_name}"
+            f"{size_str:>10s}  {sp.display_name}{extra}"
         )
 
 
@@ -1465,9 +1473,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--models",
         nargs="+",
-        choices=["all", "fission", *ALL_MODEL_KEYS, *FISSION_MODEL_KEYS],
+        choices=["all", "fission", "fission_all", *ALL_MODEL_KEYS, *FISSION_MODEL_KEYS],
         default=["all"],
-        help="Which models to install (default: all core 4; fission = all 3 quantized Stem Fission models)",
+        help="Which models to install (default: all core 4; fission = Small + De-Reverb; fission_large = optional slow Large; fission_all = all 3)",
     )
     parser.add_argument(
         "--fission-dtype",
@@ -1526,6 +1534,8 @@ def main(argv: list[str] | None = None) -> int:
         if item == "all":
             raw_selected.extend(ALL_MODEL_KEYS)
         elif item == "fission":
+            raw_selected.extend(FISSION_DEFAULT_KEYS)
+        elif item == "fission_all":
             raw_selected.extend(FISSION_MODEL_KEYS)
         else:
             raw_selected.append(item)

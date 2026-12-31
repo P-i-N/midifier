@@ -511,6 +511,8 @@ HarmonicAnalysis analyze_harmony_from_stems(
     const int half_b  = (bpb >= 4 && (bpb % 2 == 0)) ? (bpb / 2) : -1; // Half-bar boundary (beat 3 in 4/4, beat 4 in 6/8!)
 
     auto decode_viterbi = [&](const std::vector<std::array<float, 12>>& hc_in,
+                              const std::vector<std::array<float, 12>>& bc_in,
+                              const std::vector<float>&                 bconf_in,
                               const std::vector<float>&                 state_bonus,
                               const std::vector<bool>&                  state_diatonic,
                               bool                                      use_functional_trans) -> std::vector<int> {
@@ -526,7 +528,7 @@ HarmonicAnalysis analyze_harmony_from_stems(
 
             const auto& st = dict[s_idx];
             const auto& hc = hc_in[b];
-            const auto& bc = beat_bc[b];
+            const auto& bc = bc_in[b];
 
             float dot = 0.0f;
             float non_chord = 0.0f;
@@ -539,7 +541,7 @@ HarmonicAnalysis analyze_harmony_from_stems(
             const float nc_avg = non_chord / static_cast<float>(std::max(1, 12 - st.n_tones));
 
             // Weighted bass root confirmation (+ partial credit for 1st-inversion bass like E/G#!)
-            const float bconf     = beat_bass_conf[b];
+            const float bconf     = bconf_in[b];
             const float bass_root = bc[static_cast<size_t>(st.root_pc)];
             const float bass_3rd  = (st.third_pc >= 0) ? bc[static_cast<size_t>(st.third_pc)] : 0.0f;
             const float bass_term = bconf * (0.28f * bass_root + 0.09f * std::max(0.0f, bass_3rd - bass_root));
@@ -730,7 +732,7 @@ HarmonicAnalysis analyze_harmony_from_stems(
     // Pass 1: Initial key-blind Viterbi to seed global key estimation
     std::vector<float> zero_bonus(n_st, 0.0f);
     std::vector<bool>  all_true(n_st, true);
-    const std::vector<int> path1 = decode_viterbi(beat_hc, zero_bonus, all_true, false);
+    const std::vector<int> path1 = decode_viterbi(beat_hc, beat_bc, beat_bass_conf, zero_bonus, all_true, false);
     const auto chords1           = path_to_chords(path1, false);
     const KeyScaleResult key1    = estimate_key_and_mode(global_chroma, global_bass, chords1, cqt_harm.tuning_cents);
 
@@ -774,65 +776,209 @@ HarmonicAnalysis analyze_harmony_from_stems(
     }
 
     // Pass 2: Key-Conditioned Functional-Transition Viterbi
-    const std::vector<int> path2 = decode_viterbi(beat_hc, key_bonus, is_diatonic_st, true);
+    const std::vector<int> path2 = decode_viterbi(beat_hc, beat_bc, beat_bass_conf, key_bonus, is_diatonic_st, true);
 
-    // Pass 3: Cross-Section Self-Similarity Chroma Consensus + Empirical Bayes Song-Vocabulary EM Pass!
-    // (a) Gently pool beat chroma across strongly matching bars (e.g. Verse 1 <-> Verse 2, Chorus loops)
-    std::vector<std::array<float, 12>> beat_hc_cons = beat_hc;
+    // Pass 3: Cross-Section Structural Consensus (Half-Bar + Multi-Bar Phrase Alignment & Bass Transfer)
+    //       + Empirical Bayes Song-Vocabulary EM Pass!
+    // (a) Pool beat harmonic chroma (and bass chroma on bass-dropout beats!) across structurally matching
+    //     bars & phrases (e.g. quiet breakdown chorus <-> full-band chorus, bass-less intro <-> verse/chorus).
+    std::vector<std::array<float, 12>> beat_hc_cons    = beat_hc;
+    std::vector<std::array<float, 12>> beat_bc_cons    = beat_bc;
+    std::vector<float>                 beat_bconf_cons = beat_bass_conf;
     const int n_bars = cur_bar + 1;
-    if (n_bars >= 4 && n_bars <= 256) {
-        std::vector<std::array<float, 12>> bar_hc(static_cast<size_t>(n_bars));
-        std::vector<int> bar_cnt(static_cast<size_t>(n_bars), 0);
-        for (size_t b = 0; b < n_beats; ++b) {
-            const size_t bi = static_cast<size_t>(beat_bar_idx[b]);
-            for (int pc = 0; pc < 12; ++pc) bar_hc[bi][static_cast<size_t>(pc)] += beat_hc[b][static_cast<size_t>(pc)];
-            bar_cnt[bi]++;
-        }
-        for (int i = 0; i < n_bars; ++i) {
-            double sq = 0.0;
-            for (float v : bar_hc[static_cast<size_t>(i)]) sq += static_cast<double>(v) * v;
-            const float inv = (sq > 1e-9) ? static_cast<float>(1.0 / std::sqrt(sq)) : 0.0f;
-            for (float& v : bar_hc[static_cast<size_t>(i)]) v *= inv;
-        }
-        // Build index of beats by (bar, beat_in_bar)
+    if (n_bars >= 4 && n_bars <= 512) {
         std::vector<std::vector<size_t>> bar_beats(static_cast<size_t>(n_bars));
         for (size_t b = 0; b < n_beats; ++b) bar_beats[static_cast<size_t>(beat_bar_idx[b])].push_back(b);
 
+        // Build 24-dim half-bar chroma descriptors so within-bar chord changes (e.g. A->Bm vs Bm->A) stay aligned!
+        std::vector<std::array<float, 24>> bar_h2(static_cast<size_t>(n_bars));
+        std::vector<float>                 bar_rms(static_cast<size_t>(n_bars), 0.0f);
+        constexpr float kInvSqrt2 = 0.70710678f;
+
         for (int i = 0; i < n_bars; ++i) {
             const size_t bi = static_cast<size_t>(i);
-            if (bar_beats[bi].empty()) continue;
-            // Find bars j != i with very high cosine similarity (>= 0.89)
-            std::vector<std::pair<int, float>> matches;
+            const auto& bts = bar_beats[bi];
+            if (bts.empty()) continue;
+
+            double rms_sum = 0.0;
+            for (size_t b : bts) rms_sum += beat_rms[b];
+            bar_rms[bi] = static_cast<float>(rms_sum / static_cast<double>(bts.size()));
+
+            const size_t k_cnt = bts.size();
+            const size_t split = (k_cnt >= 2) ? (k_cnt / 2) : 1;
+            std::array<double, 12> h0{}, h1{};
+            for (size_t k = 0; k < split; ++k) {
+                for (int pc = 0; pc < 12; ++pc) h0[static_cast<size_t>(pc)] += beat_hc[bts[k]][static_cast<size_t>(pc)];
+            }
+            if (k_cnt >= 2) {
+                for (size_t k = split; k < k_cnt; ++k) {
+                    for (int pc = 0; pc < 12; ++pc) h1[static_cast<size_t>(pc)] += beat_hc[bts[k]][static_cast<size_t>(pc)];
+                }
+            } else {
+                h1 = h0;
+            }
+            double sq0 = 0.0, sq1 = 0.0;
+            for (int pc = 0; pc < 12; ++pc) {
+                sq0 += h0[static_cast<size_t>(pc)] * h0[static_cast<size_t>(pc)];
+                sq1 += h1[static_cast<size_t>(pc)] * h1[static_cast<size_t>(pc)];
+            }
+            const float inv0 = (sq0 > 1e-9) ? static_cast<float>(kInvSqrt2 / std::sqrt(sq0)) : 0.0f;
+            const float inv1 = (sq1 > 1e-9) ? static_cast<float>(kInvSqrt2 / std::sqrt(sq1)) : 0.0f;
+            for (int pc = 0; pc < 12; ++pc) {
+                bar_h2[bi][static_cast<size_t>(pc)]      = static_cast<float>(h0[static_cast<size_t>(pc)]) * inv0;
+                bar_h2[bi][static_cast<size_t>(12 + pc)] = static_cast<float>(h1[static_cast<size_t>(pc)]) * inv1;
+            }
+        }
+
+        // Pairwise 24-dim half-bar cosine similarity matrix (O(n_bars^2 * 24) ~ <0.05 ms for 100 bars)
+        std::vector<float> sim24(static_cast<size_t>(n_bars * n_bars), 0.0f);
+        auto sim_at = [&](int a, int b) -> float {
+            return sim24[static_cast<size_t>(a * n_bars + b)];
+        };
+        for (int i = 0; i < n_bars; ++i) {
+            const size_t bi = static_cast<size_t>(i);
+            if (bar_beats[bi].empty() || bar_rms[bi] <= 0.006f) continue;
+            for (int j = i + 1; j < n_bars; ++j) {
+                const size_t bj = static_cast<size_t>(j);
+                if (bar_beats[bj].size() != bar_beats[bi].size() || bar_rms[bj] <= 0.006f) continue;
+                float s = 0.0f;
+                for (int d = 0; d < 24; ++d) s += bar_h2[bi][static_cast<size_t>(d)] * bar_h2[bj][static_cast<size_t>(d)];
+                sim24[static_cast<size_t>(i * n_bars + j)] = s;
+                sim24[static_cast<size_t>(j * n_bars + i)] = s;
+            }
+        }
+
+        struct BarMatch {
+            int   j               = 0;
+            float score           = 0.0f;
+            bool  phrase_verified = false;
+        };
+
+        for (int i = 0; i < n_bars; ++i) {
+            const size_t bi = static_cast<size_t>(i);
+            if (bar_beats[bi].empty() || bar_rms[bi] <= 0.006f) continue;
+
+            std::vector<BarMatch> matches;
             for (int j = 0; j < n_bars; ++j) {
                 if (j == i) continue;
-                const size_t bj = static_cast<size_t>(j);
-                if (bar_beats[bj].size() != bar_beats[bi].size()) continue;
-                float sim = 0.0f;
-                for (int pc = 0; pc < 12; ++pc) sim += bar_hc[bi][static_cast<size_t>(pc)] * bar_hc[bj][static_cast<size_t>(pc)];
-                if (sim >= 0.89f) matches.push_back({j, sim});
+                const float s1 = sim_at(i, j);
+                if (s1 < 0.76f) continue;
+
+                // Check 2-bar and 4-bar aligned phrase windows containing (i, j) so quiet/reverberant bars
+                // inside a repeating chorus or verse align accurately with their full-band counterparts!
+                float best_p2 = 0.0f;
+                if (std::abs(i - j) >= 2) {
+                    for (int off = 0; off <= 1; ++off) {
+                        const int i0 = i - off;
+                        const int j0 = j - off;
+                        if (i0 < 0 || j0 < 0 || i0 + 1 >= n_bars || j0 + 1 >= n_bars) continue;
+                        const float a = sim_at(i0, j0);
+                        const float b = sim_at(i0 + 1, j0 + 1);
+                        if (a >= 0.72f && b >= 0.72f) best_p2 = std::max(best_p2, 0.5f * (a + b));
+                    }
+                }
+                float best_p4 = 0.0f;
+                if (std::abs(i - j) >= 4) {
+                    for (int off = 0; off <= 3; ++off) {
+                        const int i0 = i - off;
+                        const int j0 = j - off;
+                        if (i0 < 0 || j0 < 0 || i0 + 3 >= n_bars || j0 + 3 >= n_bars) continue;
+                        float sum = 0.0f;
+                        float mn  = 1.0f;
+                        for (int k = 0; k < 4; ++k) {
+                            const float sk = sim_at(i0 + k, j0 + k);
+                            sum += sk;
+                            mn   = std::min(mn, sk);
+                        }
+                        if (mn >= 0.70f) best_p4 = std::max(best_p4, 0.25f * sum);
+                    }
+                }
+
+                if (best_p4 >= 0.83f && s1 >= 0.76f) {
+                    matches.push_back({j, 0.55f * best_p4 + 0.45f * s1, true});
+                } else if (best_p2 >= 0.86f && s1 >= 0.80f) {
+                    matches.push_back({j, 0.50f * best_p2 + 0.50f * s1, true});
+                } else if (s1 >= 0.90f) {
+                    matches.push_back({j, s1, false});
+                }
             }
             if (matches.empty()) continue;
+
             for (size_t k = 0; k < bar_beats[bi].size(); ++k) {
                 const size_t b_dst = bar_beats[bi][k];
-                std::array<double, 12> avg{};
-                double wsum = 0.0;
-                for (const auto& [mj, sim] : matches) {
-                    const size_t b_src = bar_beats[static_cast<size_t>(mj)][k];
-                    const double w = static_cast<double>(sim) * (0.4 + 0.6 * beat_bass_conf[b_src]);
-                    for (int pc = 0; pc < 12; ++pc) avg[static_cast<size_t>(pc)] += beat_hc[b_src][static_cast<size_t>(pc)] * w;
-                    wsum += w;
+                if (beat_rms[b_dst] < 0.006f) continue;
+                std::array<double, 12> hc_avg{};
+                std::array<double, 12> bc_avg{};
+                double hc_wsum     = 0.0;
+                double bc_wsum     = 0.0;
+                double src_rms_acc = 0.0;
+                bool   has_pv_hc   = false;
+                float  best_hc_pv  = 0.0f;
+                float  best_bc_sc  = 0.0f;
+
+                for (const auto& m : matches) {
+                    const size_t b_src = bar_beats[static_cast<size_t>(m.j)][k];
+                    const double sharp = std::pow(std::max(0.01, static_cast<double>(m.score) - 0.70), 1.5);
+                    const double pv_w  = m.phrase_verified ? 1.6 : 0.75;
+                    const double rms_w = std::clamp(static_cast<double>(beat_rms[b_src]) /
+                                                        std::max(0.01, static_cast<double>(beat_rms[b_dst])),
+                                                    0.6, 2.0);
+                    const double w     = sharp * pv_w * (0.35 + 0.65 * beat_bass_conf[b_src]) * rms_w;
+                    for (int pc = 0; pc < 12; ++pc) hc_avg[static_cast<size_t>(pc)] += beat_hc[b_src][static_cast<size_t>(pc)] * w;
+                    src_rms_acc += static_cast<double>(beat_rms[b_src]) * w;
+                    hc_wsum     += w;
+                    if (m.phrase_verified) {
+                        has_pv_hc  = true;
+                        best_hc_pv = std::max(best_hc_pv, m.score);
+                    }
+                    // Only transfer bass from phrase-verified bars where a real bass stem is actively playing!
+                    if (m.phrase_verified && beat_bass_conf[b_src] >= 0.65f) {
+                        const double wb = sharp * static_cast<double>(beat_bass_conf[b_src]);
+                        for (int pc = 0; pc < 12; ++pc) bc_avg[static_cast<size_t>(pc)] += beat_bc[b_src][static_cast<size_t>(pc)] * wb;
+                        bc_wsum    += wb;
+                        best_bc_sc  = std::max(best_bc_sc, m.score);
+                    }
                 }
-                if (wsum > 1e-6) {
-                    // Stronger pooling (up to 28%) on quiet/bass-less bars like solo intros; gentle 16% on full-band bars
-                    const double pool_w = (beat_bass_conf[b_dst] < 0.45f) ? 0.28 : 0.16;
+
+                const bool is_bass_dropout = has_dedicated_bass && (beat_bass_conf[b_dst] < 0.50f);
+                if (hc_wsum > 1e-9) {
+                    const double avg_src_rms        = src_rms_acc / hc_wsum;
+                    const bool   is_quiet_vs_match  = (avg_src_rms > 1.35 * static_cast<double>(beat_rms[b_dst]));
+                    double       pool_w             = 0.16;
+                    if ((is_bass_dropout || is_quiet_vs_match) && has_pv_hc) {
+                        const double pv_conf = std::clamp((static_cast<double>(best_hc_pv) - 0.80) / 0.10, 0.35, 1.0);
+                        const double base_w  = (is_bass_dropout && is_quiet_vs_match) ? 0.46 : 0.36;
+                        pool_w               = std::clamp(base_w * pv_conf, 0.24, 0.46);
+                    } else if (is_bass_dropout || beat_bass_conf[b_dst] < 0.45f) {
+                        pool_w = 0.28;
+                    }
                     double nsq = 0.0;
                     for (int pc = 0; pc < 12; ++pc) {
-                        const double v = (1.0 - pool_w) * beat_hc[b_dst][static_cast<size_t>(pc)] + pool_w * (avg[static_cast<size_t>(pc)] / wsum);
+                        const double v = (1.0 - pool_w) * beat_hc[b_dst][static_cast<size_t>(pc)] +
+                                         pool_w * (hc_avg[static_cast<size_t>(pc)] / hc_wsum);
                         beat_hc_cons[b_dst][static_cast<size_t>(pc)] = static_cast<float>(v);
                         nsq += v * v;
                     }
                     const float inv = (nsq > 1e-12) ? static_cast<float>(1.0 / std::sqrt(nsq)) : 0.0f;
                     for (float& v : beat_hc_cons[b_dst]) v *= inv;
+                }
+
+                // On bass-dropout beats inside a phrase-verified repeated section, borrow the missing bass root
+                // consensus so open-string guitar drones / reverb tails don't pull the root off the true chord!
+                if (is_bass_dropout && bc_wsum > 1e-9) {
+                    const float  dropout_frac = std::clamp((0.55f - beat_bass_conf[b_dst]) / 0.20f, 0.0f, 1.0f);
+                    const float  match_conf   = std::clamp((best_bc_sc - 0.80f) / 0.10f, 0.35f, 1.0f);
+                    const double pool_w_bc    = 0.72 * static_cast<double>(dropout_frac * match_conf);
+                    double bsq = 0.0;
+                    for (int pc = 0; pc < 12; ++pc) {
+                        const double v = (1.0 - pool_w_bc) * beat_bc[b_dst][static_cast<size_t>(pc)] +
+                                         pool_w_bc * (bc_avg[static_cast<size_t>(pc)] / bc_wsum);
+                        beat_bc_cons[b_dst][static_cast<size_t>(pc)] = static_cast<float>(v);
+                        bsq += v * v;
+                    }
+                    const float inv = (bsq > 1e-12) ? static_cast<float>(1.0 / std::sqrt(bsq)) : 0.0f;
+                    for (float& v : beat_bc_cons[b_dst]) v *= inv;
+                    beat_bconf_cons[b_dst] = std::min(0.75f, beat_bass_conf[b_dst] + 0.35f * dropout_frac * match_conf);
                 }
             }
         }
@@ -899,7 +1045,7 @@ HarmonicAnalysis analyze_harmony_from_stems(
     }
 
     // Pass 3: Final Song-Consistent Viterbi Decoding!
-    std::vector<int> path3 = decode_viterbi(beat_hc_cons, em_bonus, is_diatonic_st, true);
+    std::vector<int> path3 = decode_viterbi(beat_hc_cons, beat_bc_cons, beat_bconf_cons, em_bonus, is_diatonic_st, true);
 
     // Post-Viterbi 1-beat isolated glitch cleanup (removes stray 0.39s blips like F#m | D6 | D!)
     if (n_beats >= 3) {
@@ -913,7 +1059,7 @@ HarmonicAnalysis analyze_harmony_from_stems(
                         if (st_i <= 0) return 0.0f;
                         float d = 0.0f;
                         for (int pc = 0; pc < 12; ++pc) d += beat_hc_cons[b][static_cast<size_t>(pc)] * dict[static_cast<size_t>(st_i)].tmpl[static_cast<size_t>(pc)];
-                        return d + 0.2f * beat_bass_conf[b] * beat_bc[b][static_cast<size_t>(dict[static_cast<size_t>(st_i)].root_pc)];
+                        return d + 0.2f * beat_bconf_cons[b] * beat_bc_cons[b][static_cast<size_t>(dict[static_cast<size_t>(st_i)].root_pc)];
                     };
                     const float cur_d  = dot_s(path3[b]);
                     const float prev_d = dot_s(path3[b - 1]);
@@ -934,6 +1080,426 @@ HarmonicAnalysis analyze_harmony_from_stems(
     res.key      = estimate_key_and_mode(global_chroma, global_bass, res.chords, cqt_harm.tuning_cents);
     res.analyzed = true;
     return res;
+}
+
+ChordEvent redetect_chord_in_range(
+    const std::array<StereoBuffer, kNumStems>& stems,
+    const StereoBuffer&                        fallback_mix,
+    const HarmonicAnalysis&                    existing_harmony,
+    double                                     start_sec,
+    double                                     end_sec,
+    int                                        prev_root_pc,
+    int                                        next_root_pc) {
+    ChordEvent out;
+    out.start_sec   = start_sec;
+    out.end_sec     = end_sec;
+    out.root_pc     = -1;
+    out.bass_pc     = -1;
+    out.confidence  = 0.95f;
+    out.user_edited = true;
+    if (end_sec <= start_sec + 1e-3) return out;
+
+    // Fast strided RMS check (sub-millisecond on 4-minute buffers) to mirror whole-song stem gating
+    auto fast_rms_db = [](const StereoBuffer& sb) -> float {
+        if (sb.empty()) return -120.0f;
+        const size_t n      = sb.num_frames();
+        const size_t stride = std::max<size_t>(1, n / 4096);
+        const bool   has_r  = (sb.right.size() == n);
+        double sq = 0.0;
+        size_t cnt = 0;
+        for (size_t i = 0; i < n; i += stride) {
+            const float m = has_r ? 0.5f * (sb.left[i] + sb.right[i]) : sb.left[i];
+            sq += static_cast<double>(m) * static_cast<double>(m);
+            ++cnt;
+        }
+        const double rms = (cnt > 0) ? std::sqrt(sq / static_cast<double>(cnt)) : 0.0;
+        return static_cast<float>(20.0 * std::log10(rms + 1e-7));
+    };
+
+    int    sr         = 44100;
+    size_t max_frames = 0;
+    bool   any_harm   = false;
+    bool   has_bass   = false;
+    std::array<bool, kNumStems> use_harm{};
+
+    for (int s = 0; s < kNumStems; ++s) {
+        const auto  sk = static_cast<StemKind>(s);
+        const auto& sb = stems[static_cast<size_t>(s)];
+        if (sb.empty()) continue;
+        sr         = sb.sample_rate;
+        max_frames = std::max(max_frames, sb.num_frames());
+        if (sk == StemKind::Bass) {
+            if (fast_rms_db(sb) > -52.0f) has_bass = true;
+        } else if (stem_spec(sk).is_harmonic && fast_rms_db(sb) > -55.0f) {
+            use_harm[static_cast<size_t>(s)] = true;
+            any_harm                         = true;
+        }
+    }
+    if (!any_harm && !fallback_mix.empty()) {
+        sr         = fallback_mix.sample_rate;
+        max_frames = std::max(max_frames, fallback_mix.num_frames());
+    }
+    if (max_frames == 0 || sr <= 0) return out;
+
+    const double max_dur = static_cast<double>(max_frames) / static_cast<double>(sr);
+    const double t0_cl   = std::clamp(start_sec, 0.0, max_dur);
+    const double t1_cl   = std::clamp(end_sec, t0_cl, max_dur);
+    if (t1_cl <= t0_cl + 1e-3) return out;
+
+    // Pad ±0.35s around the target block so low-octave CQT kernels don't suffer boundary truncation
+    constexpr double kPadSec = 0.35;
+    const double win_t0 = std::max(0.0, t0_cl - kPadSec);
+    const double win_t1 = std::min(max_dur, t1_cl + kPadSec);
+    const size_t s_w0   = static_cast<size_t>(std::floor(win_t0 * sr));
+    const size_t s_w1   = std::min(max_frames, static_cast<size_t>(std::ceil(win_t1 * sr)));
+    if (s_w1 <= s_w0 + 64) return out;
+    const size_t win_n = s_w1 - s_w0;
+
+    auto mix_slice = [&](std::vector<float>& dst, const StereoBuffer& sb) {
+        if (sb.empty()) return;
+        const size_t n     = sb.num_frames();
+        const size_t hi    = std::min(s_w1, n);
+        const bool   has_r = (sb.right.size() == n);
+        if (hi <= s_w0) return;
+        const size_t cnt = hi - s_w0;
+        if (has_r) {
+            for (size_t i = 0; i < cnt; ++i) dst[i] += 0.5f * (sb.left[s_w0 + i] + sb.right[s_w0 + i]);
+        } else {
+            for (size_t i = 0; i < cnt; ++i) dst[i] += sb.left[s_w0 + i];
+        }
+    };
+
+    std::vector<float> harm_mono(win_n, 0.0f);
+    std::vector<float> bass_mono;
+    if (any_harm) {
+        for (int s = 0; s < kNumStems; ++s) {
+            if (use_harm[static_cast<size_t>(s)]) mix_slice(harm_mono, stems[static_cast<size_t>(s)]);
+        }
+    } else if (!fallback_mix.empty()) {
+        mix_slice(harm_mono, fallback_mix);
+    } else {
+        return out;
+    }
+
+    if (has_bass) {
+        bass_mono.assign(win_n, 0.0f);
+        mix_slice(bass_mono, stems[static_cast<size_t>(StemKind::Bass)]);
+    }
+
+    const std::vector<float> harm_lp_bass   = lowpass_bass(harm_mono, sr);
+    std::vector<float>       harm_plus_bass = harm_mono;
+    if (has_bass) {
+        for (size_t i = 0; i < win_n; ++i) harm_plus_bass[i] += 0.42f * bass_mono[i];
+    }
+
+    // Measure exact RMS strictly inside [t0_cl, t1_cl]
+    const size_t loc_s0 = std::min(win_n, static_cast<size_t>(std::floor((t0_cl - win_t0) * sr)));
+    const size_t loc_s1 = std::min(win_n, static_cast<size_t>(std::ceil((t1_cl - win_t0) * sr)));
+    double h_sq = 0.0, b_sq = 0.0;
+    for (size_t i = loc_s0; i < loc_s1; ++i) {
+        h_sq += static_cast<double>(harm_plus_bass[i]) * harm_plus_bass[i];
+        if (has_bass) b_sq += static_cast<double>(bass_mono[i]) * bass_mono[i];
+    }
+    const size_t loc_cnt  = std::max<size_t>(1, loc_s1 - loc_s0);
+    const float  blk_rms  = static_cast<float>(std::sqrt(h_sq / static_cast<double>(loc_cnt)));
+    if (blk_rms < 0.006f) return out; // Silence -> No Chord ("N")
+
+    const float b_rms    = has_bass ? static_cast<float>(std::sqrt(b_sq / static_cast<double>(loc_cnt))) : 0.0f;
+    const float b_db     = 20.0f * std::log10(b_rms + 1e-7f);
+    const float stem_b_w = has_bass ? std::clamp((b_db - (-42.0f)) / 14.0f, 0.0f, 1.0f) : 0.0f;
+    const float bconf    = has_bass ? std::max(stem_b_w, 0.35f) : 0.55f;
+
+    // CQT strictly on the small padded window (reuses cached sparse kernels -> ~2-5 ms!)
+    constexpr int kHop = 1024;
+    CqtResult cqt_harm    = compute_cqt(harm_plus_bass, sr, kHop, 36, 7, 24);
+    CqtResult cqt_bass    = compute_cqt(has_bass ? bass_mono : harm_lp_bass, sr, kHop, 36, 4, 24);
+    CqtResult cqt_lp_bass = has_bass ? compute_cqt(harm_lp_bass, sr, kHop, 36, 4, 24) : CqtResult{};
+    if (cqt_harm.n_frames <= 0) return out;
+
+    // Lock A4 tuning to whole-song estimate when available (much cleaner than 1-chord tuning)
+    if (existing_harmony.analyzed) {
+        cqt_harm.tuning_cents = existing_harmony.key.tuning_cents;
+        cqt_bass.tuning_cents = existing_harmony.key.tuning_cents;
+        if (has_bass) cqt_lp_bass.tuning_cents = existing_harmony.key.tuning_cents;
+    }
+
+    const auto harm_chroma    = compute_cqt_chroma(cqt_harm, 1, 5, false);
+    const auto bass_chroma    = compute_cqt_chroma(cqt_bass, 0, 2, true);
+    const auto lp_bass_chroma = has_bass ? compute_cqt_chroma(cqt_lp_bass, 0, 2, true) : std::vector<float>{};
+
+    const int f0 = std::clamp(static_cast<int>(std::floor((t0_cl - win_t0) * cqt_harm.frame_rate_hz)),
+                              0, cqt_harm.n_frames - 1);
+    const int f1 = std::clamp(static_cast<int>(std::ceil((t1_cl - win_t0) * cqt_harm.frame_rate_hz)),
+                              f0 + 1, cqt_harm.n_frames);
+
+    // Energy-weight frames inside the block so chord attacks outweigh decaying reverb tails
+    std::vector<double> frame_e(static_cast<size_t>(f1 - f0), 0.0);
+    double max_fe = 1e-9;
+    const int b_lo = cqt_harm.bins_per_octave;
+    const int b_hi = std::min(cqt_harm.n_bins, 6 * cqt_harm.bins_per_octave);
+    for (int f = f0; f < f1; ++f) {
+        const float* row = cqt_harm.mag.data() + static_cast<size_t>(f * cqt_harm.n_bins);
+        double e = 0.0;
+        for (int k = b_lo; k < b_hi; ++k) e += static_cast<double>(row[k]);
+        frame_e[static_cast<size_t>(f - f0)] = e;
+        max_fe = std::max(max_fe, e);
+    }
+
+    std::array<double, 12> h_acc{}, b_acc{}, lp_acc{};
+    for (int f = f0; f < f1; ++f) {
+        const double wf = 0.25 + 0.75 * std::sqrt(frame_e[static_cast<size_t>(f - f0)] / max_fe);
+        const float* hr  = harm_chroma.data() + static_cast<size_t>(f * 12);
+        const float* br  = (f < cqt_bass.n_frames) ? (bass_chroma.data() + static_cast<size_t>(f * 12)) : nullptr;
+        const float* lpr = (has_bass && f < cqt_lp_bass.n_frames)
+                               ? (lp_bass_chroma.data() + static_cast<size_t>(f * 12))
+                               : nullptr;
+        for (int pc = 0; pc < 12; ++pc) {
+            h_acc[static_cast<size_t>(pc)] += hr[pc] * wf;
+            if (br)  b_acc[static_cast<size_t>(pc)]  += br[pc] * wf;
+            if (lpr) lp_acc[static_cast<size_t>(pc)] += lpr[pc] * wf;
+        }
+    }
+
+    double h_n = 0.0, b_n = 0.0, lp_n = 0.0;
+    for (int pc = 0; pc < 12; ++pc) {
+        h_n  += h_acc[static_cast<size_t>(pc)] * h_acc[static_cast<size_t>(pc)];
+        b_n  += b_acc[static_cast<size_t>(pc)] * b_acc[static_cast<size_t>(pc)];
+        lp_n += lp_acc[static_cast<size_t>(pc)] * lp_acc[static_cast<size_t>(pc)];
+    }
+    const double inv_h  = (h_n > 1e-12) ? (1.0 / std::sqrt(h_n)) : 0.0;
+    const double inv_b  = (b_n > 1e-12) ? (1.0 / std::sqrt(b_n)) : 0.0;
+    const double inv_lp = (lp_n > 1e-12) ? (1.0 / std::sqrt(lp_n)) : 0.0;
+
+    std::array<float, 12> hc{}, bc{};
+    std::array<double, 12> b_blend{};
+    double bb_n = 0.0;
+    for (int pc = 0; pc < 12; ++pc) {
+        hc[static_cast<size_t>(pc)] = static_cast<float>(h_acc[static_cast<size_t>(pc)] * inv_h);
+        const double bs = b_acc[static_cast<size_t>(pc)] * inv_b;
+        const double bl = lp_acc[static_cast<size_t>(pc)] * inv_lp;
+        const double bv = has_bass ? (stem_b_w * bs + (1.0 - stem_b_w) * bl) : bs;
+        b_blend[static_cast<size_t>(pc)] = bv;
+        bb_n += bv * bv;
+    }
+    const double inv_bb = (bb_n > 1e-12) ? (1.0 / std::sqrt(bb_n)) : 0.0;
+    for (int pc = 0; pc < 12; ++pc) bc[static_cast<size_t>(pc)] = static_cast<float>(b_blend[static_cast<size_t>(pc)] * inv_bb);
+
+    // Score all dictionary chord templates with key context + gentle vocabulary/neighbor tie-breakers
+    const auto   dict = build_chord_dictionary();
+    const size_t n_st = dict.size();
+    const bool   has_key = existing_harmony.analyzed && existing_harmony.key.tonic_pc >= 0;
+    const uint16_t smask = has_key ? scale_mode_pitch_mask(existing_harmony.key.tonic_pc, existing_harmony.key.mode) : 0;
+    const float    key_w = has_key ? (0.85f * std::clamp(existing_harmony.key.confidence, 0.45f, 1.0f)) : 0.0f;
+
+    // Gentle positive-only bonus for chords already in the song's recurring palette (never suppresses unique chords!)
+    std::vector<bool> in_song_vocab(n_st, false);
+    if (existing_harmony.chords.size() >= 4) {
+        for (const auto& c : existing_harmony.chords) {
+            if (c.root_pc < 0) continue;
+            for (size_t s = 1; s < n_st; ++s) {
+                if (dict[s].root_pc == c.root_pc && dict[s].quality == c.quality) {
+                    in_song_vocab[s] = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    size_t best_s     = 1;
+    float  best_score = -1e30f;
+    for (size_t s = 1; s < n_st; ++s) {
+        const auto& st = dict[s];
+        float dot = 0.0f, non_chord = 0.0f;
+        for (int pc = 0; pc < 12; ++pc) {
+            const float v = hc[static_cast<size_t>(pc)];
+            dot += v * st.tmpl[static_cast<size_t>(pc)];
+            if ((st.mask & (1u << pc)) == 0) non_chord += v;
+        }
+        const float nc_avg    = non_chord / static_cast<float>(std::max(1, 12 - st.n_tones));
+        const float bass_root = bc[static_cast<size_t>(st.root_pc)];
+        const float bass_3rd  = (st.third_pc >= 0) ? bc[static_cast<size_t>(st.third_pc)] : 0.0f;
+        const float bass_term = bconf * (0.28f * bass_root + 0.09f * std::max(0.0f, bass_3rd - bass_root));
+
+        float ext_pen = 0.0f;
+        if (st.ext_pc >= 0) {
+            const float ext_v = hc[static_cast<size_t>(st.ext_pc)];
+            if (st.is_sus) {
+                const float best3 = std::max(hc[static_cast<size_t>((st.root_pc + 3) % 12)],
+                                             hc[static_cast<size_t>((st.root_pc + 4) % 12)]);
+                if (ext_v < 0.28f || ext_v < best3 + 0.08f) ext_pen -= 0.085f;
+            } else if (ext_v < 0.24f) {
+                ext_pen -= (0.24f - ext_v) * 0.45f;
+            }
+        }
+
+        float k_bonus = 0.0f;
+        if (has_key) {
+            const bool root_in = (smask & (1u << st.root_pc)) != 0;
+            int out_tones = 0;
+            for (int pc = 0; pc < 12; ++pc) {
+                if ((st.mask & (1u << pc)) && ((smask & (1u << pc)) == 0)) ++out_tones;
+            }
+            if (root_in && out_tones == 0) {
+                if (st.is_triad) k_bonus = +0.110f * key_w;
+                else if (st.quality == "7" || st.quality == "m7" || st.quality == "maj7" || st.quality == "dim")
+                    k_bonus = +0.090f * key_w;
+                else
+                    k_bonus = +0.025f * key_w;
+            } else if (out_tones == 1) {
+                const int rel = (st.root_pc - existing_harmony.key.tonic_pc + 12) % 12;
+                const bool common_borrowed =
+                    (rel == 7 && !st.is_minor) || (rel == 10 && !st.is_minor) ||
+                    (rel == 5 && st.is_minor)  || (rel == 2 && !st.is_minor)  ||
+                    (rel == 4 && !st.is_minor) || (rel == 8 && !st.is_minor);
+                k_bonus = (common_borrowed ? -0.025f : -0.085f) * key_w;
+            } else {
+                k_bonus = -0.185f * key_w;
+            }
+        }
+
+        float nbr_bonus = in_song_vocab[s] ? 0.025f : 0.0f;
+        auto add_motion = [&](int other_r) {
+            if (other_r < 0) return;
+            const int d = (st.root_pc - other_r + 12) % 12;
+            if (d == 5 || d == 7) nbr_bonus += 0.015f;
+            else if (d == 2 || d == 10 || d == 3 || d == 4 || d == 8 || d == 9) nbr_bonus += 0.010f;
+        };
+        add_motion(prev_root_pc);
+        add_motion(next_root_pc);
+
+        const float score = dot + bass_term - 0.55f * nc_avg + st.prior + ext_pen + k_bonus + nbr_bonus;
+        if (score > best_score) {
+            best_score = score;
+            best_s     = s;
+        }
+    }
+
+    const auto& st = dict[best_s];
+    int bass_pc = st.root_pc;
+    if (bconf >= 0.48f) {
+        int   best_b  = st.root_pc;
+        float best_bv = bc[static_cast<size_t>(st.root_pc)];
+        for (int pc = 0; pc < 12; ++pc) {
+            if ((st.mask & (1u << pc)) && bc[static_cast<size_t>(pc)] > best_bv) {
+                best_bv = bc[static_cast<size_t>(pc)];
+                best_b  = pc;
+            }
+        }
+        if (best_b != st.root_pc && best_bv > 0.68f &&
+            best_bv > 1.85f * std::max(0.05f, bc[static_cast<size_t>(st.root_pc)])) {
+            bass_pc = best_b;
+        }
+    }
+
+    float conf = 0.0f;
+    for (int pc = 0; pc < 12; ++pc) conf += hc[static_cast<size_t>(pc)] * st.tmpl[static_cast<size_t>(pc)];
+    conf = std::clamp(conf + 0.18f * bconf * bc[static_cast<size_t>(st.root_pc)], 0.0f, 1.0f);
+
+    out.root_pc    = st.root_pc;
+    out.quality    = st.quality;
+    out.bass_pc    = bass_pc;
+    out.confidence = conf;
+    return out;
+}
+
+bool resize_chord_edge(
+    std::vector<ChordEvent>& chords,
+    ChordEdgeKind            edge_kind,
+    int                      idx,
+    double                   new_time_sec,
+    double                   max_dur_sec,
+    double                   min_dur_sec) {
+    if (chords.empty() || edge_kind == ChordEdgeKind::None) return false;
+    const double min_d = std::max(0.05, min_dur_sec);
+
+    if (edge_kind == ChordEdgeKind::SharedBoundary) {
+        if (idx < 0 || idx + 1 >= static_cast<int>(chords.size())) return false;
+        auto& left  = chords[static_cast<size_t>(idx)];
+        auto& right = chords[static_cast<size_t>(idx + 1)];
+        const double lo = left.start_sec + min_d;
+        const double hi = right.end_sec - min_d;
+        if (hi < lo) return false;
+        const double t = std::clamp(new_time_sec, lo, hi);
+        if (std::abs(left.end_sec - t) < 1e-6 && std::abs(right.start_sec - t) < 1e-6) return false;
+        left.end_sec      = t;
+        right.start_sec   = t;
+        left.user_edited  = true;
+        right.user_edited = true;
+        return true;
+    }
+    if (edge_kind == ChordEdgeKind::FirstStart) {
+        auto& first = chords.front();
+        const double hi = first.end_sec - min_d;
+        if (hi < 0.0) return false;
+        const double t = std::clamp(new_time_sec, 0.0, hi);
+        if (std::abs(first.start_sec - t) < 1e-6) return false;
+        first.start_sec   = t;
+        first.user_edited = true;
+        return true;
+    }
+    if (edge_kind == ChordEdgeKind::LastEnd) {
+        auto& last = chords.back();
+        const double lo = last.start_sec + min_d;
+        const double hi = std::max(lo, max_dur_sec);
+        const double t  = std::clamp(new_time_sec, lo, hi);
+        if (std::abs(last.end_sec - t) < 1e-6) return false;
+        last.end_sec     = t;
+        last.user_edited = true;
+        return true;
+    }
+    return false;
+}
+
+bool split_chord_in_half(
+    std::vector<ChordEvent>& chords,
+    int                      idx,
+    const BeatGrid*          beat_grid,
+    double                   min_dur_sec) {
+    if (idx < 0 || idx >= static_cast<int>(chords.size())) return false;
+    const double min_d = std::max(0.05, min_dur_sec);
+    const ChordEvent orig = chords[static_cast<size_t>(idx)];
+    const double span = orig.end_sec - orig.start_sec;
+    if (span < 2.0 * min_d) return false;
+
+    double mid = 0.5 * (orig.start_sec + orig.end_sec);
+    if (beat_grid != nullptr && !beat_grid->beats_sec.empty()) {
+        // Snap split point to a beat if one sits right near the midpoint (handles live tempo drift in 4/4 & 6/8 bars)
+        const double tol = 0.12 * span;
+        double best_b = mid;
+        double best_d = tol + 1.0;
+        auto it = std::lower_bound(beat_grid->beats_sec.begin(), beat_grid->beats_sec.end(), mid - tol);
+        for (; it != beat_grid->beats_sec.end() && *it <= mid + tol; ++it) {
+            const double bt = *it;
+            if (bt >= orig.start_sec + min_d && bt <= orig.end_sec - min_d) {
+                const double d = std::abs(bt - mid);
+                if (d < best_d) { best_d = d; best_b = bt; }
+            }
+        }
+        if (best_d <= tol) mid = best_b;
+    }
+
+    ChordEvent left  = orig;
+    ChordEvent right = orig;
+    left.end_sec      = mid;
+    right.start_sec   = mid;
+    left.user_edited  = true;
+    right.user_edited = true;
+
+    chords[static_cast<size_t>(idx)] = std::move(left);
+    chords.insert(chords.begin() + idx + 1, std::move(right));
+    return true;
+}
+
+bool clear_chord_to_no_chord(std::vector<ChordEvent>& chords, int idx) {
+    if (idx < 0 || idx >= static_cast<int>(chords.size())) return false;
+    auto& ch = chords[static_cast<size_t>(idx)];
+    if (ch.root_pc < 0 && ch.quality.empty() && ch.bass_pc < 0) return false;
+    ch.root_pc     = -1;
+    ch.quality.clear();
+    ch.bass_pc     = -1;
+    ch.confidence  = 1.0f;
+    ch.user_edited = true;
+    return true;
 }
 
 int find_chord_index_at(const std::vector<ChordEvent>& chords, double t_sec) {
@@ -1466,19 +2032,22 @@ std::array<int, 6> guitar_voicing_for_chord(
     return frets;
 }
 
-GuitarCapoSuggestion suggest_guitar_capo(
+namespace {
+
+bool eval_guitar_setup_candidate(
     const HarmonicAnalysis& harmony,
     int                     transpose_semi,
-    int                     max_capo_fret,
-    GuitarTuning            tuning) {
-    GuitarCapoSuggestion res;
-    if (!harmony.analyzed || harmony.chords.empty()) return res;
+    int                     capo,
+    GuitarTuning            tuning,
+    double&                 out_raw_score,
+    int&                    out_open_pct) {
+    out_raw_score = 0.0;
+    out_open_pct  = 0;
+    if (!harmony.analyzed || harmony.chords.empty()) return false;
 
     const auto& spec  = guitar_tuning_spec(tuning);
-    const int max_c   = std::clamp(max_capo_fret, 0, 11);
     const bool open_t = is_open_chord_tuning(tuning);
 
-    // Evaluate playability of a single voicing (0..1) and whether it counts as an easy open chord
     auto eval_voicing = [&](const std::array<int, 6>& frets, int played_root, const std::string& q, bool& is_open_easy) -> double {
         int n_open = 0, n_played = 0, min_pos = 99, max_pos = 0;
         for (int f : frets) {
@@ -1530,7 +2099,6 @@ GuitarCapoSuggestion suggest_guitar_capo(
         return std::max(0.05, 0.22 - 0.02 * static_cast<double>(std::min(min_pos, 10)));
     };
 
-    // Check if played key tonic/mode matches the selected tuning's home open guitar keys
     auto is_open_guitar_key = [&](int tonic_pc, ScaleMode mode) -> bool {
         const int t = ((tonic_pc + spec.shape_offset) % 12 + 12) % 12;
         const bool minor_like = (mode == ScaleMode::Aeolian || mode == ScaleMode::Dorian ||
@@ -1560,6 +2128,52 @@ GuitarCapoSuggestion suggest_guitar_capo(
         return false;
     };
 
+    const int eff_tr = transpose_semi - capo;
+    double sum_w     = 0.0;
+    double sum_score = 0.0;
+    double sum_open  = 0.0;
+
+    for (const auto& ch : harmony.chords) {
+        if (ch.root_pc < 0) continue;
+        const double w   = std::max(0.15, ch.end_sec - ch.start_sec);
+        const int pr     = ((ch.root_pc + eff_tr) % 12 + 12) % 12;
+        const auto frets = guitar_voicing_for_chord(ch, eff_tr, tuning);
+        bool open_easy   = false;
+        const double sc  = eval_voicing(frets, pr, ch.quality, open_easy);
+        sum_w     += w;
+        sum_score += w * sc;
+        if (open_easy) sum_open += w;
+    }
+    if (sum_w <= 1e-6) return false;
+
+    double avg_sc = sum_score / sum_w;
+    if (is_open_guitar_key(harmony.key.tonic_pc + eff_tr, harmony.key.mode)) {
+        avg_sc += 0.07;
+    }
+    out_raw_score = avg_sc;
+    out_open_pct  = static_cast<int>(std::lround(100.0 * sum_open / sum_w));
+    return true;
+}
+
+double capo_ergonomic_penalty(int capo) {
+    return (capo <= 5)
+               ? (0.018 * static_cast<double>(capo))
+               : (0.090 + 0.045 * static_cast<double>(capo - 5));
+}
+
+} // namespace
+
+GuitarCapoSuggestion suggest_guitar_capo(
+    const HarmonicAnalysis& harmony,
+    int                     transpose_semi,
+    int                     max_capo_fret,
+    GuitarTuning            tuning) {
+    GuitarCapoSuggestion res;
+    if (!harmony.analyzed || harmony.chords.empty()) return res;
+
+    const auto& spec = guitar_tuning_spec(tuning);
+    const int max_c  = std::clamp(max_capo_fret, 0, 11);
+
     struct CandEval {
         int    capo     = 0;
         double score    = 0.0;
@@ -1570,36 +2184,10 @@ GuitarCapoSuggestion suggest_guitar_capo(
     evals.reserve(static_cast<size_t>(max_c + 1));
 
     for (int capo = 0; capo <= max_c; ++capo) {
-        const int eff_tr = transpose_semi - capo;
-        double sum_w     = 0.0;
-        double sum_score = 0.0;
-        double sum_open  = 0.0;
-
-        for (const auto& ch : harmony.chords) {
-            if (ch.root_pc < 0) continue;
-            const double w     = std::max(0.15, ch.end_sec - ch.start_sec);
-            const int pr       = ((ch.root_pc + eff_tr) % 12 + 12) % 12;
-            const auto frets   = guitar_voicing_for_chord(ch, eff_tr, tuning);
-            bool open_easy     = false;
-            const double sc    = eval_voicing(frets, pr, ch.quality, open_easy);
-            sum_w     += w;
-            sum_score += w * sc;
-            if (open_easy) sum_open += w;
-        }
-        if (sum_w <= 1e-6) return res;
-
-        double avg_sc = sum_score / sum_w;
-        if (is_open_guitar_key(harmony.key.tonic_pc + eff_tr, harmony.key.mode)) {
-            avg_sc += 0.07;
-        }
-        // Practical neck ergonomics: slight preference for lower frets (capo 1..5), stronger penalty above 5
-        const double capo_pen = (capo <= 5)
-                                    ? (0.018 * static_cast<double>(capo))
-                                    : (0.090 + 0.045 * static_cast<double>(capo - 5));
-        avg_sc -= capo_pen;
-
-        const int pct = static_cast<int>(std::lround(100.0 * sum_open / sum_w));
-        evals.push_back({capo, avg_sc, pct});
+        double raw_sc = 0.0;
+        int pct       = 0;
+        if (!eval_guitar_setup_candidate(harmony, transpose_semi, capo, tuning, raw_sc, pct)) return res;
+        evals.push_back({capo, raw_sc - capo_ergonomic_penalty(capo), pct});
     }
 
     const auto& eval0 = evals[0];
@@ -1624,6 +2212,94 @@ GuitarCapoSuggestion suggest_guitar_capo(
         res.played_key_label = harmony.key.label(transpose_semi + spec.shape_offset);
         res.recommended      = false;
     }
+    return res;
+}
+
+GuitarSetupSuggestion suggest_guitar_setup(
+    const HarmonicAnalysis& harmony,
+    int                     transpose_semi,
+    int                     max_capo_fret) {
+    GuitarSetupSuggestion res;
+    if (!harmony.analyzed || harmony.chords.empty()) return res;
+
+    double std0_sc = 0.0;
+    int std0_open  = 0;
+    if (!eval_guitar_setup_candidate(harmony, transpose_semi, 0, GuitarTuning::Standard, std0_sc, std0_open)) {
+        return res;
+    }
+
+    res.tuning              = GuitarTuning::Standard;
+    res.capo_fret           = 0;
+    res.open_pct_at_default = std0_open;
+    res.open_pct_at_setup   = std0_open;
+    res.played_key_label    = harmony.key.label(transpose_semi);
+    res.recommended         = false;
+
+    // 1. Best Standard + Capo (1..max_capo_fret)
+    const int max_c      = std::clamp(max_capo_fret, 0, 11);
+    bool has_capo_cand   = false;
+    int best_capo        = 0;
+    double best_capo_sc  = std0_sc;
+    int best_capo_open   = std0_open;
+    for (int capo = 1; capo <= max_c; ++capo) {
+        double raw_sc = 0.0;
+        int pct       = 0;
+        if (!eval_guitar_setup_candidate(harmony, transpose_semi, capo, GuitarTuning::Standard, raw_sc, pct)) continue;
+        const double sc = raw_sc - capo_ergonomic_penalty(capo);
+        if (sc > best_capo_sc) {
+            best_capo_sc   = sc;
+            best_capo      = capo;
+            best_capo_open = pct;
+        }
+    }
+    if (best_capo > 0 && best_capo_sc > std0_sc + 0.12 && best_capo_open >= std0_open + 15) {
+        has_capo_cand = true;
+    }
+
+    // 2. Practical alternate guitar tunings at Capo 0 (preferred only when they beat Standard+Capo cleanly)
+    struct AltTuningCand {
+        GuitarTuning tuning;
+        double       retune_penalty;
+    };
+    static constexpr AltTuningCand kAltTunings[] = {
+        {GuitarTuning::HalfStepDown, 0.085}, // Eb Standard (classic for Gb/F#/Ebm/Db/Bbm songs!)
+        {GuitarTuning::FullStepDown, 0.105}, // D Standard
+        {GuitarTuning::DropD,        0.075}, // Drop D (quick single-string drop for heavy D-centered songs)
+    };
+
+    bool has_alt_cand      = false;
+    GuitarTuning best_alt  = GuitarTuning::Standard;
+    double best_alt_sc     = std0_sc;
+    int best_alt_open      = std0_open;
+    for (const auto& cand : kAltTunings) {
+        double raw_sc = 0.0;
+        int pct       = 0;
+        if (!eval_guitar_setup_candidate(harmony, transpose_semi, 0, cand.tuning, raw_sc, pct)) continue;
+        const double sc = raw_sc - cand.retune_penalty;
+        if (sc > std0_sc + 0.14 && pct >= std0_open + 18 && sc > best_alt_sc) {
+            has_alt_cand  = true;
+            best_alt      = cand.tuning;
+            best_alt_sc   = sc;
+            best_alt_open = pct;
+        }
+    }
+
+    // Choose between Standard+Capo and Alternate Tuning (favor Capo on close ties so player doesn't need to retune)
+    if (has_alt_cand && (!has_capo_cand || best_alt_sc > best_capo_sc + 0.02)) {
+        const auto& spec     = guitar_tuning_spec(best_alt);
+        res.tuning           = best_alt;
+        res.capo_fret        = 0;
+        res.open_pct_at_setup = best_alt_open;
+        res.played_key_label = harmony.key.label(transpose_semi + spec.shape_offset);
+        res.recommended      = true;
+    } else if (has_capo_cand) {
+        res.tuning           = GuitarTuning::Standard;
+        res.capo_fret        = best_capo;
+        res.open_pct_at_setup = best_capo_open;
+        res.played_key_label = harmony.key.label(transpose_semi - best_capo);
+        res.recommended      = true;
+    }
+
     return res;
 }
 

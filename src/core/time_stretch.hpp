@@ -67,6 +67,18 @@ std::array<StereoBuffer, kNumStems> warp_stems_phase_locked(
     const std::atomic<bool>*                   cancel_flag = nullptr,
     std::function<void(float)>                 progress_cb = {});
 
+// Stem-aware pitch/time-stretch quality profile:
+// - Harmonic: high-resolution 5x-overlap phase-locked shift for Bass/Guitars/Keys/Strings (no vocal formant warp)
+// - Vocal: 5x-overlap vocal-tuned shift with steady formant base + natural 65% formant preservation
+// - Drums: NEVER pitch-shifted! Lossless bypass at 1.0x speed; crisp 60ms/15ms transient stretch when speed != 1.0x
+// - FullMix: unseparated polyphonic mix (5x-overlap, 8kHz tonality limit, no vocal formant warp)
+enum class PitchTimeProfile : int {
+    Harmonic = 0,
+    Vocal    = 1,
+    Drums    = 2,
+    FullMix  = 3,
+};
+
 // Offline high-quality speed + pitch + formant processing for stereo audio (export & whole-stem shift).
 StereoBuffer pitch_time_process_stereo(
     const StereoBuffer& src,
@@ -74,6 +86,7 @@ StereoBuffer pitch_time_process_stereo(
     float               transpose_semitones = 0.0f,
     bool                preserve_formants   = true,
     float               formant_shift_semi  = 0.0f,
-    float               formant_base_hz     = 0.0f);
+    float               formant_base_hz     = 0.0f,
+    PitchTimeProfile    profile             = PitchTimeProfile::Harmonic);
 
 } // namespace stem

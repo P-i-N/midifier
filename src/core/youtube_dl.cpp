@@ -12,7 +12,15 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <cerrno>
 #include <fcntl.h>
 #include <poll.h>
@@ -63,7 +71,16 @@ std::vector<std::filesystem::path> candidate_search_dirs() {
         }
     }
 
-#ifndef _WIN32
+#ifdef _WIN32
+    if (const char* userprof = std::getenv("USERPROFILE"); userprof && userprof[0]) {
+        const std::filesystem::path h(userprof);
+        push_unique(h / ".local" / "bin");
+        push_unique(h / "scoop" / "shims");
+    }
+    if (const char* localapp = std::getenv("LOCALAPPDATA"); localapp && localapp[0]) {
+        push_unique(std::filesystem::path(localapp) / "Microsoft" / "WinGet" / "Links");
+    }
+#else
     if (const char* home = std::getenv("HOME"); home && home[0]) {
         const std::filesystem::path h(home);
         push_unique(h / ".local" / "bin");
@@ -334,8 +351,146 @@ std::filesystem::path download_youtube_audio(
     args.push_back("--");
     args.push_back(url);
 
+    std::string pending_buf;
+    std::string final_file_str;
+    std::string last_error_line;
+    std::string last_nonempty_line;
+    bool cancelled = false;
+    float cur_frac = 0.03f;
+
+    auto handle_line = [&](std::string line) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        const std::string trimmed = trim_copy(line);
+        if (trimmed.empty()) return;
+
+        static constexpr const char* kMarker = "STEM_FILE:";
+        if (trimmed.rfind(kMarker, 0) == 0) {
+            final_file_str = trim_copy(trimmed.substr(std::strlen(kMarker)));
+            return;
+        }
+
+        last_nonempty_line = trimmed;
+        if (trimmed.rfind("ERROR:", 0) == 0) {
+            last_error_line = trimmed;
+        }
+
+        if (!progress_cb) return;
+
+        float pct = 0.0f;
+        if (parse_download_pct(trimmed, pct)) {
+            cur_frac = std::max(cur_frac, 0.06f + 0.74f * (pct / 100.0f));
+            progress_cb({cur_frac, "Downloading Audio", trimmed});
+        } else if (trimmed.find("[ExtractAudio]") != std::string::npos ||
+                   trimmed.find("[Fixup") != std::string::npos) {
+            cur_frac = std::max(cur_frac, 0.85f);
+            progress_cb({cur_frac, "Extracting Audio", "Converting audio to lossless FLAC..."});
+        } else if (trimmed.find("[youtube]") != std::string::npos ||
+                   trimmed.find("[info]") != std::string::npos) {
+            cur_frac = std::max(cur_frac, 0.05f);
+            progress_cb({cur_frac, "Fetching Video Info", trimmed});
+        } else if (trimmed.find("Destination:") != std::string::npos) {
+            cur_frac = std::max(cur_frac, 0.08f);
+            progress_cb({cur_frac, "Downloading Audio", trimmed});
+        }
+    };
+
+    int exit_code = -1;
+
 #ifdef _WIN32
-    throw std::runtime_error("YouTube download subprocess is currently implemented for POSIX (Linux/macOS).");
+    auto quote_win = [](const std::string& arg) -> std::string {
+        if (arg.empty()) return "\"\"";
+        if (arg.find_first_of(" \t\n\v\"") == std::string::npos) return arg;
+        std::string out = "\"";
+        size_t bs = 0;
+        for (char c : arg) {
+            if (c == '\\') ++bs;
+            else if (c == '"') { out.append(bs * 2 + 1, '\\'); out.push_back('"'); bs = 0; }
+            else { out.append(bs, '\\'); out.push_back(c); bs = 0; }
+        }
+        out.append(bs * 2, '\\');
+        out.push_back('"');
+        return out;
+    };
+    std::string cmdline;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) cmdline.push_back(' ');
+        cmdline += quote_win(args[i]);
+    }
+    std::vector<char> cmd_buf(cmdline.begin(), cmdline.end());
+    cmd_buf.push_back('\0');
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength        = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE h_read = nullptr, h_write = nullptr;
+    if (!CreatePipe(&h_read, &h_write, &sa, 0)) {
+        throw std::runtime_error("Failed to create pipe for yt-dlp.");
+    }
+    SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si{};
+    si.cb         = sizeof(si);
+    si.dwFlags    = STARTF_USESTDHANDLES;
+    si.hStdOutput = h_write;
+    si.hStdError  = h_write;
+    si.hStdInput  = GetStdHandle(STD_INPUT_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessA(
+        tool_status.yt_dlp_path.string().c_str(), cmd_buf.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si, &pi);
+    CloseHandle(h_write);
+    if (!ok) {
+        CloseHandle(h_read);
+        throw std::runtime_error("Failed to launch yt-dlp (Win32 error " + std::to_string(GetLastError()) + ")");
+    }
+
+    char chunk[1024];
+    auto feed_chunk = [&](const char* data, DWORD n) {
+        pending_buf.append(data, static_cast<size_t>(n));
+        size_t nl = 0;
+        while ((nl = pending_buf.find('\n')) != std::string::npos) {
+            handle_line(pending_buf.substr(0, nl));
+            pending_buf.erase(0, nl + 1);
+        }
+    };
+
+    for (;;) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            cancelled = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 2000);
+            break;
+        }
+        DWORD avail = 0;
+        if (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+            DWORD got = 0;
+            const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
+            if (ReadFile(h_read, chunk, want, &got, nullptr) && got > 0) {
+                feed_chunk(chunk, got);
+                continue;
+            }
+        }
+        if (WaitForSingleObject(pi.hProcess, 40) == WAIT_OBJECT_0) {
+            while (PeekNamedPipe(h_read, nullptr, 0, nullptr, &avail, nullptr) && avail > 0) {
+                DWORD got = 0;
+                const DWORD want = std::min<DWORD>(avail, static_cast<DWORD>(sizeof(chunk)));
+                if (ReadFile(h_read, chunk, want, &got, nullptr) && got > 0) {
+                    feed_chunk(chunk, got);
+                } else {
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (!pending_buf.empty() && !cancelled) handle_line(pending_buf);
+    DWORD win_ec = 1;
+    if (GetExitCodeProcess(pi.hProcess, &win_ec)) exit_code = static_cast<int>(win_ec);
+    CloseHandle(h_read);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    if (cancelled) throw PipelineCancelledException();
 #else
     int pipefd[2] = {-1, -1};
     if (::pipe(pipefd) != 0) {
@@ -380,50 +535,7 @@ std::filesystem::path download_youtube_audio(
     const int flags = ::fcntl(pipefd[0], F_GETFL, 0);
     if (flags >= 0) ::fcntl(pipefd[0], F_SETFL, flags | O_NONBLOCK);
 
-    std::string pending_buf;
-    std::string final_file_str;
-    std::string last_error_line;
-    std::string last_nonempty_line;
-    bool cancelled = false;
-    bool pipe_eof  = false;
-    float cur_frac = 0.03f;
-
-    auto handle_line = [&](std::string line) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        const std::string trimmed = trim_copy(line);
-        if (trimmed.empty()) return;
-
-        static constexpr const char* kMarker = "STEM_FILE:";
-        if (trimmed.rfind(kMarker, 0) == 0) {
-            final_file_str = trim_copy(trimmed.substr(std::strlen(kMarker)));
-            return;
-        }
-
-        last_nonempty_line = trimmed;
-        if (trimmed.rfind("ERROR:", 0) == 0) {
-            last_error_line = trimmed;
-        }
-
-        if (!progress_cb) return;
-
-        float pct = 0.0f;
-        if (parse_download_pct(trimmed, pct)) {
-            cur_frac = std::max(cur_frac, 0.06f + 0.74f * (pct / 100.0f));
-            progress_cb({cur_frac, "Downloading Audio", trimmed});
-        } else if (trimmed.find("[ExtractAudio]") != std::string::npos ||
-                   trimmed.find("[Fixup") != std::string::npos) {
-            cur_frac = std::max(cur_frac, 0.85f);
-            progress_cb({cur_frac, "Extracting Audio", "Converting audio to lossless FLAC..."});
-        } else if (trimmed.find("[youtube]") != std::string::npos ||
-                   trimmed.find("[info]") != std::string::npos) {
-            cur_frac = std::max(cur_frac, 0.05f);
-            progress_cb({cur_frac, "Fetching Video Info", trimmed});
-        } else if (trimmed.find("Destination:") != std::string::npos) {
-            cur_frac = std::max(cur_frac, 0.08f);
-            progress_cb({cur_frac, "Downloading Audio", trimmed});
-        }
-    };
-
+    bool pipe_eof = false;
     char chunk[1024];
     while (!pipe_eof) {
         if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
@@ -488,7 +600,9 @@ std::filesystem::path download_youtube_audio(
         if (errno != EINTR) break;
     }
 
-    const int exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+    exit_code = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+#endif
+
     if (exit_code != 0) {
         const std::string detail = !last_error_line.empty() ? last_error_line : last_nonempty_line;
         throw std::runtime_error(detail.empty()
@@ -512,7 +626,6 @@ std::filesystem::path download_youtube_audio(
         progress_cb({1.0f, "Download Complete", final_path.filename().string()});
     }
     return final_path;
-#endif
 }
 
 } // namespace stem

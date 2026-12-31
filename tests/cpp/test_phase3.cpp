@@ -188,6 +188,142 @@ int main(int argc, char** argv) {
             require(session.stem_duck_regions[idx].size() == 1, "Duck region redone");
         }
 
+        // 2b. Beat Pivot drag: snap to other markers, merge deletes non-dragged pivot, Ctrl snaps to BPM grid without merging
+        {
+            stem::BeatGrid bg;
+            bg.beats_per_bar = 4;
+            bg.beat_unit     = 4;
+            bg.median_bpm    = 120.0;
+            bg.bar_pivots    = {
+                {2.0,  120.0, 4, 4}, // P0: beat = 0.50s, bar = 2.00s (shadows at 4.0, 6.0, 8.0)
+                {10.0, 150.0, 3, 4}, // P1: beat = 0.40s, bar = 1.20s (shadows at 11.2, 12.4, ...)
+                {16.0, 100.0, 4, 4}, // P2: beat = 0.60s, bar = 2.40s
+            };
+            stem::rebuild_grid_from_pivots(bg, 24.0, true);
+            require(bg.bar_pivots.size() == 3, "Initial 3-pivot grid built");
+
+            stem::BeatGrid out;
+            // (a) Drag P1 close to START marker (1.0s) -> snaps to START without deleting any pivot
+            auto r_start = stem::preview_drag_bar_pivot(bg, 1, 1.06, 24.0, 1.0, 22.0, 0.14, 0.11, false, 1.0, out);
+            require(r_start.snap_kind == stem::PivotDragSnapKind::StartMarker &&
+                        std::abs(r_start.applied_time_sec - 1.0) < 1e-6 && out.bar_pivots.size() == 3,
+                    "Dragging pivot close to START snaps cleanly to START");
+
+            // (b) Drag P1 close to P0's shadow bar at 6.0s -> snaps cleanly to shadow bar 6.0s
+            auto r_sh = stem::preview_drag_bar_pivot(bg, 1, 6.07, 24.0, 1.0, 22.0, 0.14, 0.11, false, 1.0, out);
+            require(r_sh.snap_kind == stem::PivotDragSnapKind::ShadowBar &&
+                        std::abs(r_sh.applied_time_sec - 6.0) < 1e-6 && out.bar_pivots.size() == 3,
+                    "Dragging pivot close to shadow bar marker snaps cleanly to shadow bar");
+
+            // (c) Drag P0 (120 BPM, 4/4) into P1 (150 BPM, 3/4 at 10.0s) -> deletes P1 (non-dragged!), keeps P0's 120 BPM 4/4 at 10.0s
+            auto r_m01 = stem::preview_drag_bar_pivot(bg, 0, 9.92, 24.0, 1.0, 22.0, 0.14, 0.11, false, 1.0, out);
+            require(r_m01.snap_kind == stem::PivotDragSnapKind::OtherPivotMerge &&
+                        r_m01.merged_orig_index == 1 && out.bar_pivots.size() == 2 &&
+                        std::abs(out.bar_pivots[r_m01.new_pivot_index].time_sec - 10.0) < 1e-6 &&
+                        std::abs(out.bar_pivots[r_m01.new_pivot_index].bpm - 120.0) < 1e-3 &&
+                        out.bar_pivots[r_m01.new_pivot_index].beats_per_bar == 4,
+                    "Dragging P0 into P1 must delete P1 and preserve P0's BPM & meter at P1's position");
+
+            // (d) Reverse direction: drag P1 (150 BPM, 3/4) into P0 (120 BPM, 4/4 at 2.0s) -> deletes P0, keeps P1's 150 BPM 3/4 at 2.0s!
+            auto r_m10 = stem::preview_drag_bar_pivot(bg, 1, 2.08, 24.0, 1.0, 22.0, 0.14, 0.11, false, 1.0, out);
+            require(r_m10.snap_kind == stem::PivotDragSnapKind::OtherPivotMerge &&
+                        r_m10.merged_orig_index == 0 && out.bar_pivots.size() == 2 &&
+                        std::abs(out.bar_pivots[r_m10.new_pivot_index].time_sec - 2.0) < 1e-6 &&
+                        std::abs(out.bar_pivots[r_m10.new_pivot_index].bpm - 150.0) < 1e-3 &&
+                        out.bar_pivots[r_m10.new_pivot_index].beats_per_bar == 3,
+                    "Dragging P1 into P0 must delete P0 and preserve P1's BPM & meter at P0's position");
+
+            // (e) Ctrl+Drag P0 (120 BPM -> 0.50s/beat) to 3.42s -> snaps to 3.50s (+3 beats on P0's BPM grid)
+            auto r_ctrl = stem::preview_drag_bar_pivot(bg, 0, 3.42, 24.0, 1.0, 22.0, 0.14, 0.11, true, 1.0, out);
+            require(r_ctrl.snap_kind == stem::PivotDragSnapKind::BpmGrid &&
+                        std::abs(r_ctrl.applied_time_sec - 3.5) < 1e-6 && out.bar_pivots.size() == 3,
+                    "Ctrl+Drag must snap to dragged pivot's own BPM grid");
+
+            // (f) Ctrl+Drag P0 directly onto P1 (10.0s) -> MUST IGNORE P1 for merging (all 3 pivots preserved!)
+            auto r_ctrl_nomerge = stem::preview_drag_bar_pivot(bg, 0, 10.0, 24.0, 1.0, 22.0, 0.14, 0.11, true, 1.0, out);
+            require(r_ctrl_nomerge.snap_kind == stem::PivotDragSnapKind::BpmGrid &&
+                        out.bar_pivots.size() == 3 &&
+                        std::abs(r_ctrl_nomerge.applied_time_sec - 10.0) >= 0.15,
+                    "Ctrl+Drag onto another pivot must NOT merge/delete that pivot");
+        }
+
+        // 2c. Auto-Align Pivot to Transients (recovers exact offset & BPM from misaligned pivot + ignores silence)
+        {
+            constexpr int kSr = 44100;
+            const double true_t0  = 0.735;
+            const double true_bpm = 123.45;
+            const double beat_s   = 60.0 / true_bpm;
+            const int    n_bars   = 12;
+            const double dur_s    = true_t0 + static_cast<double>(n_bars * 4 + 2) * beat_s;
+            const size_t total_n  = static_cast<size_t>(std::ceil(dur_s * kSr));
+
+            stem::StereoBuffer mix;
+            mix.sample_rate = kSr;
+            mix.left.assign(total_n, 0.0f);
+            mix.right.assign(total_n, 0.0f);
+
+            // Sustained soft pad underneath + crisp drum/strum transients on every beat edge
+            for (size_t i = 0; i < total_n; ++i) {
+                const double t = static_cast<double>(i) / kSr;
+                const float pad = 0.05f * static_cast<float>(std::sin(2.0 * 3.14159265 * 220.0 * t));
+                mix.left[i] = mix.right[i] = pad;
+            }
+            for (int b = 0; b < n_bars * 4; ++b) {
+                const double bt    = true_t0 + static_cast<double>(b) * beat_s;
+                const size_t start = static_cast<size_t>(std::llround(bt * kSr));
+                const bool   is_db = (b % 4 == 0);
+                const bool   is_sn = (b % 4 == 1 || b % 4 == 3);
+                const size_t len   = std::min<size_t>(static_cast<size_t>(0.08 * kSr), total_n - start);
+                for (size_t k = 0; k < len; ++k) {
+                    const double lt  = static_cast<double>(k) / kSr;
+                    const float  env = static_cast<float>(std::exp(-lt / (is_db ? 0.025 : 0.015)));
+                    float v = 0.0f;
+                    if (is_db) {
+                        v = 0.70f * env * static_cast<float>(std::sin(2.0 * 3.14159265 * 85.0 * lt) +
+                                                             0.45 * std::sin(2.0 * 3.14159265 * 950.0 * lt));
+                    } else if (is_sn) {
+                        v = 0.50f * env * static_cast<float>(std::sin(2.0 * 3.14159265 * 240.0 * lt) +
+                                                             0.55 * std::sin(2.0 * 3.14159265 * 2600.0 * lt));
+                    } else {
+                        v = 0.35f * env * static_cast<float>(std::sin(2.0 * 3.14159265 * 1400.0 * lt));
+                    }
+                    mix.left[start + k]  += v;
+                    mix.right[start + k] += v;
+                }
+            }
+
+            // Deliberately misalign pivot by +75 ms offset and -1.85 BPM!
+            stem::BeatGrid bg;
+            bg.beats_per_bar = 4;
+            bg.beat_unit     = 4;
+            bg.bar_pivots    = {{true_t0 + 0.075, true_bpm - 1.85, 4, 4}};
+            stem::rebuild_grid_from_pivots(bg, dur_s, true);
+
+            const auto ares = stem::auto_align_pivot_to_transients(bg, 0, mix, 0.0, dur_s, true);
+            std::cout << "  [BEAT ALIGN] " << (ares.old_time_sec * 1000.0) << "ms -> " << (ares.new_time_sec * 1000.0)
+                      << "ms (true " << (true_t0 * 1000.0) << "ms), "
+                      << ares.old_bpm << " -> " << ares.new_bpm << " BPM (true " << true_bpm << "), "
+                      << ares.bars_aligned << "/" << ares.bars_checked << " bars\n";
+            require(ares.applied, "Auto-align must apply when pivot is misaligned");
+            require(std::abs(ares.new_time_sec - true_t0) < 0.009,
+                    "Auto-align must recover beat-edge offset within 9 ms");
+            require(std::abs(ares.new_bpm - true_bpm) < 0.15,
+                    "Auto-align must recover true BPM within 0.15 BPM");
+            require(ares.bars_aligned >= n_bars - 1,
+                    "Auto-align must lock almost all shadow bars onto beat edges");
+
+            // Silent buffer must NOT apply noisy random drift
+            stem::StereoBuffer silent;
+            silent.sample_rate = kSr;
+            silent.left.assign(kSr * 8, 0.0f);
+            silent.right.assign(kSr * 8, 0.0f);
+            stem::BeatGrid sbg;
+            sbg.bar_pivots = {{0.5, 120.0, 4, 4}};
+            stem::rebuild_grid_from_pivots(sbg, 8.0, true);
+            const auto sres = stem::auto_align_pivot_to_transients(sbg, 0, silent, 0.0, 8.0, true);
+            require(!sres.applied, "Auto-align on pure silence must be a clean no-op");
+        }
+
         // 3. Test .stem binary bundle (STEMPJ02) & JSON project round-trip
         stem::StemProject proj;
         proj.session = session;
@@ -599,6 +735,36 @@ int main(int argc, char** argv) {
             ui_b.render_frame();
             ImGui::Render();
             require(ImGui::GetDrawData()->TotalVtxCount > 200, "Restored Studio UI renders cleanly");
+
+            // 7b2. Async startup restore: returns immediately, renders loading UI on Frame 1, and finishes cleanly
+            stem::AudioEngine eng_async(44100);
+            stem::WorkstationUI ui_async(eng_async, models_dir, 0, false);
+            ui_async.enable_state_persistence(state_dir);
+            require(ui_async.start_restore_last_state_async(true), "Async startup restore must launch in background");
+            io.DeltaTime = 1.0f / 60.0f;
+            ImGui::NewFrame();
+            ui_async.render_frame();
+            ImGui::Render();
+            require(ImGui::GetDrawData()->TotalVtxCount > 100, "Startup loading frame renders visible progress UI");
+            ui_async.wait_for_worker();
+            require(ui_async.active_view_stage() == stem::WorkflowStage::Studio, "Async restore lands in Studio view");
+            require(ui_async.project().ui.selected_stem == stem::StemKind::Bass, "Async restore preserves selected stem");
+            require(std::abs(ui_async.project().ui.timeline_px_per_sec - 175.0f) < 1e-3f, "Async restore preserves zoom");
+            require(std::abs(eng_async.position_seconds() - 1.25) < 0.02, "Async restore preserves playhead");
+            require(!ui_async.project().session.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].empty(),
+                    "Async restore loads separated Drums stem");
+
+            // 7b3. Closing the app while startup restore is still running must NOT wipe saved session on disk!
+            stem::AudioEngine eng_abort(44100);
+            stem::WorkstationUI ui_abort(eng_abort, models_dir, 0, false);
+            ui_abort.enable_state_persistence(state_dir);
+            require(ui_abort.start_restore_last_state_async(true), "Async restore starts before simulated immediate close");
+            ui_abort.cancel_active_job();
+            ui_abort.shutdown_gracefully();
+            ui_abort.save_last_state(&win_max, true);
+            const auto after_abort = stem::load_last_state(state_dir, false);
+            require(after_abort.has_value() && after_abort->has_session,
+                    "Closing mid-restore must preserve existing saved session in last_state.json");
         }
         {
             // 7c. Stage 1 graceful fallback when original audio file was deleted and no source.bin cache exists
@@ -724,6 +890,80 @@ int main(int argc, char** argv) {
                     ImGui::Render();
                 }
                 assert_fixed_panels_clean("WithOpenRecentToolbar");
+            }
+        }
+
+        // 8b. Auto-apply suggested guitar capo or tuning once >= 8 chords OR >= 50% of song is processed
+        {
+            auto make_chord_ev = [](int root_pc, const char* qual, double t0, double t1) {
+                stem::ChordEvent c;
+                c.root_pc   = root_pc;
+                c.bass_pc   = root_pc;
+                c.quality   = qual;
+                c.start_sec = t0;
+                c.end_sec   = t1;
+                return c;
+            };
+
+            // (a) Bb Major progression (suggests Standard + Capo 3):
+            //     4 chords at 25% progress -> must NOT trigger yet; 8 chords at 30% -> MUST trigger Capo 3!
+            {
+                stem::AudioEngine ag_eng(44100);
+                stem::WorkstationUI ag_ui(ag_eng, models_dir, 0, false);
+                stem::StemProject p;
+                p.session.workflow_stage = stem::WorkflowStage::Studio;
+                p.session.duration_sec   = 60.0;
+                p.session.harmony.analyzed     = true;
+                p.session.harmony.key.tonic_pc = 10; // Bb
+                p.session.harmony.key.mode     = stem::ScaleMode::Ionian;
+                for (int i = 0; i < 4; ++i) {
+                    static constexpr int kRoots[4] = {10, 5, 7, 3};
+                    static const char*   kQuals[4] = {"", "", "m", ""};
+                    p.session.harmony.chords.push_back(make_chord_ev(kRoots[i], kQuals[i], i * 2.0, (i + 1) * 2.0));
+                }
+                ag_ui.set_project(p, {}, false);
+                require(!ag_ui.maybe_auto_apply_guitar_setup(false, 0.25),
+                        "Auto guitar setup must wait when < 8 chords and < 50% of song processed");
+                require(ag_ui.project().ui.guitar_capo_fret == 0 && ag_ui.project().ui.guitar_tuning == 0,
+                        "Capo & tuning stay at default before threshold is met");
+
+                // Add 4 more chords (total 8 chords at 27% processed) -> triggers immediately!
+                for (int i = 4; i < 8; ++i) {
+                    static constexpr int kRoots[4] = {10, 5, 7, 3};
+                    static const char*   kQuals[4] = {"", "", "m", ""};
+                    p.session.harmony.chords.push_back(make_chord_ev(kRoots[i % 4], kQuals[i % 4], i * 2.0, (i + 1) * 2.0));
+                }
+                ag_ui.set_project(p, {}, false);
+                std::string note;
+                require(ag_ui.maybe_auto_apply_guitar_setup(false, 0.27, &note),
+                        "Auto guitar setup triggers immediately once >= 8 chords are analyzed");
+                require(ag_ui.project().ui.guitar_capo_fret == 3 &&
+                            ag_ui.project().ui.guitar_tuning == static_cast<int>(stem::GuitarTuning::Standard),
+                        "Bb Major auto-switches to Standard + Capo 3");
+            }
+
+            // (b) F# Major / Eb Minor progression (4 chords < 8, but >= 50% processed -> auto-switches to Eb Standard!)
+            {
+                stem::AudioEngine ag_eng(44100);
+                stem::WorkstationUI ag_ui(ag_eng, models_dir, 0, false);
+                stem::StemProject p;
+                p.session.workflow_stage = stem::WorkflowStage::Studio;
+                p.session.duration_sec   = 32.0;
+                p.session.harmony.analyzed     = true;
+                p.session.harmony.key.tonic_pc = 6; // F#
+                p.session.harmony.key.mode     = stem::ScaleMode::Ionian;
+                p.session.harmony.chords = {
+                    make_chord_ev(6,  "",  0.0,  4.0),
+                    make_chord_ev(1,  "",  4.0,  8.0),
+                    make_chord_ev(3,  "m", 8.0, 12.0),
+                    make_chord_ev(11, "", 12.0, 16.0),
+                };
+                ag_ui.set_project(p, {}, false);
+                require(ag_ui.maybe_auto_apply_guitar_setup(false, 0.50),
+                        "Auto guitar setup triggers at >= 50% processed even when chord count < 8");
+                require(ag_ui.project().ui.guitar_tuning == static_cast<int>(stem::GuitarTuning::HalfStepDown) &&
+                            ag_ui.project().ui.guitar_capo_fret == 0,
+                        "F#-C#-D#m-B auto-switches to Eb Standard (Capo 0)");
             }
         }
 
@@ -1098,6 +1338,275 @@ int main(int argc, char** argv) {
         }
 
         ImGui::DestroyContext();
+
+        // 13. Post-DSP Dry Metronome + Stem-Aware 3-Bus Pitch/Time Quality & Exact Alignment Tests
+        {
+            const int sr = 44100;
+            constexpr double kTwoPiT = 6.28318530717958647692;
+
+            // Single-frequency DFT magnitude (Goertzel-equivalent) on interleaved or planar floats
+            auto dft_mag = [&](const float* data, size_t n_frames, size_t stride, double freq_hz) -> double {
+                double re = 0.0, im = 0.0;
+                const double w = kTwoPiT * freq_hz / static_cast<double>(sr);
+                for (size_t i = 0; i < n_frames; ++i) {
+                    // Hann window to suppress spectral leakage
+                    const double win = 0.5 * (1.0 - std::cos(kTwoPiT * static_cast<double>(i) / static_cast<double>(std::max<size_t>(1, n_frames - 1))));
+                    const double x   = static_cast<double>(data[i * stride]) * win;
+                    const double ph  = w * static_cast<double>(i);
+                    re += x * std::cos(ph);
+                    im -= x * std::sin(ph);
+                }
+                return std::hypot(re, im) / static_cast<double>(std::max<size_t>(1, n_frames));
+            };
+
+            // 13a. Dry Metronome: unaffected by -5 st transpose AND 0.75x / 1.25x speed!
+            for (const float test_spd : {1.0f, 0.75f, 1.25f}) {
+                const float test_st = -5.0f;
+                stem::StemSession ms;
+                ms.sample_rate = sr;
+                const size_t n_f = static_cast<size_t>(sr * 4);
+                ms.trimmed_source_audio.sample_rate = sr;
+                ms.trimmed_source_audio.left.assign(n_f, 0.0f);
+                ms.trimmed_source_audio.right.assign(n_f, 0.0f);
+                for (auto& sb : ms.stems_audio) {
+                    sb.sample_rate = sr;
+                    sb.left.assign(n_f, 0.0f);
+                    sb.right.assign(n_f, 0.0f);
+                }
+                ms.beat_grid.median_bpm    = 120.0;
+                ms.beat_grid.beats_per_bar = 4;
+                ms.beat_grid.beats_sec     = {0.50, 1.00, 1.50, 2.00, 2.50, 3.00};
+                ms.beat_grid.downbeats_sec = {0.50, 2.50};
+
+                stem::AudioEngine eng(sr);
+                eng.load_session(ms);
+                eng.set_metronome(true);
+                eng.set_metronome_volume(1.5f);
+                eng.set_master_gain(1.0f);
+                eng.set_speed(test_spd);
+                eng.set_transpose(test_st);
+                eng.play();
+
+                const size_t render_n = static_cast<size_t>(sr * 2.5);
+                std::vector<float> out(render_n * 2, 0.0f);
+                for (size_t off = 0; off < render_n; off += 512) {
+                    const uint32_t blk = static_cast<uint32_t>(std::min<size_t>(512, render_n - off));
+                    eng.render_frames(out.data() + off * 2, blk);
+                }
+
+                // Locate first two distinct click onsets (downbeat at 0.50s, offbeat at 1.00s)
+                std::vector<size_t> click_onsets;
+                for (size_t i = 0; i < render_n; ++i) {
+                    if (std::abs(out[i * 2]) > 0.08f) {
+                        if (click_onsets.empty() || i > click_onsets.back() + static_cast<size_t>(sr * 0.20)) {
+                            click_onsets.push_back(i);
+                        }
+                    }
+                }
+                require(click_onsets.size() >= 2, "Dry metronome rendered at least 2 clicks under speed+transpose");
+
+                const double shift_ratio = std::pow(2.0, static_cast<double>(test_st) / 12.0);
+                const size_t win_n       = 882; // 20 ms analysis window
+                const size_t db_pos      = click_onsets[0];
+                const size_t ob_pos      = click_onsets[1];
+                require(ob_pos + win_n <= render_n, "Click analysis window inside rendered buffer");
+
+                const double db_dry     = dft_mag(out.data() + db_pos * 2, win_n, 2, 1320.0);
+                const double db_shifted = dft_mag(out.data() + db_pos * 2, win_n, 2, 1320.0 * shift_ratio);
+                const double ob_dry     = dft_mag(out.data() + ob_pos * 2, win_n, 2, 880.0);
+                const double ob_shifted = dft_mag(out.data() + ob_pos * 2, win_n, 2, 880.0 * shift_ratio);
+                require(db_dry > db_shifted * 10.0, "Downbeat metronome click stays at dry 1320 Hz (NOT pitch-shifted!)");
+                require(ob_dry > ob_shifted * 10.0, "Offbeat metronome click stays at dry 880 Hz (NOT pitch-shifted!)");
+
+                const double measured_dt_sec = static_cast<double>(ob_pos - db_pos) / static_cast<double>(sr);
+                const double expected_dt_sec = 0.50 / static_cast<double>(test_spd);
+                require(std::abs(measured_dt_sec - expected_dt_sec) < 0.0025,
+                        "Dry metronome inter-beat spacing accurately tracks playback speed");
+            }
+
+            // 13b. Exact latency alignment across Drums, Keys, Vocals, and Dry Metronome (< 3 ms!)
+            //      Tested in BOTH ThreeBusDryDrums (speed=1.0, -4st) and ThreeBusAllStretch (speed=0.80, -4st)!
+            for (const float test_spd : {1.0f, 0.80f}) {
+                const float test_st = -4.0f;
+                stem::StemSession as;
+                as.sample_rate = sr;
+                const size_t n_f = static_cast<size_t>(sr * 3);
+                const size_t burst_center = static_cast<size_t>(sr * 0.80);
+                const int    burst_half   = static_cast<int>(sr * 0.006); // 12 ms symmetric Hann burst
+
+                as.trimmed_source_audio.sample_rate = sr;
+                as.trimmed_source_audio.left.assign(n_f, 0.0f);
+                as.trimmed_source_audio.right.assign(n_f, 0.0f);
+                for (auto& sb : as.stems_audio) {
+                    sb.sample_rate = sr;
+                    sb.left.assign(n_f, 0.0f);
+                    sb.right.assign(n_f, 0.0f);
+                }
+
+                auto write_burst = [&](stem::StemKind k, double freq_hz) {
+                    auto& sb = as.stems_audio[static_cast<size_t>(k)];
+                    for (int d = -burst_half; d <= burst_half; ++d) {
+                        const double u   = static_cast<double>(d + burst_half) / static_cast<double>(2 * burst_half);
+                        const double win = 0.5 * (1.0 - std::cos(kTwoPiT * u));
+                        const float  v   = static_cast<float>(0.65 * win * std::sin(kTwoPiT * freq_hz * static_cast<double>(d) / sr));
+                        sb.left[burst_center + static_cast<size_t>(d)]  = v;
+                        sb.right[burst_center + static_cast<size_t>(d)] = v;
+                    }
+                };
+                write_burst(stem::StemKind::Drums,  1000.0);
+                write_burst(stem::StemKind::Keys,   440.0);
+                write_burst(stem::StemKind::Vocals, 660.0);
+
+                as.beat_grid.median_bpm    = 120.0;
+                as.beat_grid.beats_per_bar = 4;
+                as.beat_grid.beats_sec     = {0.80};
+                as.beat_grid.downbeats_sec = {0.80};
+
+                auto measure_bus_arrival_sec = [&](int solo_stem, bool with_metro) -> double {
+                    stem::StemSession tmp = as;
+                    for (int s = 0; s < stem::kNumStems; ++s) {
+                        tmp.track_mixer[static_cast<size_t>(s)].mute = (s != solo_stem);
+                    }
+                    stem::AudioEngine eng(sr);
+                    eng.load_session(tmp);
+                    eng.set_metronome(with_metro);
+                    eng.set_metronome_volume(1.5f);
+                    eng.set_master_gain(1.0f);
+                    eng.set_speed(test_spd);
+                    eng.set_transpose(test_st);
+                    eng.play();
+
+                    const size_t render_n = static_cast<size_t>(sr * 1.8);
+                    std::vector<float> out(render_n * 2, 0.0f);
+                    for (size_t off = 0; off < render_n; off += 512) {
+                        const uint32_t blk = static_cast<uint32_t>(std::min<size_t>(512, render_n - off));
+                        eng.render_frames(out.data() + off * 2, blk);
+                    }
+
+                    if (with_metro) {
+                        // First sample crossing 15% of max click amplitude = exact click onset
+                        float mx = 0.0f;
+                        for (size_t i = 0; i < render_n; ++i) mx = std::max(mx, std::abs(out[i * 2]));
+                        require(mx > 0.1f, "Alignment test metronome rendered audible click");
+                        for (size_t i = 0; i < render_n; ++i) {
+                            if (std::abs(out[i * 2]) > mx * 0.15f) {
+                                return static_cast<double>(i) / static_cast<double>(sr);
+                            }
+                        }
+                        return -1.0;
+                    }
+                    // Energy centroid of the rendered symmetric burst
+                    double num = 0.0, den = 0.0;
+                    for (size_t i = 0; i < render_n; ++i) {
+                        const double e = static_cast<double>(out[i * 2]) * static_cast<double>(out[i * 2]);
+                        num += static_cast<double>(i) * e;
+                        den += e;
+                    }
+                    require(den > 1e-3, "Alignment test bus produced audible burst");
+                    return (num / den) / static_cast<double>(sr);
+                };
+
+                const double t_drum  = measure_bus_arrival_sec(static_cast<int>(stem::StemKind::Drums),  false);
+                const double t_keys  = measure_bus_arrival_sec(static_cast<int>(stem::StemKind::Keys),   false);
+                const double t_voc   = measure_bus_arrival_sec(static_cast<int>(stem::StemKind::Vocals), false);
+                const double t_metro = measure_bus_arrival_sec(-1, true);
+
+                std::cout << "[stem_test_studio] Alignment (spd=" << test_spd << ", st=" << test_st << "): "
+                          << "drum=" << t_drum << "s keys=" << t_keys << "s voc=" << t_voc
+                          << "s metro=" << t_metro << "s\n";
+                require(std::abs(t_metro - t_drum) < 0.003, "Dry metronome aligns within 3 ms of Drums");
+                require(std::abs(t_keys - t_drum)  < 0.005, "Harmonic bus aligns within 5 ms of Drums");
+                require(std::abs(t_voc - t_drum)   < 0.005, "Vocal bus aligns within 5 ms of Drums");
+            }
+
+            // 13c. Stem-Aware Pitch Separation: Drums NEVER pitch-shifted, Keys & Vocals cleanly shifted down -4 st!
+            //      Verified for BOTH real-time AudioEngine (1.0x and 0.80x) AND offline render_studio_mixdown()!
+            {
+                const float test_st    = -4.0f;
+                const double shift_rat = std::pow(2.0, static_cast<double>(test_st) / 12.0);
+                const size_t n_f       = static_cast<size_t>(sr * 2);
+
+                stem::StemSession ps;
+                ps.sample_rate = sr;
+                ps.trimmed_source_audio.sample_rate = sr;
+                ps.trimmed_source_audio.left.assign(n_f, 0.0f);
+                ps.trimmed_source_audio.right.assign(n_f, 0.0f);
+                for (auto& sb : ps.stems_audio) {
+                    sb.sample_rate = sr;
+                    sb.left.assign(n_f, 0.0f);
+                    sb.right.assign(n_f, 0.0f);
+                }
+                for (size_t i = 0; i < n_f; ++i) {
+                    const double t = static_cast<double>(i) / static_cast<double>(sr);
+                    const float vd = static_cast<float>(0.30 * std::sin(kTwoPiT * 1000.0 * t));
+                    const float vk = static_cast<float>(0.30 * std::sin(kTwoPiT * 440.0 * t));
+                    const float vv = static_cast<float>(0.30 * std::sin(kTwoPiT * 660.0 * t));
+                    ps.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].left[i]  = vd;
+                    ps.stems_audio[static_cast<size_t>(stem::StemKind::Drums)].right[i] = vd;
+                    ps.stems_audio[static_cast<size_t>(stem::StemKind::Keys)].left[i]   = vk;
+                    ps.stems_audio[static_cast<size_t>(stem::StemKind::Keys)].right[i]  = vk;
+                    ps.stems_audio[static_cast<size_t>(stem::StemKind::Vocals)].left[i] = vv;
+                    ps.stems_audio[static_cast<size_t>(stem::StemKind::Vocals)].right[i]= vv;
+                }
+
+                // Real-time AudioEngine check at speed=1.0 (dry Drums bypass) AND speed=0.80 (stretched un-pitched Drums)
+                for (const float test_spd : {1.0f, 0.80f}) {
+                    stem::AudioEngine eng(sr);
+                    eng.load_session(ps);
+                    eng.set_metronome(false);
+                    eng.set_master_gain(1.0f);
+                    eng.set_speed(test_spd);
+                    eng.set_transpose(test_st);
+                    eng.play();
+
+                    const size_t render_n = static_cast<size_t>(sr * 1.4);
+                    std::vector<float> out(render_n * 2, 0.0f);
+                    for (size_t off = 0; off < render_n; off += 512) {
+                        const uint32_t blk = static_cast<uint32_t>(std::min<size_t>(512, render_n - off));
+                        eng.render_frames(out.data() + off * 2, blk);
+                    }
+
+                    // Analyze steady-state middle segment [0.5s .. 1.1s]
+                    const size_t a0 = static_cast<size_t>(sr * 0.5);
+                    const size_t an = static_cast<size_t>(sr * 0.6);
+                    const double drum_orig  = dft_mag(out.data() + a0 * 2, an, 2, 1000.0);
+                    const double drum_shift = dft_mag(out.data() + a0 * 2, an, 2, 1000.0 * shift_rat);
+                    const double keys_orig  = dft_mag(out.data() + a0 * 2, an, 2, 440.0);
+                    const double keys_shift = dft_mag(out.data() + a0 * 2, an, 2, 440.0 * shift_rat);
+                    const double voc_orig   = dft_mag(out.data() + a0 * 2, an, 2, 660.0);
+                    const double voc_shift  = dft_mag(out.data() + a0 * 2, an, 2, 660.0 * shift_rat);
+
+                    require(drum_orig  > drum_shift * 10.0, "Real-time 3-bus Drums stay un-pitched (1000 Hz)");
+                    require(keys_shift > keys_orig  * 10.0, "Real-time 3-bus Harmonic Keys shift cleanly down -4 st");
+                    require(voc_shift  > voc_orig   * 10.0, "Real-time 3-bus Vocals shift cleanly down -4 st");
+                }
+
+                // Offline render_studio_mixdown() check (speed=1.0 and speed=0.85)
+                for (const float test_spd : {1.0f, 0.85f}) {
+                    stem::MasterPlaybackState mst = ps.master;
+                    mst.speed               = test_spd;
+                    mst.transpose_semitones = test_st;
+                    mst.preserve_formants   = true;
+                    mst.master_gain         = 1.0f;
+                    const auto mix = stem::render_studio_mixdown(
+                        ps.stems_audio, ps.stem_duck_regions, ps.track_mixer, mst,
+                        stem::ExportPreset::CustomMix, 0.0, 0.0, true);
+                    require(mix.num_frames() > static_cast<size_t>(sr * 1.4), "Offline 3-bus mixdown has expected length");
+                    const size_t a0 = static_cast<size_t>(sr * 0.4);
+                    const size_t an = static_cast<size_t>(sr * 0.6);
+                    const double drum_orig  = dft_mag(mix.left.data() + a0, an, 1, 1000.0);
+                    const double drum_shift = dft_mag(mix.left.data() + a0, an, 1, 1000.0 * shift_rat);
+                    const double keys_orig  = dft_mag(mix.left.data() + a0, an, 1, 440.0);
+                    const double keys_shift = dft_mag(mix.left.data() + a0, an, 1, 440.0 * shift_rat);
+                    const double voc_orig   = dft_mag(mix.left.data() + a0, an, 1, 660.0);
+                    const double voc_shift  = dft_mag(mix.left.data() + a0, an, 1, 660.0 * shift_rat);
+
+                    require(drum_orig  > drum_shift * 10.0, "Offline 3-bus mixdown keeps Drums un-pitched (1000 Hz)");
+                    require(keys_shift > keys_orig  * 10.0, "Offline 3-bus mixdown shifts Keys cleanly down -4 st");
+                    require(voc_shift  > voc_orig   * 10.0, "Offline 3-bus mixdown shifts Vocals cleanly down -4 st");
+                }
+            }
+        }
 
         std::filesystem::remove_all(tmp_dir);
         std::cout << "[stem_test_studio] ALL M1 STUDIO WORKSTATION TESTS PASSED!\n";

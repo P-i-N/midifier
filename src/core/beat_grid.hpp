@@ -94,6 +94,65 @@ void move_bar_pivot(
     double    duration_sec,
     bool      dynamic_tempo = true);
 
+enum class PivotDragSnapKind : int {
+    None = 0,
+    OtherPivotMerge, // Snapped onto another pivot -> non-dragged pivot deleted
+    ShadowBar,       // Snapped onto a bar/shadow marker
+    StartMarker,     // Snapped onto song START marker
+    EndMarker,       // Snapped onto song END marker
+    BpmGrid,         // Ctrl-drag: snapped to dragged pivot's own BPM grid (ignoring other pivots for merging)
+};
+
+struct PivotDragResult {
+    size_t            new_pivot_index   = 0;
+    double            applied_time_sec  = 0.0;
+    PivotDragSnapKind snap_kind         = PivotDragSnapKind::None;
+    int               merged_orig_index = -1;
+    int               snapped_bar_num   = 0;
+    double            grid_step_offset  = 0.0;
+};
+
+// Recompute `out_grid` from pre-drag snapshot `orig_grid` while dragging `orig_pivot_index` to `raw_time_sec`:
+// - If `ctrl_bpm_grid_snap` is true: snaps strictly to the dragged pivot's own BPM grid (`bpm_grid_step_beats`
+//   beats per step) and ignores other pivots for merging (never deleting them).
+// - Otherwise: snaps to nearby markers (`pivot_snap_tol_sec` for other pivots -> deletes the non-dragged pivot
+//   and places the dragged pivot there; `marker_snap_tol_sec` for START/END/shadow markers).
+PivotDragResult preview_drag_bar_pivot(
+    const BeatGrid& orig_grid,
+    size_t          orig_pivot_index,
+    double          raw_time_sec,
+    double          duration_sec,
+    double          song_start_sec,
+    double          song_end_sec,
+    double          pivot_snap_tol_sec,
+    double          marker_snap_tol_sec,
+    bool            ctrl_bpm_grid_snap,
+    double          bpm_grid_step_beats,
+    BeatGrid&       out_grid,
+    bool            dynamic_tempo = true);
+
+struct PivotAutoAlignResult {
+    bool   applied      = false;
+    double old_time_sec = 0.0;
+    double new_time_sec = 0.0;
+    double old_bpm      = 120.0;
+    double new_bpm      = 120.0;
+    int    bars_checked = 0;
+    int    bars_aligned = 0;
+    double score_before = 0.0;
+    double score_after  = 0.0;
+};
+
+// Micro-adjusts pivot `pivot_index`'s offset and BPM so its bars and shadow beats lock onto
+// acoustic beat edges (left-to-right multi-band onset energy rises) across its owned span.
+PivotAutoAlignResult auto_align_pivot_to_transients(
+    BeatGrid&           grid,
+    size_t              pivot_index,
+    const StereoBuffer& source_audio,
+    double              song_start_sec = 0.0,
+    double              song_end_sec   = -1.0,
+    bool                dynamic_tempo  = true);
+
 void adjust_pivot_bpm_from_shadow(
     BeatGrid& grid,
     size_t    pivot_index,

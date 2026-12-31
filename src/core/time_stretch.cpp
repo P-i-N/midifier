@@ -398,29 +398,72 @@ StereoBuffer pitch_time_process_stereo(
     float               transpose_semitones,
     bool                preserve_formants,
     float               formant_shift_semi,
-    float               formant_base_hz) {
+    float               formant_base_hz,
+    PitchTimeProfile    profile) {
     if (src.empty() || src.sample_rate <= 0) return src;
     speed = std::clamp(speed, 0.25f, 4.0f);
+
+    // Drums are unpitched percussion: NEVER pitch-shift or formant-warp drums!
+    const float eff_transpose = (profile == PitchTimeProfile::Drums) ? 0.0f : transpose_semitones;
+    const bool  eff_preserve_formants = (profile == PitchTimeProfile::Vocal) && preserve_formants;
+    const float eff_formant_shift     = (profile == PitchTimeProfile::Drums) ? 0.0f : formant_shift_semi;
+
     const bool identity_speed   = std::abs(speed - 1.0f) < 1e-4f;
-    const bool identity_pitch   = std::abs(transpose_semitones) < 1e-4f;
-    const bool identity_formant = std::abs(formant_shift_semi) < 1e-4f;
+    const bool identity_pitch   = std::abs(eff_transpose) < 1e-4f;
+    const bool identity_formant = std::abs(eff_formant_shift) < 1e-4f;
     if (identity_speed && identity_pitch && identity_formant) {
         return src;
     }
 
     const size_t n_in  = src.num_frames();
     const size_t n_out = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(n_in) / static_cast<double>(speed))));
+    const float  sr_f  = static_cast<float>(src.sample_rate);
 
     signalsmith::stretch::SignalsmithStretch<float> stretch(42);
-    stretch.presetDefault(2, static_cast<float>(src.sample_rate), false);
-    if (!identity_pitch) {
-        stretch.setTransposeSemitones(transpose_semitones);
+    float tonality_limit_hz = 8000.0f;
+    switch (profile) {
+        case PitchTimeProfile::Drums:
+            // Crisp transient-preserving short window (60ms / 15ms, 4x overlap)
+            stretch.configure(2, std::max(256, static_cast<int>(std::lround(sr_f * 0.060f))),
+                              std::max(64, static_cast<int>(std::lround(sr_f * 0.015f))), false);
+            tonality_limit_hz = 0.0f;
+            break;
+        case PitchTimeProfile::Vocal:
+            // Smooth vocal window (100ms / 20ms, 5x overlap)
+            stretch.configure(2, std::max(512, static_cast<int>(std::lround(sr_f * 0.100f))),
+                              std::max(128, static_cast<int>(std::lround(sr_f * 0.020f))), false);
+            tonality_limit_hz = 7200.0f;
+            break;
+        case PitchTimeProfile::FullMix:
+            // Balanced unseparated full-band window (120ms / 24ms, 5x overlap)
+            stretch.configure(2, std::max(512, static_cast<int>(std::lround(sr_f * 0.120f))),
+                              std::max(128, static_cast<int>(std::lround(sr_f * 0.024f))), false);
+            tonality_limit_hz = 8000.0f;
+            break;
+        case PitchTimeProfile::Harmonic:
+        default:
+            // High-resolution low-end/chord window (140ms / 28ms, 5x overlap)
+            stretch.configure(2, std::max(512, static_cast<int>(std::lround(sr_f * 0.140f))),
+                              std::max(128, static_cast<int>(std::lround(sr_f * 0.028f))), false);
+            tonality_limit_hz = 8000.0f;
+            break;
     }
-    if (preserve_formants || !identity_formant) {
-        stretch.setFormantSemitones(formant_shift_semi, preserve_formants);
-        if (formant_base_hz > 20.0f) {
-            stretch.setFormantBase(formant_base_hz / static_cast<float>(src.sample_rate));
-        }
+
+    if (!identity_pitch) {
+        const float tonality_norm = (tonality_limit_hz > 0.0f) ? (tonality_limit_hz / sr_f) : 0.0f;
+        stretch.setTransposeSemitones(eff_transpose, tonality_norm);
+    }
+    if (eff_preserve_formants || !identity_formant) {
+        // On Vocals: natural 65% formant preservation (formants drift 35% with pitch) + steady 300 Hz envelope base.
+        // Avoids both "Darth Vader" lowering and hollow/tin-can over-compensation on downward shifts.
+        const float formant_semi = eff_preserve_formants
+                                       ? (eff_formant_shift + eff_transpose * 0.35f)
+                                       : eff_formant_shift;
+        stretch.setFormantSemitones(formant_semi, eff_preserve_formants);
+        const float base_hz = (formant_base_hz > 20.0f) ? formant_base_hz : 300.0f;
+        stretch.setFormantBase(base_hz / sr_f);
+    } else {
+        stretch.setFormantSemitones(0.0f, false);
     }
 
     const int in_lat  = stretch.inputLatency();
