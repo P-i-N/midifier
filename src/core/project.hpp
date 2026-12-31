@@ -17,6 +17,7 @@ struct ProjectUiState {
     double          playhead_sec             = 0.0;
     bool            metronome_enabled        = false;
     float           metronome_volume         = 1.20f;
+    int             metronome_count_in_bars  = 0;
     bool            loop_enabled             = false;
     double          loop_start_sec           = 0.0;
     double          loop_end_sec             = 4.0;

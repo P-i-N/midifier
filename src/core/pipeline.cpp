@@ -34,7 +34,22 @@ double elapsed_sec(std::chrono::steady_clock::time_point t0) {
 }
 
 bool has_manifest(const std::filesystem::path& dir) {
-    return !dir.empty() && std::filesystem::is_regular_file(dir / "manifest.json");
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(dir / "manifest.json", ec) && !ec) {
+        try {
+            std::ifstream ifs(dir / "manifest.json", std::ios::binary);
+            if (ifs) {
+                const auto mj = nlohmann::json::parse(ifs);
+                if (mj.is_object() && mj.contains("files") && mj["files"].is_object() && !mj["files"].empty()) {
+                    return true;
+                }
+            }
+        } catch (...) {
+        }
+    }
+    return std::filesystem::is_regular_file(dir / "beat-this-final0-f16.gguf", ec) &&
+           std::filesystem::is_regular_file(dir / "htdemucs-6s-f16.gguf", ec);
 }
 
 } // namespace
@@ -85,7 +100,7 @@ std::filesystem::path discover_models_dir(const std::filesystem::path& override_
     }
 
     throw std::runtime_error(
-        "Unable to locate models/manifest.json. Run download_models.py next to the binary or pass --models-dir <dir>.");
+        "Unable to locate offline AI models. Open Settings -> Models & Setup in Stem or pass --models-dir <dir>.");
 }
 
 StemSession::StemSession() {
@@ -440,42 +455,25 @@ StemPipeline::StemPipeline(
     check_cancel();
     emit_init(0.10f, "Locating offline GGUF model manifest...");
     models_dir_ = discover_models_dir(cfg_.models_dir);
-    std::ifstream ifs(models_dir_ / "manifest.json");
-    if (!ifs) {
-        throw std::runtime_error("Failed to open " + (models_dir_ / "manifest.json").string());
+    nlohmann::json files = nlohmann::json::object();
+    if (std::filesystem::is_regular_file(models_dir_ / "manifest.json")) {
+        try {
+            std::ifstream ifs(models_dir_ / "manifest.json");
+            if (ifs) {
+                const auto manifest = nlohmann::json::parse(ifs);
+                if (manifest.is_object() && manifest.contains("files") && manifest["files"].is_object()) {
+                    files = manifest["files"];
+                }
+            }
+        } catch (...) {
+        }
     }
-    const auto manifest = nlohmann::json::parse(ifs);
-    const auto& files   = manifest.at("files");
 
     emit_init(0.25f, "Creating ggml-vulkan compute device...");
     engine_ = std::make_unique<VulkanEngine>(cfg_.vulkan_device, cfg_.force_cpu);
 
-    if (files.contains("separator") && files["separator"].contains("path")) {
-        const auto p = models_dir_ / files["separator"].at("path").get<std::string>();
-        if (std::filesystem::is_regular_file(p)) sep_model_path_ = p;
-    }
-    if (sep_model_path_.empty() && std::filesystem::is_regular_file(models_dir_ / "deformer-s-f16.gguf")) {
-        sep_model_path_ = models_dir_ / "deformer-s-f16.gguf";
-    }
-
-    if (files.contains("fast_separator") && files["fast_separator"].contains("path")) {
-        const auto p = models_dir_ / files["fast_separator"].at("path").get<std::string>();
-        if (std::filesystem::is_regular_file(p)) fast_sep_model_path_ = p;
-    }
-    if (fast_sep_model_path_.empty() && std::filesystem::is_regular_file(models_dir_ / "htdemucs-6s-f16.gguf")) {
-        fast_sep_model_path_ = models_dir_ / "htdemucs-6s-f16.gguf";
-    }
-
-    if (files.contains("karaoke_separator") && files["karaoke_separator"].contains("path")) {
-        const auto p = models_dir_ / files["karaoke_separator"].at("path").get<std::string>();
-        if (std::filesystem::is_regular_file(p)) roformer_model_path_ = p;
-    }
-    if (roformer_model_path_.empty() && std::filesystem::is_regular_file(models_dir_ / "mel-band-roformer-vocal-f16.gguf")) {
-        roformer_model_path_ = models_dir_ / "mel-band-roformer-vocal-f16.gguf";
-    }
-
     auto find_manifest_or_fallback = [&](const char* key, const std::vector<const char*>& fallbacks) {
-        if (files.contains(key) && files[key].contains("path")) {
+        if (files.contains(key) && files[key].is_object() && files[key].contains("path")) {
             const auto p = models_dir_ / files[key].at("path").get<std::string>();
             if (std::filesystem::is_regular_file(p)) return p;
         }
@@ -485,14 +483,22 @@ StemPipeline::StemPipeline(
         }
         return std::filesystem::path{};
     };
-    fission_small_model_path_ = find_manifest_or_fallback(
-        "fission_small", {"stem-fission-v1-small-q8_0.gguf", "stem-fission-v1-small-q4_0.gguf"});
-    fission_large_model_path_ = find_manifest_or_fallback(
-        "fission_large", {"stem-fission-v1-large-q8_0.gguf", "stem-fission-v1-large-q4_0.gguf"});
-    fission_dereverb_model_path_ = find_manifest_or_fallback(
-        "fission_dereverb", {"stem-fission-dereverb-v1-large-q8_0.gguf", "stem-fission-dereverb-v1-large-q4_0.gguf"});
-
-    beat_model_path_ = models_dir_ / files.at("beat_tracker").at("path").get<std::string>();
+    sep_model_path_              = find_manifest_or_fallback("separator", {"deformer-s-f16.gguf", "deformer-m-f16.gguf"});
+    fast_sep_model_path_         = find_manifest_or_fallback("fast_separator", {"htdemucs-6s-f16.gguf"});
+    roformer_model_path_         = find_manifest_or_fallback("karaoke_separator", {"mel-band-roformer-vocal-f16.gguf", "mel-band-roformer-vocal-q8_0.gguf"});
+    fission_small_model_path_    = find_manifest_or_fallback("fission_small", {"stem-fission-v1-small-q8_0.gguf", "stem-fission-v1-small-q4_0.gguf"});
+    fission_large_model_path_    = find_manifest_or_fallback("fission_large", {"stem-fission-v1-large-q8_0.gguf", "stem-fission-v1-large-q4_0.gguf"});
+    fission_dereverb_model_path_ = find_manifest_or_fallback("fission_dereverb", {"stem-fission-dereverb-v1-large-q8_0.gguf", "stem-fission-dereverb-v1-large-q4_0.gguf"});
+    beat_model_path_             = find_manifest_or_fallback("beat_tracker", {"beat-this-final0-f16.gguf", "beat-this-small0-f16.gguf"});
+    if (beat_model_path_.empty()) {
+        throw std::runtime_error("Missing required BeatThis! model in " + models_dir_.string() +
+                                 ". Open Settings -> Models & Setup in Stem to install required models.");
+    }
+    if (fast_sep_model_path_.empty() && sep_model_path_.empty() &&
+        fission_small_model_path_.empty() && fission_large_model_path_.empty() && roformer_model_path_.empty()) {
+        throw std::runtime_error("No stem separator model found in " + models_dir_.string() +
+                                 ". Open Settings -> Models & Setup in Stem to install required models.");
+    }
 
     emit_init(1.00f, "Vulkan compute device ready: " + engine_->device_name(), true);
 }
@@ -515,23 +521,34 @@ void StemPipeline::ensure_separator_kind(
     SeparatorKind                    kind,
     const std::atomic<bool>*         cancel_flag,
     PipelineDetailedProgressCallback cb) {
+    auto path_for = [&](SeparatorKind k) -> const std::filesystem::path& {
+        switch (k) {
+            case SeparatorKind::StemFissionSmall: return fission_small_model_path_;
+            case SeparatorKind::StemFissionLarge: return fission_large_model_path_;
+            case SeparatorKind::RoFormerKaraoke:  return roformer_model_path_;
+            case SeparatorKind::DeFormer12:       return sep_model_path_;
+            default:                              return fast_sep_model_path_;
+        }
+    };
+
     SeparatorKind want = kind;
-    if (want == SeparatorKind::StemFissionSmall && fission_small_model_path_.empty()) {
-        if (!fission_large_model_path_.empty()) want = SeparatorKind::StemFissionLarge;
-        else want = !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::DeFormer12;
+    if (want == SeparatorKind::StemFissionSmall && fission_small_model_path_.empty() && !fission_large_model_path_.empty()) {
+        want = SeparatorKind::StemFissionLarge;
+    } else if (want == SeparatorKind::StemFissionLarge && fission_large_model_path_.empty() && !fission_small_model_path_.empty()) {
+        want = SeparatorKind::StemFissionSmall;
     }
-    if (want == SeparatorKind::StemFissionLarge && fission_large_model_path_.empty()) {
-        if (!fission_small_model_path_.empty()) want = SeparatorKind::StemFissionSmall;
-        else want = !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::DeFormer12;
+    if (path_for(want).empty()) {
+        for (SeparatorKind fb : {SeparatorKind::HTDemucs6, SeparatorKind::StemFissionSmall,
+                                 SeparatorKind::DeFormer12, SeparatorKind::RoFormerKaraoke,
+                                 SeparatorKind::StemFissionLarge}) {
+            if (!path_for(fb).empty()) {
+                want = fb;
+                break;
+            }
+        }
     }
-    if (want == SeparatorKind::RoFormerKaraoke && roformer_model_path_.empty()) {
-        want = !fast_sep_model_path_.empty() ? SeparatorKind::HTDemucs6 : SeparatorKind::DeFormer12;
-    }
-    if (want == SeparatorKind::HTDemucs6 && fast_sep_model_path_.empty() && !sep_model_path_.empty()) {
-        want = SeparatorKind::DeFormer12;
-    }
-    if (want == SeparatorKind::DeFormer12 && sep_model_path_.empty() && !fast_sep_model_path_.empty()) {
-        want = SeparatorKind::HTDemucs6;
+    if (path_for(want).empty()) {
+        throw std::runtime_error("No separator model installed. Open Settings -> Models & Setup to install models.");
     }
     if (separator_ && loaded_sep_kind_ == want) return;
     if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) throw PipelineCancelledException();
@@ -1455,8 +1472,8 @@ void StemPipeline::dereverb_session_vocals(
     check_cancel();
     if (fission_dereverb_model_path_.empty() || !std::filesystem::is_regular_file(fission_dereverb_model_path_)) {
         throw std::runtime_error(
-            "Stem Fission De-Reverb model (stem-fission-dereverb-v1-large-q8_0.gguf) is not installed. "
-            "Run download_models.py --models fission_dereverb to install it.");
+            "Stem Fission De-Reverb model is not installed. "
+            "Open Settings -> Models & Setup in Stem to install Meta Stem Fission De-Reverb.");
     }
 
     constexpr size_t kVocIdx = static_cast<size_t>(StemKind::Vocals);

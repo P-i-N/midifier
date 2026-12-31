@@ -49,6 +49,20 @@ inline const char* separator_kind_slug(SeparatorKind k) {
     return "htdemucs";
 }
 
+inline const char* separator_kind_short_name(SeparatorKind k) {
+    switch (k) {
+        case SeparatorKind::HTDemucs6:         return "HTDemucs 6s";
+        case SeparatorKind::Hybrid:            return "Hybrid";
+        case SeparatorKind::DeFormer12:        return "DeFormer 12s";
+        case SeparatorKind::RoFormerKaraoke:   return "RoFormer";
+        case SeparatorKind::RoFormerHybrid:    return "RoF+HTD";
+        case SeparatorKind::StemFissionSmall:  return "Fission S";
+        case SeparatorKind::StemFissionLarge:  return "Fission L";
+        case SeparatorKind::StemFissionHybrid: return "Fiss+HTD";
+    }
+    return "HTDemucs 6s";
+}
+
 inline const char* separator_kind_display_name(SeparatorKind k) {
     switch (k) {
         case SeparatorKind::HTDemucs6:         return "HTDemucs 6s (Fast Band)";

@@ -374,10 +374,11 @@ inline bool icon_button(
     if (active_col.x < 0.0f) active_col = th.accent;
 
     if (active) {
-        const ImVec4 hov = detail::lift(active_col, th.is_light ? -0.06f : 0.08f);
+        const ImVec4 hov = detail::hover_shift(active_col, th.is_light, 0.08f);
+        const ImVec4 act = detail::hover_shift(active_col, th.is_light, 0.13f);
         ImGui::PushStyleColor(ImGuiCol_Button, active_col);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hov);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, detail::lift(active_col, th.is_light ? -0.10f : 0.12f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, act);
     }
     const bool clicked = ImGui::Button(id, size);
     const ImVec2 p0    = ImGui::GetItemRectMin();
@@ -403,30 +404,38 @@ inline bool icon_text_button(
     const char* tooltip    = nullptr,
     bool        accent     = false,
     ImVec4      accent_col = ImVec4(-1.0f, 0.0f, 0.0f, 1.0f),
-    float       height     = 28.0f) {
+    float       height     = 28.0f,
+    float       fixed_w    = 0.0f,
+    ImVec4      icon_col_override = ImVec4(-1.0f, 0.0f, 0.0f, 1.0f)) {
     const auto& th = current_daw_theme();
     if (accent_col.x < 0.0f) accent_col = th.accent;
 
-    const float text_w = ImGui::CalcTextSize(label).x;
-    const float icon_w = 16.0f;
-    const float pad_x  = 11.0f;
-    const float w      = pad_x + icon_w + 6.0f + text_w + pad_x;
+    const float text_w    = ImGui::CalcTextSize(label).x;
+    const float icon_w    = 15.0f;
+    const float gap       = 6.0f;
+    const float pad_x     = 11.0f;
+    const float content_w = icon_w + gap + text_w;
+    const float w         = (fixed_w > 0.0f) ? fixed_w : (pad_x + content_w + pad_x);
 
     if (accent) {
-        const ImVec4 hov = detail::lift(accent_col, th.is_light ? -0.06f : 0.09f);
+        const ImVec4 hov = detail::hover_shift(accent_col, th.is_light, 0.08f);
+        const ImVec4 act = detail::hover_shift(accent_col, th.is_light, 0.13f);
         ImGui::PushStyleColor(ImGuiCol_Button, accent_col);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, hov);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, detail::lift(accent_col, th.is_light ? -0.10f : 0.13f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, act);
     }
     const bool clicked = ImGui::Button(id, ImVec2(w, height));
     const ImVec2 p0    = ImGui::GetItemRectMin();
     const ImVec2 p1    = ImGui::GetItemRectMax();
     const float cy     = 0.5f * (p0.y + p1.y);
-    const ImVec4 ink_v = accent ? detail::contrast_ink(accent_col) : th.text_primary;
-    const ImU32 fg     = ImGui::GetColorU32(ink_v);
-    draw_icon(ImGui::GetWindowDrawList(), icon, ImVec2(p0.x + pad_x + icon_w * 0.45f, cy), 6.8f, fg);
+    const float start_x = p0.x + std::max(6.0f, ((p1.x - p0.x) - content_w) * 0.5f);
+    const ImVec4 ink_v  = accent ? detail::contrast_ink(accent_col) : th.text_primary;
+    const ImVec4 ic_v   = (icon_col_override.x >= 0.0f && !accent) ? icon_col_override : ink_v;
+    const ImU32 fg      = ImGui::GetColorU32(ink_v);
+    const ImU32 ic      = ImGui::GetColorU32(ic_v);
+    draw_icon(ImGui::GetWindowDrawList(), icon, ImVec2(start_x + icon_w * 0.5f, cy), 6.8f, ic);
     const float th_px = ImGui::GetTextLineHeight();
-    ImGui::GetWindowDrawList()->AddText(ImVec2(p0.x + pad_x + icon_w + 5.0f, cy - th_px * 0.5f), fg, label);
+    ImGui::GetWindowDrawList()->AddText(ImVec2(start_x + icon_w + gap, cy - th_px * 0.5f), fg, label);
     if (accent) {
         ImGui::PopStyleColor(3);
     }

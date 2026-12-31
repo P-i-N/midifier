@@ -16,8 +16,8 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
-#include <fstream>
 #include <iostream>
+#include <sstream>
 
 namespace stem {
 
@@ -47,6 +47,32 @@ void format_short_clock(double sec, char* buf, size_t cap) {
     const int secs     = (total_ds / 10) % 60;
     const int ds       = total_ds % 10;
     std::snprintf(buf, cap, "%02d:%02d.%d", mins, secs, ds);
+}
+
+std::string path_component_utf8(const std::filesystem::path& p) {
+    if (p.empty()) return {};
+    const auto u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+std::string trim_ascii_whitespace(std::string s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
+        s.erase(s.begin());
+    }
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::string song_title_from_path(const std::filesystem::path& p) {
+    if (p.empty()) return {};
+    const std::string fn = path_component_utf8(p.filename());
+    if (fn == "session.json" && p.has_parent_path()) {
+        return trim_ascii_whitespace(path_component_utf8(p.parent_path().filename()));
+    }
+    const std::string stem_name = trim_ascii_whitespace(path_component_utf8(p.stem()));
+    return stem_name.empty() ? trim_ascii_whitespace(fn) : stem_name;
 }
 
 void rebuild_waveform_mips(WaveformEnvelope& env) {
@@ -411,15 +437,33 @@ void WorkstationUI::cancel_active_job() {
     }
 }
 
+void WorkstationUI::set_theme(DawThemeId id, bool persist) {
+    apply_stem_theme(id, persist);
+    if (persist) {
+        theme_preview_active_     = false;
+        theme_preview_suppressed_ = false;
+        theme_preview_saved_id_   = id;
+    }
+}
+
+void WorkstationUI::cancel_theme_preview(bool suppress_until_mouse_moves) {
+    if (theme_preview_active_) {
+        const DawThemeId restore = theme_preview_saved_id_;
+        theme_preview_active_    = false;
+        if (current_daw_theme().id != restore) {
+            apply_stem_theme(restore, false);
+        }
+    }
+    if (suppress_until_mouse_moves && ImGui::GetCurrentContext()) {
+        theme_preview_suppressed_ = true;
+        theme_preview_suppress_mp_ = ImGui::GetIO().MousePos;
+    } else if (!suppress_until_mouse_moves) {
+        theme_preview_suppressed_ = false;
+    }
+}
+
 void WorkstationUI::shutdown_gracefully() {
-    if (theme_picker_open_ && !theme_picker_confirmed_) {
-        apply_stem_theme(theme_picker_saved_id_, false);
-        theme_picker_open_ = false;
-    }
-    if (hero_swatch_previewing_) {
-        apply_stem_theme(hero_swatch_saved_id_, false);
-        hero_swatch_previewing_ = false;
-    }
+    cancel_theme_preview();
     worker_cancel_requested_.store(true, std::memory_order_release);
     if (worker_thread_.joinable()) {
         worker_thread_.join();
@@ -552,6 +596,7 @@ void WorkstationUI::sync_ui_state_to_project(bool include_live_playhead) {
         u.playhead_sec       = has_session_ ? std::max(0.0, audio_.position_seconds()) : 0.0;
     }
     u.metronome_enabled      = audio_.metronome_enabled();
+    u.metronome_count_in_bars = std::clamp(project_.session.master.count_in_bars, 0, 2);
     u.follow_playhead        = follow_playhead_;
     u.snap_grid_div          = static_cast<int>(snap_grid_div_);
     u.snap_to_grid           = (snap_grid_div_ != SnapGridDiv::Off);
@@ -592,6 +637,11 @@ void WorkstationUI::apply_ui_state_from_project(const ProjectUiState& u) {
     export_include_silent_  = u.export_include_silent;
     export_bake_fx_         = u.export_bake_fx;
     save_embed_stems_       = u.save_embed_stems;
+    project_.session.master.count_in_bars = std::clamp(u.metronome_count_in_bars, 0, 2);
+    audio_.sync_master(project_.session.master);
+    if (fission_avail_probed_ || model_setup_checked_) {
+        refresh_fission_model_availability();
+    }
 }
 
 void WorkstationUI::wait_for_audio_cache_writer() {
@@ -652,8 +702,9 @@ std::string WorkstationUI::serialize_current_last_state_json(const AppWindowStat
 void WorkstationUI::save_last_state(const AppWindowState* window_override, bool wait_for_cache) {
     if (!state_persistence_enabled_ && !song_backup_enabled_) return;
     // If the user closes the window while startup restore is still loading in the background,
-    // never overwrite their saved previous session with an empty `has_session = false` file!
-    if (startup_restore_in_flight_ && !has_session_) return;
+    // or during first-run setup before required models are installed, never overwrite their saved
+    // previous session with an empty `has_session = false` file!
+    if ((startup_restore_in_flight_ || (model_setup_checked_ && !model_setup_.models_ready)) && !has_session_) return;
     if (wait_for_cache) {
         wait_for_audio_cache_writer();
         wait_for_song_backup_writer();
@@ -680,6 +731,7 @@ void WorkstationUI::save_last_state(const AppWindowState* window_override, bool 
 void WorkstationUI::maybe_autosave_last_state() {
     if (!state_persistence_enabled_ && !song_backup_enabled_) return;
     if (is_busy() || is_any_timeline_drag_active()) return;
+    if (model_setup_checked_ && !model_setup_.models_ready && !has_session_) return;
     const auto now = std::chrono::steady_clock::now();
     if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_autosave_tp_).count() < 3000) {
         return;
@@ -746,6 +798,9 @@ bool WorkstationUI::start_restore_last_state_async(bool restore_session) {
                                          ? std::string("Previous Session")
                                          : meta->current_project_path.filename().string())
                                   : meta->project.session.source_path.filename().string();
+    loading_song_title_ = !meta->project.session.source_path.empty()
+                              ? song_title_from_path(meta->project.session.source_path)
+                              : song_title_from_path(meta->current_project_path);
 
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
@@ -753,17 +808,10 @@ bool WorkstationUI::start_restore_last_state_async(bool restore_session) {
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = title;
-        worker_stage_msg_        = "Restoring Previous Session";
-        worker_detail_msg_       = "Opening " + title + "...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_dereverb_vocals_.reset();
-        completed_reanalyze_chords_.reset();
-        completed_loaded_project_.reset();
-        completed_downloaded_models_dir_.clear();
+        worker_job_title_  = title;
+        worker_stage_msg_  = "Restoring Previous Session";
+        worker_detail_msg_ = "Opening " + title + "...";
+        reset_completed_worker_outputs_locked();
     }
     status_msg_ = "Restoring previous session: " + title + "...";
 
@@ -950,6 +998,29 @@ void WorkstationUI::wait_for_worker() {
         worker_thread_.join();
     }
     poll_worker_and_queued_actions();
+}
+
+std::string WorkstationUI::current_song_title() const {
+    if (has_session_ || view_stage_ != WorkflowStage::Empty) {
+        std::string t = song_title_from_path(project_.session.source_path);
+        if (!t.empty()) return t;
+        t = song_title_from_path(current_project_path_);
+        if (!t.empty()) return t;
+    }
+    if (is_busy() &&
+        (active_job_kind_ == ActiveJobKind::BeatAnalysis || active_job_kind_ == ActiveJobKind::LoadBackup) &&
+        !loading_song_title_.empty()) {
+        return loading_song_title_;
+    }
+    return {};
+}
+
+std::string WorkstationUI::window_title() const {
+    const std::string song = current_song_title();
+    if (song.empty()) {
+        return "Stem — Vulkan Audio Stem Splitter, Tempo Warp & Chord Studio";
+    }
+    return song + " — Stem";
 }
 
 void WorkstationUI::select_stem(StemKind stem) {
@@ -1296,6 +1367,7 @@ void WorkstationUI::record_worker_progress(const PipelineProgressUpdate& upd) {
 
 void WorkstationUI::clear_live_job_visuals() {
     active_job_kind_      = ActiveJobKind::None;
+    loading_song_title_.clear();
     live_sep_target_mask_ = 0;
     live_active_window_   = {-1.0, -1.0};
     live_beat_processed_ranges_.clear();
@@ -1409,7 +1481,8 @@ void WorkstationUI::drain_live_preview_updates() {
         live_beat_processed_ranges_.clear();
         live_active_window_                = {0.0, 0.0};
         if (active_job_kind_ == ActiveJobKind::YouTubeDownload) {
-            active_job_kind_ = ActiveJobKind::BeatAnalysis;
+            active_job_kind_    = ActiveJobKind::BeatAnalysis;
+            loading_song_title_ = song_title_from_path(project_.session.source_path);
         }
         status_msg_ = "Analyzing beats & BPM for " + project_.session.source_path.filename().string() + "...";
     }
@@ -1493,57 +1566,95 @@ void WorkstationUI::drain_live_preview_updates() {
 
 void WorkstationUI::refresh_fission_model_availability() {
     fission_avail_probed_ = true;
-    auto check_pair = [](const std::filesystem::path& dir, const char* q8, const char* q4) -> bool {
-        if (dir.empty()) return false;
-        std::error_code ec;
-        return std::filesystem::is_regular_file(dir / q8, ec) ||
-               std::filesystem::is_regular_file(dir / q4, ec);
-    };
-    std::filesystem::path md = models_dir_;
-    if (md.empty() && pipeline_) md = pipeline_->models_dir();
-    if (md.empty()) {
-        try {
-            md = discover_models_dir(models_dir_);
-        } catch (...) {}
+    const bool safe_pipeline = pipeline_ && !is_busy();
+    if (model_setup_checked_) {
+        auto is_mod_inst = [&](const char* id) -> bool {
+            const auto* m = model_setup_.find_model(id);
+            return m && m->installed;
+        };
+        htdemucs_installed_         = is_mod_inst("htdemucs") || (safe_pipeline && !pipeline_->models_dir().empty());
+        deformer_installed_         = is_mod_inst("deformer") || (safe_pipeline && pipeline_->has_deformer());
+        roformer_installed_         = is_mod_inst("roformer") || (safe_pipeline && pipeline_->has_roformer());
+        fission_small_installed_    = is_mod_inst("fission_small") || (safe_pipeline && pipeline_->has_fission_small());
+        fission_large_installed_    = is_mod_inst("fission_large") || (safe_pipeline && pipeline_->has_fission_large());
+        fission_dereverb_installed_ = is_mod_inst("fission_dereverb") || (safe_pipeline && pipeline_->has_fission_dereverb());
+    } else {
+        auto check_pair = [](const std::filesystem::path& dir, const char* a, const char* b) -> bool {
+            if (dir.empty()) return false;
+            std::error_code ec;
+            return std::filesystem::is_regular_file(dir / a, ec) ||
+                   (b && b[0] && std::filesystem::is_regular_file(dir / b, ec));
+        };
+        std::filesystem::path md = models_dir_;
+        if (md.empty() && safe_pipeline) md = pipeline_->models_dir();
+        if (md.empty()) {
+            try {
+                md = discover_models_dir(models_dir_);
+            } catch (...) {}
+        }
+        htdemucs_installed_ =
+            safe_pipeline || check_pair(md, "htdemucs-6s-f16.gguf", "htdemucs-6s-q8_0.gguf");
+        deformer_installed_ =
+            (safe_pipeline && pipeline_->has_deformer()) ||
+            check_pair(md, "deformer-s-f16.gguf", "deformer-m-f16.gguf");
+        roformer_installed_ =
+            (safe_pipeline && pipeline_->has_roformer()) ||
+            check_pair(md, "mel-band-roformer-vocal-f16.gguf", "mel-band-roformer-vocal-q8_0.gguf");
+        fission_small_installed_ =
+            (safe_pipeline && pipeline_->has_fission_small()) ||
+            check_pair(md, "stem-fission-v1-small-q8_0.gguf", "stem-fission-v1-small-q4_0.gguf");
+        fission_large_installed_ =
+            (safe_pipeline && pipeline_->has_fission_large()) ||
+            check_pair(md, "stem-fission-v1-large-q8_0.gguf", "stem-fission-v1-large-q4_0.gguf");
+        fission_dereverb_installed_ =
+            (safe_pipeline && pipeline_->has_fission_dereverb()) ||
+            check_pair(md, "stem-fission-dereverb-v1-large-q8_0.gguf", "stem-fission-dereverb-v1-large-q4_0.gguf");
     }
-    std::error_code ec;
-    roformer_installed_ =
-        (pipeline_ && pipeline_->has_roformer()) ||
-        (!md.empty() && std::filesystem::is_regular_file(md / "mel-band-roformer-vocal-f16.gguf", ec));
-    fission_small_installed_ =
-        (pipeline_ && pipeline_->has_fission_small()) ||
-        check_pair(md, "stem-fission-v1-small-q8_0.gguf", "stem-fission-v1-small-q4_0.gguf");
-    fission_large_installed_ =
-        (pipeline_ && pipeline_->has_fission_large()) ||
-        check_pair(md, "stem-fission-v1-large-q8_0.gguf", "stem-fission-v1-large-q4_0.gguf");
-    fission_dereverb_installed_ =
-        (pipeline_ && pipeline_->has_fission_dereverb()) ||
-        check_pair(md, "stem-fission-dereverb-v1-large-q8_0.gguf", "stem-fission-dereverb-v1-large-q4_0.gguf");
+
+    // If user deleted the currently selected optional separator, fall back safely to HTDemucs 6s (mode 0)
+    if ((separator_model_mode_ == 1 || separator_model_mode_ == 2) && !deformer_installed_) separator_model_mode_ = 0;
+    if ((separator_model_mode_ == 3 || separator_model_mode_ == 4) && !roformer_installed_) separator_model_mode_ = 0;
+    if (separator_model_mode_ == 5 && !fission_small_installed_) separator_model_mode_ = 0;
+    if (separator_model_mode_ == 6 && !fission_large_installed_) separator_model_mode_ = 0;
+    if (separator_model_mode_ == 7 && !fission_small_installed_ && !fission_large_installed_) separator_model_mode_ = 0;
 }
 
-void WorkstationUI::ensure_pipeline_initialized_on_worker() {
+PipelineConfig WorkstationUI::make_pipeline_config_snapshot() const {
     static constexpr float kOverlaps[3] = {0.50f, 0.25f, 0.125f};
-    const float overlap = kOverlaps[std::clamp(separation_speed_mode_, 0, 2)];
-    const auto sep_kind = static_cast<SeparatorKind>(std::clamp(separator_model_mode_, 0, kNumSeparatorKinds - 1));
-    if (pipeline_) {
-        pipeline_->set_separator_kind(sep_kind);
-        pipeline_->set_separation_overlap(overlap);
-        pipeline_->set_stem_decode_mask(stem_decode_mask_);
-        pipeline_->set_auto_prune_silent_stems(auto_prune_silent_);
-        return;
-    }
     PipelineConfig cfg;
     cfg.models_dir              = models_dir_;
     cfg.vulkan_device           = vulkan_device_;
     cfg.force_cpu               = force_cpu_;
     cfg.dynamic_tempo           = true;
-    cfg.separator_kind          = sep_kind;
-    cfg.separation_overlap      = overlap;
+    cfg.separator_kind          = static_cast<SeparatorKind>(std::clamp(separator_model_mode_, 0, kNumSeparatorKinds - 1));
+    cfg.separation_overlap      = kOverlaps[std::clamp(separation_speed_mode_, 0, 2)];
     cfg.stem_decode_mask        = stem_decode_mask_;
     cfg.auto_prune_silent_stems = auto_prune_silent_;
+    return cfg;
+}
+
+void WorkstationUI::ensure_pipeline_initialized_on_worker(const PipelineConfig& cfg) {
+    if (pipeline_) {
+        pipeline_->set_separator_kind(cfg.separator_kind);
+        pipeline_->set_separation_overlap(cfg.separation_overlap);
+        pipeline_->set_stem_decode_mask(cfg.stem_decode_mask);
+        pipeline_->set_auto_prune_silent_stems(cfg.auto_prune_silent_stems);
+        return;
+    }
     pipeline_ = std::make_unique<StemPipeline>(
         cfg, &worker_cancel_requested_,
         [this](const PipelineProgressUpdate& upd) { record_worker_progress(upd); });
+}
+
+void WorkstationUI::reset_completed_worker_outputs_locked() {
+    worker_error_.clear();
+    worker_cancelled_notice_ = false;
+    completed_session_.reset();
+    completed_single_stem_.reset();
+    completed_dereverb_vocals_.reset();
+    completed_reanalyze_chords_.reset();
+    completed_loaded_project_.reset();
+    completed_downloaded_models_dir_.clear();
 }
 
 void WorkstationUI::start_open_audio_async(const std::filesystem::path& audio_path) {
@@ -1555,6 +1666,7 @@ void WorkstationUI::start_open_audio_async(const std::filesystem::path& audio_pa
     }
 
     audio_.stop();
+    if (settings_open_) close_settings();
     clear_live_job_visuals();
     live_had_session_before_ = has_session_;
     live_prev_view_stage_    = view_stage_;
@@ -1562,26 +1674,25 @@ void WorkstationUI::start_open_audio_async(const std::filesystem::path& audio_pa
         live_rollback_project_ = project_;
         live_rollback_path_    = current_project_path_;
     }
-    active_job_kind_ = ActiveJobKind::BeatAnalysis;
+    active_job_kind_    = ActiveJobKind::BeatAnalysis;
+    loading_song_title_ = song_title_from_path(audio_path);
 
+    const PipelineConfig cfg_snap = make_pipeline_config_snapshot();
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
     worker_progress_.store(0.02f, std::memory_order_relaxed);
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = audio_path.filename().string();
-        worker_stage_msg_        = "Opening Audio";
-        worker_detail_msg_       = "Decoding " + audio_path.filename().string() + "...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
+        worker_job_title_  = audio_path.filename().string();
+        worker_stage_msg_  = "Opening Audio";
+        worker_detail_msg_ = "Decoding " + audio_path.filename().string() + "...";
+        reset_completed_worker_outputs_locked();
     }
 
-    worker_thread_ = std::thread([this, audio_path]() {
+    worker_thread_ = std::thread([this, audio_path, cfg_snap]() {
         try {
-            ensure_pipeline_initialized_on_worker();
+            ensure_pipeline_initialized_on_worker(cfg_snap);
             PipelineLiveCallbacks live_cb;
             live_cb.on_audio_decoded = [this](const StereoBuffer& wav, const std::filesystem::path& p) {
                 std::lock_guard<std::mutex> lk(live_mutex_);
@@ -1627,6 +1738,7 @@ void WorkstationUI::start_youtube_download_async(const std::string& raw_url) {
     }
 
     audio_.stop();
+    if (settings_open_) close_settings();
     clear_live_job_visuals();
     live_had_session_before_ = has_session_;
     live_prev_view_stage_    = view_stage_;
@@ -1640,6 +1752,7 @@ void WorkstationUI::start_youtube_download_async(const std::string& raw_url) {
     if (dl_base.empty()) dl_base = std::filesystem::temp_directory_path() / "stem";
     const std::filesystem::path download_dir = dl_base / "downloads";
     const YtDlpStatus tool_snap              = yt_dlp_status_;
+    const PipelineConfig cfg_snap            = make_pipeline_config_snapshot();
 
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
@@ -1647,16 +1760,13 @@ void WorkstationUI::start_youtube_download_async(const std::string& raw_url) {
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = "YouTube Download";
-        worker_stage_msg_        = "Downloading from YouTube";
-        worker_detail_msg_       = norm_url;
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
+        worker_job_title_  = "YouTube Download";
+        worker_stage_msg_  = "Downloading from YouTube";
+        worker_detail_msg_ = norm_url;
+        reset_completed_worker_outputs_locked();
     }
 
-    worker_thread_ = std::thread([this, norm_url, download_dir, tool_snap]() {
+    worker_thread_ = std::thread([this, norm_url, download_dir, tool_snap, cfg_snap]() {
         try {
             const auto audio_path = download_youtube_audio(
                 norm_url, download_dir, tool_snap, &worker_cancel_requested_,
@@ -1669,7 +1779,7 @@ void WorkstationUI::start_youtube_download_async(const std::string& raw_url) {
                 std::lock_guard<std::mutex> lk(worker_mutex_);
                 worker_job_title_ = audio_path.filename().string();
             }
-            ensure_pipeline_initialized_on_worker();
+            ensure_pipeline_initialized_on_worker(cfg_snap);
             PipelineLiveCallbacks live_cb;
             live_cb.on_audio_decoded = [this](const StereoBuffer& wav, const std::filesystem::path& p) {
                 std::lock_guard<std::mutex> lk(live_mutex_);
@@ -1774,24 +1884,22 @@ void WorkstationUI::start_separate_stems_async() {
     need_zoom_to_fit_ = true;
     status_msg_       = "Separating stems live with " + std::string(separator_kind_display_name(sep_kind)) + "...";
 
+    const PipelineConfig cfg_snap = make_pipeline_config_snapshot();
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
     worker_progress_.store(0.02f, std::memory_order_relaxed);
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = separator_kind_display_name(sep_kind);
-        worker_stage_msg_        = "Separating Stems";
-        worker_detail_msg_       = "Preparing Vulkan neural separator...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
+        worker_job_title_  = separator_kind_display_name(sep_kind);
+        worker_stage_msg_  = "Separating Stems";
+        worker_detail_msg_ = "Preparing Vulkan neural separator...";
+        reset_completed_worker_outputs_locked();
     }
 
-    worker_thread_ = std::thread([this, sess = std::move(session_copy)]() mutable {
+    worker_thread_ = std::thread([this, cfg_snap, sess = std::move(session_copy)]() mutable {
         try {
-            ensure_pipeline_initialized_on_worker();
+            ensure_pipeline_initialized_on_worker(cfg_snap);
             PipelineLiveCallbacks live_cb;
             live_cb.on_stem_window = [this](const LiveStemWindowEvent& ev) {
                 PendingLiveStemUpdate upd;
@@ -1870,25 +1978,23 @@ void WorkstationUI::start_extract_single_stem_async(StemKind target_stem) {
     waveforms_[idx].max_mip2.clear();
     status_msg_ = std::string("Extracting ") + stem_name + " live...";
 
+    const PipelineConfig cfg_snap = make_pipeline_config_snapshot();
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
     worker_progress_.store(0.02f, std::memory_order_relaxed);
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = std::string(stem_name) + " Only";
-        worker_stage_msg_        = std::string("Extracting ") + stem_name;
-        worker_detail_msg_       = "Running neural stem extraction for " + std::string(stem_name) + "...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
+        worker_job_title_  = std::string(stem_name) + " Only";
+        worker_stage_msg_  = std::string("Extracting ") + stem_name;
+        worker_detail_msg_ = "Running neural stem extraction for " + std::string(stem_name) + "...";
+        reset_completed_worker_outputs_locked();
     }
 
-    worker_thread_ = std::thread([this, target_stem, idx, sess = std::move(work_sess)]() mutable {
+    worker_thread_ = std::thread([this, target_stem, idx, cfg_snap, sess = std::move(work_sess)]() mutable {
         try {
             const auto t0 = std::chrono::steady_clock::now();
-            ensure_pipeline_initialized_on_worker();
+            ensure_pipeline_initialized_on_worker(cfg_snap);
             const auto used_backend = pipeline_->resolve_single_stem_backend(sess.used_separator_kind, target_stem);
             PipelineLiveCallbacks live_cb;
             live_cb.on_stem_window = [this, idx](const LiveStemWindowEvent& ev) {
@@ -1962,26 +2068,23 @@ void WorkstationUI::start_dereverb_vocals_async() {
     live_trimmed_mix_wf_     = build_waveform_envelope(wet, 256);
     status_msg_              = "De-reverbing Vocals with Meta Stem Fission dereverb-v1-Large (Q8_0)...";
 
+    const PipelineConfig cfg_snap = make_pipeline_config_snapshot();
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
     worker_progress_.store(0.02f, std::memory_order_relaxed);
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = "Stem Fission De-Reverb";
-        worker_stage_msg_        = "De-Reverbing Vocals";
-        worker_detail_msg_       = "Running quantized dereverb-v1-Large on Vocals...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_dereverb_vocals_.reset();
+        worker_job_title_  = "Stem Fission De-Reverb";
+        worker_stage_msg_  = "De-Reverbing Vocals";
+        worker_detail_msg_ = "Running quantized dereverb-v1-Large on Vocals...";
+        reset_completed_worker_outputs_locked();
     }
 
-    worker_thread_ = std::thread([this, sess = std::move(work_sess)]() mutable {
+    worker_thread_ = std::thread([this, cfg_snap, sess = std::move(work_sess)]() mutable {
         try {
             const auto t0 = std::chrono::steady_clock::now();
-            ensure_pipeline_initialized_on_worker();
+            ensure_pipeline_initialized_on_worker(cfg_snap);
             PipelineLiveCallbacks live_cb;
             live_cb.on_stem_window = [this](const LiveStemWindowEvent& ev) {
                 PendingLiveStemUpdate upd;
@@ -2045,78 +2148,21 @@ void WorkstationUI::toggle_vocals_dereverb_ab() {
 
 void WorkstationUI::start_download_models_subset_async(const std::string& models_subset) {
     if (is_busy() || models_subset.empty()) return;
-    if (worker_thread_.joinable()) worker_thread_.join();
+    if (!model_setup_checked_) refresh_model_setup_status();
 
-    ModelSetupStatus sub_setup;
-    std::filesystem::path target_dir = models_dir_;
-    if (target_dir.empty() && pipeline_) target_dir = pipeline_->models_dir();
-    if (target_dir.empty()) {
-        try { target_dir = discover_models_dir(models_dir_); } catch (...) {}
-    }
-    if (target_dir.empty()) target_dir = default_models_install_dir(models_dir_);
-    sub_setup.target_models_dir      = target_dir;
-    sub_setup.downloader_script_path = find_model_downloader_script();
-    sub_setup.python                 = detect_python_for_models();
-    if (sub_setup.downloader_script_path.empty()) {
-        status_msg_ = "Error: download_models.py script not found.";
-        return;
-    }
-    if (!sub_setup.python.ready()) {
-        status_msg_ = sub_setup.python.error_message.empty()
-                          ? "Error: Python 3.10+ with NumPy (or uv) is required to download Stem Fission models."
-                          : sub_setup.python.error_message;
-        return;
-    }
-
-    clear_live_job_visuals();
-    active_job_kind_             = ActiveJobKind::DownloadModels;
-    downloading_optional_models_ = true;
-    status_msg_                  = "Downloading quantized Meta Stem Fission models (" + models_subset + ")...";
-
-    worker_cancel_requested_.store(false, std::memory_order_release);
-    worker_busy_.store(true, std::memory_order_release);
-    worker_progress_.store(0.01f, std::memory_order_relaxed);
-    worker_start_tp_ = std::chrono::steady_clock::now();
-    {
-        std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = "Install Stem Fission (Q8_0)";
-        worker_stage_msg_        = "Downloading Stem Fission Models";
-        worker_detail_msg_       = "Running download_models.py --models " + models_subset + "...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_dereverb_vocals_.reset();
-        completed_downloaded_models_dir_.clear();
-        model_dl_log_.clear();
-    }
-
-    worker_thread_ = std::thread([this, sub_setup, models_subset]() {
-        try {
-            const auto installed_dir = run_model_downloader_script(
-                sub_setup,
-                &worker_cancel_requested_,
-                [this](const ModelDownloadProgress& p) {
-                    record_worker_progress({p.overall_fraction, p.overall_fraction, p.model_index, p.stage, p.detail, false});
-                    if (!p.log_line.empty()) {
-                        std::lock_guard<std::mutex> lk(worker_mutex_);
-                        if (model_dl_log_.size() >= 80) model_dl_log_.erase(model_dl_log_.begin());
-                        model_dl_log_.push_back(p.log_line);
-                    }
-                },
-                true,
-                models_subset);
-            std::lock_guard<std::mutex> lk(worker_mutex_);
-            completed_downloaded_models_dir_ = installed_dir;
-        } catch (const PipelineCancelledException&) {
-            std::lock_guard<std::mutex> lk(worker_mutex_);
-            worker_cancelled_notice_ = true;
-        } catch (const std::exception& e) {
-            std::lock_guard<std::mutex> lk(worker_mutex_);
-            worker_error_ = e.what();
+    std::vector<ModelInstallRequest> reqs;
+    std::stringstream ss(models_subset);
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        if (tok == "fission") {
+            reqs.push_back({"fission_small", ""});
+            reqs.push_back({"fission_dereverb", ""});
+        } else if (!tok.empty()) {
+            reqs.push_back({tok, ""});
         }
-        worker_busy_.store(false, std::memory_order_release);
-    });
+    }
+    if (reqs.empty()) return;
+    start_install_models_async(reqs);
 }
 
 void WorkstationUI::start_reanalyze_chords_async() {
@@ -2139,15 +2185,10 @@ void WorkstationUI::start_reanalyze_chords_async() {
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = "Chord Analysis";
-        worker_stage_msg_        = "Analyzing Chords & Key";
-        worker_detail_msg_       = "Computing multi-octave CQT chroma & Viterbi progression...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_dereverb_vocals_.reset();
-        completed_reanalyze_chords_.reset();
+        worker_job_title_  = "Chord Analysis";
+        worker_stage_msg_  = "Analyzing Chords & Key";
+        worker_detail_msg_ = "Computing multi-octave CQT chroma & Viterbi progression...";
+        reset_completed_worker_outputs_locked();
     }
 
     worker_thread_ = std::thread([this, stems_copy, trim_copy, bg_copy, before_harm]() mutable {
@@ -2181,10 +2222,10 @@ void WorkstationUI::start_tempo_warp_async(bool enable, double target_bpm) {
         project_.session.tempo_warp.enabled = false;
         project_.session.rebuild_tempo_warp();
         chord_edge_drag_kind_  = ChordEdgeKind::None;
-    chord_edge_drag_idx_   = -1;
-    chord_edge_drag_moved_ = false;
-    chord_edit_idx_        = -1;
-    rebuild_waveform_envelopes();
+        chord_edge_drag_idx_   = -1;
+        chord_edge_drag_moved_ = false;
+        chord_edit_idx_        = -1;
+        rebuild_waveform_envelopes();
         sync_audio_to_view_stage();
         status_msg_ = "Restored original recording timing.";
         return;
@@ -2203,10 +2244,7 @@ void WorkstationUI::start_tempo_warp_async(bool enable, double target_bpm) {
         worker_job_title_  = tbuf;
         worker_stage_msg_  = "Phase-Locked Tempo Warp";
         worker_detail_msg_ = "Warping all stems simultaneously with Signalsmith Stretch...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
+        reset_completed_worker_outputs_locked();
     }
 
     worker_thread_ = std::thread([this, sess = std::move(session_copy)]() mutable {
@@ -2250,26 +2288,6 @@ bool WorkstationUI::load_project_file(const std::filesystem::path& project_path)
     }
 }
 
-bool WorkstationUI::load_song_backup_dir(const std::filesystem::path& song_dir) {
-    try {
-        if (has_session_ && song_backup_enabled_) {
-            save_active_song_backup_metadata(true);
-        }
-        StemProject loaded = load_song_backup(song_dir);
-        active_backup_dir_ = song_dir;
-        set_project(std::move(loaded), {}, true);
-        if (song_backup_enabled_) {
-            save_active_song_backup_metadata(true);
-            refresh_recent_song_backups();
-        }
-        status_msg_ = "Loaded backup: " + song_dir.filename().string();
-        return true;
-    } catch (const std::exception& e) {
-        status_msg_ = std::string("Failed to load recent song: ") + e.what();
-        return false;
-    }
-}
-
 void WorkstationUI::start_load_project_file_async(const std::filesystem::path& project_path) {
     if (is_busy() || project_path.empty()) return;
     if (worker_thread_.joinable()) worker_thread_.join();
@@ -2279,8 +2297,10 @@ void WorkstationUI::start_load_project_file_async(const std::filesystem::path& p
     }
 
     audio_.stop();
+    if (settings_open_) close_settings();
     clear_live_job_visuals();
-    active_job_kind_ = ActiveJobKind::LoadBackup;
+    active_job_kind_    = ActiveJobKind::LoadBackup;
+    loading_song_title_ = song_title_from_path(project_path);
 
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
@@ -2288,17 +2308,10 @@ void WorkstationUI::start_load_project_file_async(const std::filesystem::path& p
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = project_path.filename().string();
-        worker_stage_msg_        = "Opening Project";
-        worker_detail_msg_       = "Loading " + project_path.filename().string() + "...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_dereverb_vocals_.reset();
-        completed_reanalyze_chords_.reset();
-        completed_loaded_project_.reset();
-        completed_downloaded_models_dir_.clear();
+        worker_job_title_  = project_path.filename().string();
+        worker_stage_msg_  = "Opening Project";
+        worker_detail_msg_ = "Loading " + project_path.filename().string() + "...";
+        reset_completed_worker_outputs_locked();
     }
     status_msg_ = "Opening project: " + project_path.filename().string() + "...";
 
@@ -2368,8 +2381,10 @@ void WorkstationUI::start_open_recent_backup_async(const std::filesystem::path& 
     }
 
     audio_.stop();
+    if (settings_open_) close_settings();
     clear_live_job_visuals();
-    active_job_kind_ = ActiveJobKind::LoadBackup;
+    active_job_kind_    = ActiveJobKind::LoadBackup;
+    loading_song_title_ = trim_ascii_whitespace(path_component_utf8(song_dir.filename()));
 
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
@@ -2377,17 +2392,10 @@ void WorkstationUI::start_open_recent_backup_async(const std::filesystem::path& 
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_        = song_dir.filename().string();
-        worker_stage_msg_        = "Opening Recent Backup";
-        worker_detail_msg_       = "Loading " + song_dir.filename().string() + "...";
-        worker_error_.clear();
-        worker_cancelled_notice_ = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_dereverb_vocals_.reset();
-        completed_reanalyze_chords_.reset();
-        completed_loaded_project_.reset();
-        completed_downloaded_models_dir_.clear();
+        worker_job_title_  = song_dir.filename().string();
+        worker_stage_msg_  = "Opening Recent Backup";
+        worker_detail_msg_ = "Loading " + song_dir.filename().string() + "...";
+        reset_completed_worker_outputs_locked();
     }
     status_msg_ = "Opening recent backup: " + song_dir.filename().string() + "...";
 
@@ -2448,69 +2456,131 @@ void WorkstationUI::start_open_recent_backup_async(const std::filesystem::path& 
     });
 }
 
-bool WorkstationUI::check_and_bootstrap_models_on_startup(
-    const std::filesystem::path& explicit_python,
-    const std::filesystem::path& explicit_script,
-    bool                         allow_system_python) {
-    model_setup_         = inspect_model_setup(models_dir_, explicit_python, explicit_script, allow_system_python);
+void WorkstationUI::refresh_model_setup_status() {
+    model_setup_         = inspect_model_setup(models_dir_, setup_explicit_python_, setup_explicit_catalog_, setup_allow_system_python_);
     model_setup_checked_ = true;
+    yt_dlp_status_       = model_setup_.yt_dlp;
+    last_yt_dlp_probe_tp_ = std::chrono::steady_clock::now();
+
+    for (const auto& m : model_setup_.models) {
+        if (m.installed && m.spec.supports_quant(m.installed_quant)) {
+            model_selected_quant_[m.spec.id] = m.installed_quant;
+        } else {
+            auto it = model_selected_quant_.find(m.spec.id);
+            if (it == model_selected_quant_.end() || !m.spec.supports_quant(it->second)) {
+                model_selected_quant_[m.spec.id] = m.spec.default_quant;
+            }
+        }
+    }
 
     if (model_setup_.models_ready) {
         models_dir_ = model_setup_.resolved_models_dir;
         model_setup_error_.clear();
+    } else if (!model_setup_.python.ready()) {
+        model_setup_error_ = model_setup_.python.error_message;
+    } else {
+        model_setup_error_.clear();
+    }
+    refresh_fission_model_availability();
+}
+
+void WorkstationUI::open_settings(SettingsTab tab) {
+    if (settings_tab_ == SettingsTab::Appearance && tab != SettingsTab::Appearance) {
+        cancel_theme_preview();
+    }
+    if (!is_busy() || active_job_kind_ != ActiveJobKind::DownloadModels) {
+        refresh_model_setup_status();
+    }
+    settings_tab_  = tab;
+    settings_open_ = true;
+}
+
+void WorkstationUI::set_settings_tab(SettingsTab tab) {
+    if (settings_tab_ == tab) return;
+    if (settings_tab_ == SettingsTab::Appearance) {
+        cancel_theme_preview();
+    }
+    settings_tab_ = tab;
+}
+
+void WorkstationUI::close_settings() {
+    cancel_theme_preview();
+    if (model_setup_checked_ && !model_setup_.models_ready) {
+        settings_tab_ = SettingsTab::Models;
+        return;
+    }
+    settings_open_    = false;
+    last_autosave_tp_ = {};
+}
+
+bool WorkstationUI::check_and_bootstrap_models_on_startup(
+    const std::filesystem::path& explicit_python,
+    const std::filesystem::path& explicit_catalog,
+    bool                         allow_system_python) {
+    setup_explicit_python_     = explicit_python;
+    setup_explicit_catalog_    = explicit_catalog;
+    setup_allow_system_python_ = allow_system_python;
+    refresh_model_setup_status();
+
+    if (model_setup_.models_ready) {
+        settings_open_ = false;
         return true;
     }
 
-    if (!model_setup_.error_message.empty()) {
-        model_setup_error_ = model_setup_.error_message;
-        status_msg_        = !model_setup_.python.available
-                                 ? "Error: Python 3.10+ not found — cannot download required AI models."
-                                 : (!model_setup_.python.has_numpy
-                                        ? "Error: Python NumPy missing — cannot download required AI models."
-                                        : "Error: Required AI models not found.");
-        std::cerr << "[stem] ERROR: " << model_setup_error_ << "\n";
-        return false;
+    // Required models missing — open Settings directly on the Models & Setup tab!
+    settings_tab_  = SettingsTab::Models;
+    settings_open_ = true;
+    if (!model_setup_.python.ready()) {
+        model_setup_error_ = model_setup_.python.error_message;
+        status_msg_        = "First-run setup: Python 3.8+ required to download missing AI models.";
+        std::cerr << "[stem] Setup prerequisite missing: " << model_setup_error_ << "\n";
+    } else {
+        model_setup_error_.clear();
+        status_msg_ = "First-run setup: install required AI models (~98 MiB) to get started.";
     }
-
-    // Models missing & Python + download_models.py are ready — inform the user and launch the script automatically!
-    model_setup_error_.clear();
-    std::cout << "[stem] Required AI models not found. Running " << model_setup_.downloader_script_path.string()
-              << " (" << model_setup_.python.version_text << ") -> "
-              << model_setup_.target_models_dir.string() << "...\n" << std::flush;
-    start_download_models_async(explicit_python, explicit_script, allow_system_python);
     return false;
 }
 
-void WorkstationUI::start_download_models_async(
-    const std::filesystem::path& explicit_python,
-    const std::filesystem::path& explicit_script,
-    bool                         allow_system_python) {
+void WorkstationUI::start_install_models_async(const std::vector<ModelInstallRequest>& requests_in) {
     if (is_busy()) return;
     if (worker_thread_.joinable()) worker_thread_.join();
 
-    model_setup_         = inspect_model_setup(models_dir_, explicit_python, explicit_script, allow_system_python);
-    model_setup_checked_ = true;
-    if (model_setup_.models_ready) {
-        models_dir_ = model_setup_.resolved_models_dir;
-        model_setup_error_.clear();
-        status_msg_ = "AI models ready in " + models_dir_.string();
-        return;
-    }
-    if (!model_setup_.error_message.empty()) {
-        model_setup_error_ = model_setup_.error_message;
-        status_msg_        = !model_setup_.python.available
-                                 ? "Error: Python 3.10+ not found — cannot download required AI models."
-                                 : "Error: " + model_setup_.error_message.substr(0, model_setup_.error_message.find('\n'));
-        std::cerr << "[stem] ERROR: " << model_setup_error_ << "\n";
+    refresh_model_setup_status();
+    if (!model_setup_.python.ready()) {
+        model_setup_error_ = model_setup_.python.error_message;
+        status_msg_        = "Error: Python 3.8+ not found — cannot download AI models.";
+        settings_tab_      = SettingsTab::Models;
+        settings_open_     = true;
         return;
     }
 
-    audio_.stop();
+    auto requests = requests_in.empty() ? model_setup_.missing_required_requests() : requests_in;
+    if (requests.empty()) {
+        status_msg_ = "All requested AI models are already installed.";
+        return;
+    }
+
+    // Fill selected quantization for any request that left `quant` empty
+    bool any_required = false;
+    for (auto& r : requests) {
+        if (const auto* ms = model_setup_.find_model(r.model_id)) {
+            if (ms->spec.required) any_required = true;
+            if (r.quant.empty()) {
+                auto it = model_selected_quant_.find(r.model_id);
+                r.quant = (it != model_selected_quant_.end() && ms->spec.supports_quant(it->second))
+                              ? it->second
+                              : ms->spec.default_quant;
+            }
+        }
+    }
+    downloading_optional_models_ = !any_required;
+
+    if (any_required) audio_.stop();
     clear_live_job_visuals();
     active_job_kind_ = ActiveJobKind::DownloadModels;
     model_setup_error_.clear();
-    status_msg_ = "Required AI models not found — running " +
-                  model_setup_.downloader_script_path.filename().string() + " automatically...";
+    status_msg_ = "Installing " + std::to_string(requests.size()) + " AI model" +
+                  (requests.size() == 1 ? "" : "s") + "...";
 
     worker_cancel_requested_.store(false, std::memory_order_release);
     worker_busy_.store(true, std::memory_order_release);
@@ -2518,32 +2588,33 @@ void WorkstationUI::start_download_models_async(
     worker_start_tp_ = std::chrono::steady_clock::now();
     {
         std::lock_guard<std::mutex> lk(worker_mutex_);
-        worker_job_title_           = "First-Run Model Setup";
-        worker_stage_msg_           = "Downloading Required Models";
-        worker_detail_msg_          = "Running " + model_setup_.downloader_script_path.filename().string() +
-                                      " (" + model_setup_.python.version_text + ")...";
-        worker_error_.clear();
-        worker_cancelled_notice_    = false;
-        completed_session_.reset();
-        completed_single_stem_.reset();
-        completed_loaded_project_.reset();
-        completed_downloaded_models_dir_.clear();
+        worker_job_title_           = any_required ? "First-Run Model Setup" : "AI Model Manager";
+        worker_stage_msg_           = "Preparing Model Installation";
+        worker_detail_msg_          = "Using " + model_setup_.python.version_text + " + native C++ GGUF converter...";
+        active_model_dl_id_    = requests.front().model_id;
+        active_model_dl_phase_ = "Downloading";
+        active_model_dl_eta_   = -1.0;
+        reset_completed_worker_outputs_locked();
         model_dl_log_.clear();
-        model_dl_log_.push_back("Models not found — running " + model_setup_.downloader_script_path.string());
-        model_dl_log_.push_back("Target directory: " + model_setup_.target_models_dir.string());
+        model_dl_log_.push_back("Target models directory: " + model_setup_.target_models_dir.string());
+        model_dl_log_.push_back("Helper runtime: " + model_setup_.python.version_text + " (stdlib only) + native C++ GGUF quantizer");
     }
 
     const ModelSetupStatus setup_snap = model_setup_;
-    worker_thread_ = std::thread([this, setup_snap]() {
+    worker_thread_ = std::thread([this, setup_snap, requests]() {
         try {
-            const auto installed_dir = run_model_downloader_script(
+            const auto installed_dir = install_catalog_models(
                 setup_snap,
+                requests,
                 &worker_cancel_requested_,
                 [this](const ModelDownloadProgress& p) {
                     record_worker_progress({p.overall_fraction, p.overall_fraction, p.model_index, p.stage, p.detail, false});
+                    std::lock_guard<std::mutex> lk(worker_mutex_);
+                    active_model_dl_id_    = p.model_id;
+                    active_model_dl_phase_ = p.phase;
+                    active_model_dl_eta_   = p.eta_sec;
                     if (!p.log_line.empty()) {
-                        std::lock_guard<std::mutex> lk(worker_mutex_);
-                        if (model_dl_log_.size() >= 80) model_dl_log_.erase(model_dl_log_.begin());
+                        if (model_dl_log_.size() >= 120) model_dl_log_.erase(model_dl_log_.begin());
                         model_dl_log_.push_back(p.log_line);
                     }
                 },
@@ -2559,6 +2630,27 @@ void WorkstationUI::start_download_models_async(
         }
         worker_busy_.store(false, std::memory_order_release);
     });
+}
+
+bool WorkstationUI::delete_installed_model(const std::string& model_id) {
+    if (is_busy() || model_id.empty()) return false;
+    if (!model_setup_checked_) refresh_model_setup_status();
+
+    try {
+        const auto target_dir = !model_setup_.target_models_dir.empty()
+                                    ? model_setup_.target_models_dir
+                                    : default_models_install_dir(models_dir_);
+        const uint64_t freed = delete_catalog_model(target_dir, model_id, setup_explicit_catalog_);
+        pipeline_.reset();
+        refresh_model_setup_status();
+
+        status_msg_ = "Deleted model '" + model_id + "' (freed " + format_bytes_human(freed) + ").";
+        return true;
+    } catch (const std::exception& e) {
+        model_setup_error_ = e.what();
+        status_msg_        = std::string("Delete failed: ") + e.what();
+        return false;
+    }
 }
 
 bool WorkstationUI::save_project_file(const std::filesystem::path& project_path, bool embed_stems) {
@@ -2735,18 +2827,21 @@ void WorkstationUI::poll_worker_and_queued_actions() {
         }
 
         if (!done_models_dir.empty()) {
-            const bool was_opt = downloading_optional_models_;
+            const bool was_opt           = downloading_optional_models_;
             downloading_optional_models_ = false;
             clear_live_job_visuals();
-            models_dir_                       = done_models_dir;
-            model_setup_.models_ready         = true;
-            model_setup_.resolved_models_dir  = done_models_dir;
-            model_setup_.target_models_dir    = done_models_dir;
-            model_setup_error_.clear();
+            {
+                std::lock_guard<std::mutex> lk(worker_mutex_);
+                active_model_dl_id_.clear();
+                active_model_dl_phase_.clear();
+                active_model_dl_eta_ = -1.0;
+            }
+            models_dir_ = done_models_dir;
             pipeline_.reset();
-            refresh_fission_model_availability();
-            status_msg_ = was_opt ? "Meta Stem Fission quantized models installed and ready!"
-                                  : "AI models downloaded and ready! Open or drop an audio file to begin.";
+            refresh_model_setup_status();
+            model_setup_error_.clear();
+            status_msg_ = was_opt ? "AI model installed and ready!"
+                                  : "Required AI models installed and ready! Click Continue to Stem or install optional models.";
         } else if (done_reharm.has_value()) {
             clear_live_job_visuals();
             if (has_session_) {
@@ -3057,10 +3152,11 @@ void WorkstationUI::poll_worker_and_queued_actions() {
             next_proj.session     = std::move(*done_sess);
             const bool is_new_audio = (next_proj.session.workflow_stage == WorkflowStage::BeatSetup);
             if (is_new_audio) {
-                next_proj.ui.guitar_capo_fret = 0;
-                next_proj.ui.guitar_tuning    = 0;
-                auto_guitar_setup_applied_live_ = false;
-                auto_guitar_setup_user_locked_  = false;
+                next_proj.session.master.count_in_bars = std::clamp(next_proj.ui.metronome_count_in_bars, 0, 2);
+                next_proj.ui.guitar_capo_fret          = 0;
+                next_proj.ui.guitar_tuning             = 0;
+                auto_guitar_setup_applied_live_        = false;
+                auto_guitar_setup_user_locked_         = false;
             }
             const auto keep_path  = is_new_audio
                                         ? std::filesystem::path{}
@@ -3131,15 +3227,18 @@ void WorkstationUI::poll_worker_and_queued_actions() {
                     project_     = StemProject{};
                 }
             } else if (failed_kind == ActiveJobKind::DownloadModels) {
-                const bool was_opt = downloading_optional_models_;
                 downloading_optional_models_ = false;
                 clear_live_job_visuals();
-                if (!was_opt) {
-                    model_setup_.models_ready = false;
-                    model_setup_error_ = !err_msg.empty()
-                                             ? err_msg
-                                             : "Model download was cancelled before completion. Click Retry to resume downloading.";
+                {
+                    std::lock_guard<std::mutex> lk(worker_mutex_);
+                    active_model_dl_id_.clear();
+                    active_model_dl_phase_.clear();
+                    active_model_dl_eta_ = -1.0;
                 }
+                refresh_model_setup_status();
+                model_setup_error_ = !err_msg.empty()
+                                         ? err_msg
+                                         : "Model installation was cancelled.";
             } else if (failed_kind == ActiveJobKind::LoadBackup) {
                 const bool was_startup = startup_restore_in_flight_;
                 startup_restore_in_flight_ = false;
@@ -3155,10 +3254,8 @@ void WorkstationUI::poll_worker_and_queued_actions() {
         }
     }
 
-    // 2. Drain external file drop / native dialog queue (wait while model download or project restore is running!)
-    if (!(is_busy() && (active_job_kind_ == ActiveJobKind::DownloadModels ||
-                        active_job_kind_ == ActiveJobKind::LoadBackup)) &&
-        !(model_setup_checked_ && !model_setup_.models_ready)) {
+    // 2. Drain external file drop / native dialog queue (wait while any worker job or setup is active!)
+    if (!is_busy() && !(model_setup_checked_ && !model_setup_.models_ready)) {
         std::vector<QueuedExternalAction> pending;
         {
             std::lock_guard<std::mutex> lk(ext_queue_mutex_);
@@ -3225,6 +3322,11 @@ void WorkstationUI::handle_global_shortcuts() {
     if (ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) return;
 
     const bool models_blocked = model_setup_checked_ && !model_setup_.models_ready;
+    if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Comma)) {
+        if (is_settings_open() && !models_blocked) close_settings();
+        else open_settings(models_blocked ? SettingsTab::Models : settings_tab_);
+        return;
+    }
     if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_O) && !is_busy() && !models_blocked) {
         if (dialog_hooks_.open_audio_dialog) dialog_hooks_.open_audio_dialog();
         else { popup_mode_ = PathPopupMode::OpenAudio; open_popup_next_ = true; path_focus_next_ = true; }
@@ -3232,8 +3334,16 @@ void WorkstationUI::handle_global_shortcuts() {
     }
 
     if (ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        if (theme_preview_active_) {
+            cancel_theme_preview(/*suppress_until_mouse_moves=*/true);
+            return;
+        }
         if (is_busy()) {
             cancel_active_job();
+            return;
+        }
+        if (settings_open_ && (!model_setup_checked_ || model_setup_.models_ready)) {
+            close_settings();
             return;
         }
         if (has_session_ && !is_any_timeline_drag_active() &&
@@ -3243,6 +3353,7 @@ void WorkstationUI::handle_global_shortcuts() {
             return;
         }
     }
+    if (is_settings_open()) return;
     if (!has_session_) return;
     if (is_busy() && (active_job_kind_ == ActiveJobKind::BeatAnalysis ||
                       active_job_kind_ == ActiveJobKind::YouTubeDownload ||
@@ -3416,22 +3527,18 @@ void WorkstationUI::render_top_toolbar() {
 
     // 2. Stage Stepper (1 Beat & Warp -> 2 Studio)
     if (has_session_) {
-        ImGui::SameLine(0.0f, tb_compact ? 6.0f : 8.0f);
+        daw_widgets::toolbar_divider(kCtrlH, tb_compact ? 4.0f : 6.0f);
         auto stage_pill = [&](const char* lbl, WorkflowStage target, bool enabled) {
             const bool active = (view_stage_ == target);
             ImGui::BeginDisabled(!enabled);
-            ImGui::PushStyleColor(ImGuiCol_Button, active ? th.accent : th.bg_button);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active ? detail::lift(th.accent, 0.08f) : th.bg_button_hover);
-            ImGui::PushStyleColor(ImGuiCol_Text, active ? detail::contrast_ink(th.accent) : th.text_primary);
-            if (ImGui::Button(lbl, ImVec2(0.0f, kCtrlH))) {
+            if (daw_widgets::styled_button(lbl, ImVec2(0.0f, kCtrlH), th.accent, active)) {
                 set_view_stage(target);
             }
-            ImGui::PopStyleColor(3);
             ImGui::EndDisabled();
         };
 
         stage_pill(tb_compact ? "1 Beat" : "1 Beat & Warp", WorkflowStage::BeatSetup, !is_busy());
-        ImGui::SameLine(0.0f, 4.0f);
+        ImGui::SameLine(0.0f, 3.0f);
         const bool has_studio = (project_.session.workflow_stage >= WorkflowStage::Studio);
         stage_pill("2 Studio", WorkflowStage::Studio, has_studio && !is_busy());
 
@@ -3439,93 +3546,37 @@ void WorkstationUI::render_top_toolbar() {
         if (view_stage_ == WorkflowStage::BeatSetup) {
             ImGui::SameLine(0.0f, tb_compact ? 6.0f : 8.0f);
             ImGui::BeginDisabled(is_busy());
-            ImGui::PushStyleColor(ImGuiCol_Button, th.cta_green);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.cta_green, 0.08f));
-            ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.cta_green));
-            if (ImGui::Button("Decompose Stems", ImVec2(0.0f, kCtrlH))) {
+            if (ui_icons::icon_text_button("##decompose_cta", Icon::Layers,
+                                           tb_compact ? "Decompose" : "Decompose Stems",
+                                           "Separate song into stems & analyze chords using the active AI separator",
+                                           true, th.cta_green, kCtrlH)) {
                 start_separate_stems_async();
             }
-            ImGui::PopStyleColor(3);
             ImGui::EndDisabled();
 
             ImGui::SameLine(0.0f, 3.0f);
-            if (ui_icons::icon_button("##sep_opts", Icon::Sliders, "Separation Model & Quality", false, th.accent, ImVec2(kCtrlH, kCtrlH))) {
-                ImGui::OpenPopup("##SepOptsPopup");
-            }
-            if (ImGui::BeginPopup("##SepOptsPopup")) {
-                if (!fission_avail_probed_) refresh_fission_model_availability();
-                ImGui::TextColored(th.accent, "Stem Separator Model");
-                ImGui::Separator();
-                ImGui::RadioButton("HTDemucs 6s (Fast Band)", &separator_model_mode_, 0);
-                ImGui::RadioButton("Hybrid (HTDemucs -> Selective DeFormer)", &separator_model_mode_, 1);
-                ImGui::RadioButton("DeFormer-S (Full 12-Stem)", &separator_model_mode_, 2);
-                const bool has_rof = roformer_installed_;
-                ImGui::BeginDisabled(!has_rof);
-                ImGui::RadioButton("Mel-Band RoFormer (Ultra Karaoke 2-Stem)", &separator_model_mode_, 3);
-                ImGui::RadioButton("RoFormer + HTDemucs (Ultra Clean Band)", &separator_model_mode_, 4);
-                ImGui::EndDisabled();
-                if (!has_rof) ImGui::TextDisabled("  (Run python3 scripts/download_models.py --models roformer to install Mel-Band RoFormer)");
-
-                ImGui::Separator();
-                ImGui::TextColored(th.accent, "Meta Stem Fission (Quantized Q8_0 SOTA)");
-                ImGui::BeginDisabled(!fission_small_installed_);
-                ImGui::RadioButton("Stem Fission Small (4s Fast SOTA)", &separator_model_mode_, 5);
-                ImGui::EndDisabled();
-                ImGui::BeginDisabled(!fission_small_installed_ && !fission_large_installed_);
-                ImGui::RadioButton("Stem Fission + HTDemucs (6s SOTA)", &separator_model_mode_, 7);
-                ImGui::EndDisabled();
-                ImGui::BeginDisabled(!fission_large_installed_);
-                ImGui::RadioButton("Stem Fission Large (4s Optional, Very Slow)", &separator_model_mode_, 6);
-                ImGui::EndDisabled();
-                if (!fission_large_installed_ && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                    ImGui::SetTooltip("Optional model (~1.1 GB GGUF) — highest quality but very slow.\nInstall below or run: download_models.py --models fission_large");
-                }
-                if (!fission_small_installed_ || !fission_dereverb_installed_) {
-                    if (ImGui::SmallButton("Install Stem Fission Small + De-Reverb (~1.4 GB)")) {
-                        start_download_models_subset_async("fission");
-                        ImGui::CloseCurrentPopup();
-                    }
-                }
-                if (!fission_large_installed_) {
-                    if (ImGui::SmallButton("Install Optional v1-Large (~1.1 GB, slow)")) {
-                        start_download_models_subset_async("fission_large");
-                        ImGui::CloseCurrentPopup();
-                    }
-                }
-
-                ImGui::Separator();
-                ImGui::TextDisabled("Overlap Quality");
-                ImGui::RadioButton("Balanced (50%)", &separation_speed_mode_, 0); ImGui::SameLine();
-                ImGui::RadioButton("Fast (25%)", &separation_speed_mode_, 1);     ImGui::SameLine();
-                ImGui::RadioButton("Turbo (12.5%)", &separation_speed_mode_, 2);
-                if (separator_model_mode_ == 6) {
-                    ImGui::TextDisabled("  (v1-Large: Fast/Turbo = 1-pass 3x faster; Balanced = 3-pass SOTA)");
-                }
-
-                if (separator_model_mode_ == 1 || separator_model_mode_ == 2) {
-                    ImGui::Separator();
-                    ImGui::TextDisabled("DeFormer Sub-Stems");
-                    for (int s = 0; s < kNumStems; ++s) {
-                        bool bit = (stem_decode_mask_ & (1u << s)) != 0;
-                        if (ImGui::Checkbox(kStemRouting[static_cast<size_t>(s)].display_name, &bit)) {
-                            if (bit) stem_decode_mask_ |= static_cast<uint16_t>(1u << s);
-                            else stem_decode_mask_ &= static_cast<uint16_t>(~(1u << s));
-                        }
-                        if (s % 2 == 0 && s + 1 < kNumStems) ImGui::SameLine(160.0f);
-                    }
-                }
-                ImGui::EndPopup();
+            const auto cur_sep        = static_cast<SeparatorKind>(std::clamp(separator_model_mode_, 0, kNumSeparatorKinds - 1));
+            const std::string sep_tip = std::string("Active Separator: ") + separator_kind_short_name(cur_sep) +
+                                        "\nClick to configure Separator Engine, Quality & AI Models in Settings";
+            if (ui_icons::icon_button("##sep_opts", Icon::Sliders, sep_tip.c_str(),
+                                      is_settings_open() && settings_tab_ == SettingsTab::Separation,
+                                      th.accent, ImVec2(kCtrlH, kCtrlH))) {
+                open_settings(SettingsTab::Separation);
             }
         }
+        daw_widgets::toolbar_divider(kCtrlH, tb_compact ? 4.0f : 6.0f);
     }
 
     // 3. Transport + Recessed OLED Studio LCD (dynamically sized to prevent overflow at 1280x720+)
-    const float fit_w    = tb_compact ? 28.0f : 32.0f;
-    const float snap_w   = tb_compact ? 64.0f : 72.0f;
-    const float out_w    = tb_compact ? 74.0f : 86.0f;
-    const float right_w  = has_session_
-                               ? (26.0f + 2.0f + 26.0f + 2.0f + fit_w + 4.0f + kCtrlH + 4.0f + snap_w + 6.0f + out_w + 6.0f + kCtrlH)
-                               : kCtrlH;
+    const float fit_w          = tb_compact ? 28.0f : 32.0f;
+    const float snap_w         = tb_compact ? 64.0f : 72.0f;
+    const float out_w          = tb_compact ? 74.0f : 86.0f;
+    const float settings_btn_w = has_session_
+                                     ? kCtrlH
+                                     : (ImGui::CalcTextSize("Settings").x + 44.0f);
+    const float right_w        = has_session_
+                                     ? (26.0f + 2.0f + 26.0f + 2.0f + fit_w + 4.0f + kCtrlH + 4.0f + snap_w + 6.0f + out_w + 6.0f + settings_btn_w)
+                                     : settings_btn_w;
     const float spd_w    = tb_compact ? 72.0f : 84.0f;
     const float key_w    = tb_compact ? 64.0f : 74.0f;
     const float ab_w     = tb_compact ? 44.0f : 48.0f;
@@ -3535,7 +3586,6 @@ void WorkstationUI::render_top_toolbar() {
                                : 0.0f;
 
     if (has_session_) {
-        ImGui::SameLine(0.0f, tb_compact ? 6.0f : 10.0f);
         ImGui::BeginDisabled(live_transport_locked);
         const bool playing = audio_.is_playing();
         if (ui_icons::icon_button("##play", playing ? Icon::Pause : Icon::Play,
@@ -3646,11 +3696,17 @@ void WorkstationUI::render_top_toolbar() {
             int semi_i = static_cast<int>(std::lround(mst.transpose_semitones));
             char key_lbl[24];
             std::snprintf(key_lbl, sizeof(key_lbl), "Key %+dst", semi_i);
+            const bool key_shifted = (semi_i != 0);
+            if (key_shifted) {
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, detail::mix_col(th.bg_input, th.accent, th.is_light ? 0.22f : 0.28f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, detail::mix_col(th.bg_input, th.accent, th.is_light ? 0.30f : 0.36f));
+            }
             ImGui::SetNextItemWidth(key_w);
             if (ImGui::DragInt("##key_tr", &semi_i, 0.15f, -12, 12, key_lbl)) {
                 mst.transpose_semitones = static_cast<float>(std::clamp(semi_i, -12, 12));
                 audio_.set_transpose(mst.transpose_semitones, mst.fine_cents);
             }
+            if (key_shifted) ImGui::PopStyleColor(2);
             if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
                 mst.transpose_semitones = 0.0f;
                 audio_.set_transpose(0.0f, mst.fine_cents);
@@ -3661,25 +3717,20 @@ void WorkstationUI::render_top_toolbar() {
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, ctrl_fp_y));
             ImGui::SameLine(0.0f, 4.0f);
             const bool ab = mst.ab_original_mix;
-            ImGui::PushStyleColor(ImGuiCol_Button, ab ? th.warning_gold : th.bg_button);
-            ImGui::PushStyleColor(ImGuiCol_Text, ab ? detail::contrast_ink(th.warning_gold) : th.text_primary);
-            if (ImGui::Button(ab ? "ORIG" : "STEM", ImVec2(ab_w, kCtrlH))) {
+            if (daw_widgets::styled_button(ab ? "ORIG" : "STEM", ImVec2(ab_w, kCtrlH), th.warning_gold, ab)) {
                 mst.ab_original_mix = !mst.ab_original_mix;
                 audio_.set_ab_original(mst.ab_original_mix);
             }
-            ImGui::PopStyleColor(2);
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("A/B Reference: toggle between your Stem Mix and Original Mix");
 
             ImGui::SameLine(0.0f, 3.0f);
             char ci_lbl[16];
             std::snprintf(ci_lbl, sizeof(ci_lbl), "CI:%d", mst.count_in_bars);
-            ImGui::PushStyleColor(ImGuiCol_Button, mst.count_in_bars > 0 ? th.accent_secondary : th.bg_button);
-            ImGui::PushStyleColor(ImGuiCol_Text, mst.count_in_bars > 0 ? detail::contrast_ink(th.accent_secondary) : th.text_primary);
-            if (ImGui::Button(ci_lbl, ImVec2(ci_w, kCtrlH))) {
-                mst.count_in_bars = (mst.count_in_bars + 1) % 3;
+            if (daw_widgets::styled_button(ci_lbl, ImVec2(ci_w, kCtrlH), th.accent_secondary, mst.count_in_bars > 0)) {
+                mst.count_in_bars                   = (mst.count_in_bars + 1) % 3;
+                project_.ui.metronome_count_in_bars = mst.count_in_bars;
                 audio_.sync_master(mst);
             }
-            ImGui::PopStyleColor(2);
             ImGui::PopStyleVar();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Metronome Count-In before playback (0 / 1 / 2 bars)");
             ImGui::EndDisabled();
@@ -3721,13 +3772,9 @@ void WorkstationUI::render_top_toolbar() {
         char snap_btn[24];
         std::snprintf(snap_btn, sizeof(snap_btn), "Snap:%s", kSnapShort[static_cast<int>(snap_grid_div_)]);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, ctrl_fp_y));
-        ImGui::PushStyleColor(ImGuiCol_Button, snap_on ? th.accent : th.bg_button);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, snap_on ? detail::lift(th.accent, 0.08f) : th.bg_button_hover);
-        ImGui::PushStyleColor(ImGuiCol_Text, snap_on ? detail::contrast_ink(th.accent) : th.text_primary);
-        if (ImGui::Button(snap_btn, ImVec2(snap_w, kCtrlH))) {
+        if (daw_widgets::styled_button(snap_btn, ImVec2(snap_w, kCtrlH), th.accent, snap_on)) {
             ImGui::OpenPopup("##SnapDivPop");
         }
-        ImGui::PopStyleColor(3);
         ImGui::PopStyleVar();
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Beat-Grid Snap for Loop, Trim & Duck timing\n(Click to choose grid | Hold Alt while dragging to bypass)");
@@ -3754,110 +3801,31 @@ void WorkstationUI::render_top_toolbar() {
         ImGui::SameLine(0.0f, 6.0f);
     }
 
-    if (ui_icons::icon_button("##theme_btn", Icon::Palette, "Switch Studio Theme", false, th.accent, ImVec2(kCtrlH, kCtrlH)) ||
-        open_theme_picker_next_) {
-        open_theme_picker_next_ = false;
-        if (!theme_picker_open_) {
-            theme_picker_saved_id_  = hero_swatch_previewing_ ? hero_swatch_saved_id_ : current_daw_theme().id;
-            theme_picker_open_      = true;
-            theme_picker_confirmed_ = false;
+    {
+        const bool settings_active = is_settings_open();
+        const ImVec4 gear_accent   = models_blocked ? th.warning_gold : th.accent;
+        const char* gear_tip       = models_blocked
+                                         ? "First-Run Setup — Missing Required AI Models (Settings)"
+                                         : "Settings — Themes, AI Models, Separation & Studio Preferences (Ctrl+,)";
+        bool clicked = false;
+        if (!has_session_) {
+            clicked = ui_icons::icon_text_button("##settings_btn", Icon::Gear, "Settings", gear_tip,
+                                                 settings_active || models_blocked, gear_accent, kCtrlH);
+        } else {
+            clicked = ui_icons::icon_button("##settings_btn", Icon::Gear, gear_tip,
+                                            settings_active || models_blocked, gear_accent, ImVec2(kCtrlH, kCtrlH));
         }
-        ImGui::OpenPopup("##ThemePickerPopup");
-    }
-
-    std::optional<std::pair<DawThemeId, bool>> deferred_theme_change;
-    if (ImGui::BeginPopup("##ThemePickerPopup")) {
-        ImGui::TextColored(th.accent, "Studio Color Themes (%d)", kNumDawThemes);
-        ImGui::Separator();
-        int dark_ids[kNumDawThemes], light_ids[kNumDawThemes];
-        size_t n_dark = 0, n_light = 0;
-        for (int i = 0; i < kNumDawThemes; ++i) {
-            if (daw_theme_catalog()[static_cast<size_t>(i)].is_light) light_ids[n_light++] = i;
-            else dark_ids[n_dark++] = i;
+        if (clicked) {
+            if (settings_active && !models_blocked) close_settings();
+            else open_settings(models_blocked ? SettingsTab::Models : settings_tab_);
         }
-
-        std::optional<DawThemeId> hovered_theme_id;
-        std::optional<DawThemeId> clicked_theme_id;
-        const bool kb_nav_visible      = ImGui::GetCurrentContext()->NavCursorVisible;
-        const bool popup_cancelled_now = ImGui::IsKeyPressed(ImGuiKey_Escape) || ImGui::GetIO().AppFocusLost;
-        if (popup_cancelled_now) {
-            ImGui::CloseCurrentPopup();
-        }
-
-        if (ImGui::BeginTable("##ThemeCols", 2, ImGuiTableFlags_SizingFixedFit)) {
-            ImGui::TableSetupColumn("Dark", ImGuiTableColumnFlags_WidthFixed, 228.0f);
-            ImGui::TableSetupColumn("Light", ImGuiTableColumnFlags_WidthFixed, 228.0f);
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextDisabled("DARK THEMES (%zu)", n_dark);
-            ImGui::TableSetColumnIndex(1);
-            ImGui::TextDisabled("LIGHT THEMES (%zu)", n_light);
-
-            const size_t n_rows = std::max(n_dark, n_light);
-            for (size_t r = 0; r < n_rows; ++r) {
-                ImGui::TableNextRow();
-                if (r < n_dark) {
-                    ImGui::TableSetColumnIndex(0);
-                    const auto id   = static_cast<DawThemeId>(dark_ids[r]);
-                    const auto& pal = daw_theme_catalog()[static_cast<size_t>(dark_ids[r])];
-                    bool row_hov    = false;
-                    if (daw_widgets::draw_theme_picker_row(
-                            pal, current_daw_theme().id == id, 222.0f, &row_hov, id == theme_picker_saved_id_)) {
-                        clicked_theme_id = id;
-                        ImGui::CloseCurrentPopup();
-                    }
-                    if (row_hov || (kb_nav_visible && ImGui::IsItemFocused())) hovered_theme_id = id;
-                }
-                if (r < n_light) {
-                    ImGui::TableSetColumnIndex(1);
-                    const auto id   = static_cast<DawThemeId>(light_ids[r]);
-                    const auto& pal = daw_theme_catalog()[static_cast<size_t>(light_ids[r])];
-                    bool row_hov    = false;
-                    if (daw_widgets::draw_theme_picker_row(
-                            pal, current_daw_theme().id == id, 222.0f, &row_hov, id == theme_picker_saved_id_)) {
-                        clicked_theme_id = id;
-                        ImGui::CloseCurrentPopup();
-                    }
-                    if (row_hov || (kb_nav_visible && ImGui::IsItemFocused())) hovered_theme_id = id;
-                }
-            }
-            ImGui::EndTable();
-        }
-        ImGui::EndPopup();
-
-        if (popup_cancelled_now) {
-            theme_picker_open_      = false;
-            theme_picker_confirmed_ = false;
-            if (current_daw_theme().id != theme_picker_saved_id_) {
-                deferred_theme_change = {theme_picker_saved_id_, false};
-            }
-        } else if (clicked_theme_id.has_value()) {
-            theme_picker_confirmed_ = true;
-            theme_picker_open_      = false;
-            hero_swatch_previewing_ = false;
-            deferred_theme_change   = {*clicked_theme_id, true};
-        } else if (hovered_theme_id.has_value() && *hovered_theme_id != current_daw_theme().id) {
-            deferred_theme_change = {*hovered_theme_id, false};
-        }
-    } else if (theme_picker_open_) {
-        // Menu closed via Escape, clicking outside, or focus loss without clicking a theme -> cancel & revert!
-        if (!theme_picker_confirmed_ && current_daw_theme().id != theme_picker_saved_id_) {
-            deferred_theme_change = {theme_picker_saved_id_, false};
-        }
-        theme_picker_open_      = false;
-        theme_picker_confirmed_ = false;
     }
 
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
-
-    // Apply live hover preview / confirm / cancel OUTSIDE pushed style vars & colors so ImGuiStyle stays clean!
-    if (deferred_theme_change.has_value()) {
-        set_theme(deferred_theme_change->first, deferred_theme_change->second);
-    }
 }
-// ============================================================================
+
 void WorkstationUI::render_status_bar() {
     const auto& th = current_daw_theme();
     constexpr float kBarH = 26.0f;
@@ -3865,35 +3833,71 @@ void WorkstationUI::render_status_bar() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 0.0f));
     ImGui::BeginChild("##StatusBar", ImVec2(0.0f, kBarH), ImGuiChildFlags_Borders, kFixedPanelFlags);
 
-    ImDrawList* dl       = ImGui::GetWindowDrawList();
-    const ImVec2 win_p0  = ImGui::GetWindowPos();
-    const float  win_w   = ImGui::GetWindowWidth();
-    const float  cy      = win_p0.y + kBarH * 0.5f;
-    const float  txt_h   = ImGui::GetTextLineHeight();
-    const float  txt_y   = win_p0.y + (kBarH - txt_h) * 0.5f;
+    ImDrawList* dl      = ImGui::GetWindowDrawList();
+    const ImVec2 win_p0 = ImGui::GetWindowPos();
+    const float  win_w  = ImGui::GetWindowWidth();
+    const float  cy     = win_p0.y + kBarH * 0.5f;
+    const float  txt_h  = ImGui::GetTextLineHeight();
+    const float  txt_y  = win_p0.y + (kBarH - txt_h) * 0.5f;
 
-    // Right-aligned GPU & Theme badge (measure first so left status text never collides with it!)
-    char right_txt[160];
-    std::snprintf(right_txt, sizeof(right_txt), "%s  |  %s",
-                  (has_session_ && !project_.session.gpu_device_name.empty())
-                      ? project_.session.gpu_device_name.c_str()
-                      : "Vulkan Ready",
-                  th.name);
-    const float right_tw = ImGui::CalcTextSize(right_txt).x;
-    const float right_x  = win_p0.x + win_w - right_tw - 12.0f;
+    // Right-aligned clickable Theme Swatch Pill + GPU device label (measured right-to-left -> zero overlap!)
+    const float theme_tw  = ImGui::CalcTextSize(th.name).x;
+    const float theme_pw  = 34.0f + theme_tw + 10.0f;
+    const float theme_ph  = 18.0f;
+    const float theme_x0  = win_p0.x + win_w - theme_pw - 12.0f;
+    const float theme_y0  = win_p0.y + (kBarH - theme_ph) * 0.5f;
 
-    // Live indicator dot + vertically centered status message
+    const char* gpu_lbl = (has_session_ && !project_.session.gpu_device_name.empty())
+                              ? project_.session.gpu_device_name.c_str()
+                              : (model_setup_checked_ && model_setup_.vulkan.available
+                                     ? model_setup_.vulkan.device_name.c_str()
+                                     : "Vulkan Ready");
+    const float gpu_tw = ImGui::CalcTextSize(gpu_lbl).x;
+    const float gpu_x  = theme_x0 - gpu_tw - 14.0f;
+
+    // Live indicator dot (with subtle pulse halo while busy) + vertically centered status message
     const ImVec4 dot_col = is_busy() ? th.warning_gold : (has_session_ ? th.cta_green : th.text_disabled);
-    dl->AddCircleFilled(ImVec2(win_p0.x + 14.0f, cy), 4.0f, detail::to_u32(dot_col));
+    const ImVec2 dot_c(win_p0.x + 14.0f, cy);
+    if (is_busy()) {
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 5.0f);
+        dl->AddCircleFilled(dot_c, 4.0f + pulse * 3.0f, detail::to_u32(dot_col, 0.25f * (1.0f - pulse * 0.5f)), 16);
+    }
+    dl->AddCircleFilled(dot_c, 4.0f, detail::to_u32(dot_col), 16);
 
     const float msg_x      = win_p0.x + 25.0f;
-    const float msg_clip_r = std::max(msg_x + 40.0f, right_x - 16.0f);
+    const float msg_clip_r = std::max(msg_x + 40.0f, (gpu_x > msg_x + 100.0f ? gpu_x : theme_x0) - 14.0f);
     dl->PushClipRect(ImVec2(msg_x, win_p0.y), ImVec2(msg_clip_r, win_p0.y + kBarH), true);
     dl->AddText(ImVec2(msg_x, txt_y), detail::to_u32(th.text_primary), status_msg_.c_str());
     dl->PopClipRect();
 
-    if (right_x > msg_x + 80.0f) {
-        dl->AddText(ImVec2(right_x, txt_y), detail::to_u32(th.text_disabled), right_txt);
+    if (gpu_x > msg_x + 100.0f) {
+        dl->AddText(ImVec2(gpu_x, txt_y), detail::to_u32(th.text_disabled), gpu_lbl);
+    }
+
+    if (theme_x0 > msg_x + 60.0f) {
+        ImGui::SetCursorScreenPos(ImVec2(theme_x0, theme_y0));
+        const bool clicked_theme = ImGui::InvisibleButton("##status_theme_pill", ImVec2(theme_pw, theme_ph));
+        const bool hov_theme     = ImGui::IsItemHovered();
+        if (hov_theme) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Active Theme: %s\nClick to switch Studio Color Themes in Settings", th.name);
+        }
+        const ImVec2 tp0(theme_x0, theme_y0);
+        const ImVec2 tp1(theme_x0 + theme_pw, theme_y0 + theme_ph);
+        dl->AddRectFilled(tp0, tp1, detail::to_u32(hov_theme ? th.bg_button_hover : th.bg_button, 0.85f), 4.0f);
+        if (hov_theme) {
+            dl->AddRect(tp0, tp1, detail::to_u32(th.accent, 0.72f), 4.0f);
+        }
+        for (int i = 0; i < 3; ++i) {
+            const ImVec2 sc(tp0.x + 9.0f + static_cast<float>(i) * 8.0f, cy);
+            dl->AddCircleFilled(sc, 3.3f, detail::to_u32(th.swatches[static_cast<size_t>(i)]), 12);
+            dl->AddCircle(sc, 3.3f, detail::to_u32(th.border, 0.85f), 12, 0.8f);
+        }
+        dl->AddText(ImVec2(tp0.x + 33.0f, txt_y),
+                    detail::to_u32(hov_theme ? th.text_primary : th.text_secondary), th.name);
+        if (clicked_theme) {
+            open_settings(SettingsTab::Appearance);
+        }
     }
 
     ImGui::EndChild();
@@ -3902,18 +3906,1134 @@ void WorkstationUI::render_status_bar() {
 }
 
 // ============================================================================
+// Consolidated Settings Page (Models & Setup | Appearance | Separation | Studio & System)
+// ============================================================================
+void WorkstationUI::render_settings_sidebar(float side_w, float body_h) {
+    const auto& th = current_daw_theme();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_canvas);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+    ImGui::BeginChild("##SettingsSidebar", ImVec2(side_w, body_h), ImGuiChildFlags_Borders, kFixedPanelFlags);
+
+    ImDrawList* sdl       = ImGui::GetWindowDrawList();
+    const float sw        = ImGui::GetContentRegionAvail().x;
+    constexpr float kNavH = 48.0f;
+
+    auto nav_item = [&](SettingsTab tab, ui_icons::Icon icon, const char* title,
+                        const std::string& subtitle, const char* status_pill = nullptr,
+                        ImVec4 pill_col = ImVec4(0, 0, 0, 0), bool draw_theme_swatches = false) {
+        const bool active = (settings_tab_ == tab);
+        const ImVec2 p0   = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + sw, p0.y + kNavH);
+
+        ImGui::PushID(static_cast<int>(tab) + 700);
+        const bool clicked = ImGui::InvisibleButton("##nav_tab", ImVec2(sw, kNavH));
+        const bool hov     = ImGui::IsItemHovered();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::PopID();
+
+        const float rad = std::clamp(ImGui::GetStyle().FrameRounding + 1.0f, 2.0f, 6.0f);
+        if (active || hov) {
+            const ImVec4 bg = active ? detail::with_alpha(th.accent, th.is_light ? 0.16f : 0.22f)
+                                     : detail::with_alpha(th.bg_button_hover, 0.72f);
+            sdl->AddRectFilled(p0, p1, detail::to_u32(bg), rad);
+            if (active) {
+                sdl->AddRectFilled(ImVec2(p0.x, p0.y + 6.0f), ImVec2(p0.x + 3.5f, p1.y - 6.0f),
+                                   detail::to_u32(th.accent), 2.0f);
+                sdl->AddRect(p0, p1, detail::to_u32(th.accent, 0.48f), rad);
+            }
+        }
+
+        const float top_y = p0.y + 8.0f;
+        const float sub_y = p0.y + 27.0f;
+        ui_icons::draw_icon(sdl, icon, ImVec2(p0.x + 18.0f, top_y + 7.5f), 7.2f,
+                            detail::to_u32(active ? th.accent : th.text_secondary));
+
+        float right_edge = p1.x - 8.0f;
+        if (status_pill && status_pill[0] != '\0') {
+            const ImVec2 bts = ImGui::CalcTextSize(status_pill);
+            const float bw   = bts.x + 10.0f;
+            const ImVec2 bp0(p1.x - bw - 6.0f, top_y - 1.0f);
+            const ImVec2 bp1(p1.x - 6.0f, top_y + 15.0f);
+            sdl->AddRectFilled(bp0, bp1, detail::to_u32(pill_col, th.is_light ? 0.20f : 0.24f), 3.5f);
+            sdl->AddText(ImVec2(bp0.x + 5.0f, bp0.y + (16.0f - bts.y) * 0.5f),
+                         detail::to_u32(detail::legible_text(th, pill_col)), status_pill);
+            right_edge = bp0.x - 6.0f;
+        }
+
+        sdl->PushClipRect(ImVec2(p0.x + 33.0f, p0.y + 4.0f), ImVec2(right_edge, p0.y + 25.0f), true);
+        sdl->AddText(ImVec2(p0.x + 33.0f, top_y),
+                     detail::to_u32(active ? th.text_primary : th.text_secondary), title);
+        sdl->PopClipRect();
+
+        float sub_right = p1.x - 8.0f;
+        if (draw_theme_swatches) {
+            const float sw_x0 = p1.x - 35.0f;
+            const float sw_cy = sub_y + 6.5f;
+            for (int i = 0; i < 3; ++i) {
+                const ImVec2 sc(sw_x0 + static_cast<float>(i) * 9.5f, sw_cy);
+                sdl->AddCircleFilled(sc, 4.0f, detail::to_u32(th.swatches[static_cast<size_t>(i)]), 14);
+                sdl->AddCircle(sc, 4.0f, detail::to_u32(th.border, 0.85f), 14, 1.0f);
+            }
+            sub_right = sw_x0 - 6.0f;
+        }
+        sdl->PushClipRect(ImVec2(p0.x + 33.0f, sub_y - 2.0f), ImVec2(sub_right, p1.y - 4.0f), true);
+        sdl->AddText(ImVec2(p0.x + 33.0f, sub_y),
+                     detail::to_u32(active ? th.text_secondary : th.text_disabled), subtitle.c_str());
+        sdl->PopClipRect();
+
+        if (clicked) set_settings_tab(tab);
+        ImGui::Dummy(ImVec2(1.0f, 4.0f));
+    };
+
+    const int n_inst  = model_setup_.required_installed_count + model_setup_.optional_installed_count;
+    const int n_total = model_setup_.required_total_count + model_setup_.optional_total_count;
+    const std::string mod_sub =
+        model_setup_.models_ready
+            ? (std::to_string(n_inst) + "/" + std::to_string(n_total) + " · " +
+               format_bytes_human(model_setup_.total_installed_bytes))
+            : (std::to_string(model_setup_.required_total_count - model_setup_.required_installed_count) + " required missing");
+    nav_item(SettingsTab::Models, Icon::Layers, "Models & Setup", mod_sub,
+             model_setup_.models_ready ? nullptr : "Setup",
+             th.warning_gold);
+
+    nav_item(SettingsTab::Appearance, Icon::Palette, "Appearance", th.name, nullptr, th.accent, true);
+
+    const auto cur_sep = static_cast<SeparatorKind>(std::clamp(separator_model_mode_, 0, kNumSeparatorKinds - 1));
+    nav_item(SettingsTab::Separation, Icon::Sliders, "Separation", separator_kind_short_name(cur_sep));
+
+    nav_item(SettingsTab::Studio, Icon::Gear, "Studio & System", "Playback, Guitar & Paths");
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+}
+
+void WorkstationUI::render_settings_models_tab(
+    bool                              models_downloading,
+    const std::string&                active_mid,
+    const std::string&                active_phase,
+    std::string&                      pending_delete_id,
+    std::vector<ModelInstallRequest>& pending_install_reqs) {
+    const auto& th  = current_daw_theme();
+    ImDrawList* cdl = ImGui::GetWindowDrawList();
+    const float pw  = ImGui::GetContentRegionAvail().x;
+    const float rad = std::clamp(ImGui::GetStyle().FrameRounding + 1.0f, 2.0f, 6.0f);
+
+    // Top section header with flush-right contextual "Re-check" button
+    const float hdr_x0 = ImGui::GetCursorPosX();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextColored(th.accent, "SYSTEM PREREQUISITES");
+    const float rech_w = 104.0f;
+    ImGui::SameLine(hdr_x0 + std::max(180.0f, pw - rech_w));
+    ImGui::BeginDisabled(is_busy());
+    if (ui_icons::icon_text_button("##recheck_prereq", Icon::Reset, "Re-check",
+                                   "Re-scan Vulkan GPU, Python 3, yt-dlp, and installed GGUF models on disk",
+                                   false, th.accent, 24.0f, rech_w)) {
+        refresh_model_setup_status();
+        status_msg_ = "Re-checked system prerequisites and installed models.";
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+
+    constexpr float kCardH = 56.0f;
+    constexpr float kGap   = 8.0f;
+    const float card_w     = std::floor((pw - 2.0f * kGap) / 3.0f);
+
+    auto draw_prereq_card = [&](const char* id, const char* title, const char* badge,
+                                ImVec4 badge_col, const std::string& sub, const char* tip) {
+        const ImVec2 p0      = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + card_w, p0.y + kCardH);
+        const ImVec4 card_bg = detail::mix_col(th.bg_panel, badge_col, th.is_light ? 0.05f : 0.08f);
+        cdl->AddRectFilled(p0, p1, detail::to_u32(card_bg), rad);
+        cdl->AddRect(p0, p1, detail::to_u32(badge_col, 0.55f), rad);
+
+        cdl->AddCircleFilled(ImVec2(p0.x + 12.0f, p0.y + 17.0f), 4.2f, detail::to_u32(badge_col));
+        cdl->AddText(ImVec2(p0.x + 22.0f, p0.y + 9.0f), detail::to_u32(th.text_primary), title);
+
+        const ImVec2 bts = ImGui::CalcTextSize(badge);
+        const float bw   = bts.x + 10.0f;
+        const ImVec2 bp0(p1.x - bw - 7.0f, p0.y + 8.0f);
+        const ImVec2 bp1(p1.x - 7.0f, p0.y + 25.0f);
+        cdl->AddRectFilled(bp0, bp1, detail::to_u32(badge_col, th.is_light ? 0.20f : 0.26f), 3.5f);
+        cdl->AddText(ImVec2(bp0.x + 5.0f, bp0.y + (17.0f - bts.y) * 0.5f),
+                     detail::to_u32(detail::legible_text(th, badge_col)), badge);
+
+        cdl->PushClipRect(ImVec2(p0.x + 10.0f, p0.y + 28.0f), ImVec2(p1.x - 10.0f, p1.y - 4.0f), true);
+        cdl->AddText(ImVec2(p0.x + 10.0f, p0.y + 32.0f), detail::to_u32(th.text_secondary), sub.c_str());
+        cdl->PopClipRect();
+
+        ImGui::InvisibleButton(id, ImVec2(card_w, kCardH));
+        if (tip && tip[0] && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", tip);
+        }
+    };
+
+    const std::string vk_badge =
+        model_setup_.vulkan.available
+            ? (model_setup_.vulkan.vram_total_bytes > 0
+                   ? ("Ready · " + format_bytes_human(model_setup_.vulkan.vram_total_bytes))
+                   : std::string("Ready"))
+            : std::string("CPU");
+    const std::string vk_sub =
+        model_setup_.vulkan.available
+            ? model_setup_.vulkan.device_name
+            : std::string("No Vulkan GPU (CPU fallback)");
+    const std::string vk_tip =
+        model_setup_.vulkan.available
+            ? (model_setup_.vulkan.device_name + " (" + format_bytes_human(model_setup_.vulkan.vram_total_bytes) + " VRAM)")
+            : model_setup_.vulkan.error_message;
+    draw_prereq_card("##PreVk", "Vulkan GPU",
+                     vk_badge.c_str(),
+                     model_setup_.vulkan.available ? th.cta_green : th.warning_gold,
+                     vk_sub,
+                     vk_tip.c_str());
+    ImGui::SameLine(0.0f, kGap);
+
+    const std::string py_sub = model_setup_.python.ready()
+                                   ? (model_setup_.python.version_text + " (stdlib — no NumPy)")
+                                   : "Python 3.8+ required";
+    draw_prereq_card("##PrePy", "Python 3",
+                     model_setup_.python.ready() ? "Ready" : "Missing",
+                     model_setup_.python.ready() ? th.cta_green : th.danger,
+                     py_sub,
+                     model_setup_.python.ready() ? model_setup_.python.executable_path.string().c_str()
+                                                 : model_setup_.python.error_message.c_str());
+    ImGui::SameLine(0.0f, kGap);
+
+    const std::string yt_sub = model_setup_.yt_dlp.available
+                                   ? (model_setup_.yt_dlp.has_ffmpeg ? "yt-dlp + ffmpeg ready" : "yt-dlp ready")
+                                   : "Optional (YouTube import)";
+    draw_prereq_card("##PreYt", "yt-dlp",
+                     model_setup_.yt_dlp.available ? "Ready" : "Optional",
+                     model_setup_.yt_dlp.available ? th.cta_green : th.text_disabled,
+                     yt_sub,
+                     model_setup_.yt_dlp.available ? model_setup_.yt_dlp.yt_dlp_path.string().c_str()
+                                                   : yt_dlp_install_help_text().c_str());
+
+    // Dynamic-height alert card when Python is missing or an install error occurred (never clips!)
+    const bool show_alert = !model_setup_error_.empty() || !model_setup_.python.ready();
+    if (show_alert) {
+        ImGui::Spacing();
+        const std::string& alert_txt = !model_setup_error_.empty() ? model_setup_error_ : model_setup_.python.error_message;
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 9.0f);
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + pw - 24.0f);
+        ImGui::TextColored(detail::legible_text(th, th.danger), "%s", alert_txt.c_str());
+        ImGui::PopTextWrapPos();
+        daw_widgets::end_section_card(sc, &th.danger);
+    }
+
+    ImGui::Spacing();
+
+    auto render_model_group = [&](const char* heading, bool want_required) {
+        ImGui::PushStyleColor(ImGuiCol_Text, want_required ? th.accent : th.text_secondary);
+        ImGui::TextUnformatted(heading);
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        int row_idx = 0;
+        for (const auto& ms : model_setup_.models) {
+            if (ms.spec.required != want_required) continue;
+
+            const float rw        = ImGui::GetContentRegionAvail().x;
+            constexpr float row_h = 54.0f;
+            const ImVec2 rp0      = ImGui::GetCursorScreenPos();
+            const ImVec2 rp1(rp0.x + rw, rp0.y + row_h);
+
+            const bool is_active_dl = models_downloading && (active_mid == ms.spec.id);
+            const ImVec4 stripe_col = is_active_dl
+                                          ? th.accent
+                                          : (ms.installed ? th.cta_green
+                                                          : (ms.spec.required ? th.warning_gold : th.border));
+            const ImVec4 row_bg = is_active_dl
+                                      ? detail::mix_col(th.bg_panel, th.accent, th.is_light ? 0.12f : 0.18f)
+                                      : ((row_idx % 2 == 0) ? th.bg_panel
+                                                            : detail::mix_col(th.bg_panel, th.bg_canvas, 0.45f));
+            cdl->AddRectFilled(rp0, rp1, detail::to_u32(row_bg), rad);
+            cdl->AddRectFilled(ImVec2(rp0.x, rp0.y + 4.0f), ImVec2(rp0.x + 3.5f, rp1.y - 4.0f),
+                               detail::to_u32(stripe_col), 2.0f);
+            cdl->AddRect(rp0, rp1,
+                         detail::to_u32(is_active_dl ? th.accent : th.border, is_active_dl ? 0.85f : 0.52f), rad);
+
+            const float col_act_w    = 124.0f;
+            const float col_quant_w  = 78.0f;
+            const float col_status_w = 148.0f;
+            const float col_name_w   = std::max(160.0f, rw - col_status_w - col_quant_w - col_act_w - 30.0f);
+
+            // Col 1: Name + Tag + Description
+            const float x_name = rp0.x + 12.0f;
+            cdl->PushClipRect(ImVec2(x_name, rp0.y + 4.0f), ImVec2(x_name + col_name_w, rp1.y - 4.0f), true);
+            cdl->AddText(ImVec2(x_name, rp0.y + 9.0f), detail::to_u32(th.text_primary), ms.spec.name.c_str());
+            const float name_tw = ImGui::CalcTextSize(ms.spec.name.c_str()).x;
+            const char* tag_txt = ms.spec.required ? "REQUIRED" : "OPTIONAL";
+            const ImVec4 tag_c  = ms.spec.required ? th.warning_gold : th.text_disabled;
+            const ImVec2 tag_ts = ImGui::CalcTextSize(tag_txt);
+            const ImVec2 tp0(x_name + name_tw + 8.0f, rp0.y + 8.0f);
+            const ImVec2 tp1(tp0.x + tag_ts.x + 10.0f, tp0.y + 16.0f);
+            if (tp1.x < x_name + col_name_w) {
+                cdl->AddRectFilled(tp0, tp1, detail::to_u32(tag_c, th.is_light ? 0.18f : 0.22f), 3.0f);
+                cdl->AddText(ImVec2(tp0.x + 5.0f, tp0.y + (16.0f - tag_ts.y) * 0.5f),
+                             detail::to_u32(detail::legible_text(th, tag_c)), tag_txt);
+            }
+            cdl->AddText(ImVec2(x_name, rp0.y + 30.0f), detail::to_u32(th.text_secondary), ms.spec.description.c_str());
+            cdl->PopClipRect();
+
+            ImGui::SetCursorScreenPos(ImVec2(x_name, rp0.y + 4.0f));
+            ImGui::InvisibleButton(("##mhover_" + ms.spec.id).c_str(), ImVec2(col_name_w, row_h - 8.0f));
+            if (ImGui::IsItemHovered()) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted(ms.spec.name.c_str());
+                ImGui::TextDisabled("%s", ms.spec.description.c_str());
+                ImGui::Separator();
+                ImGui::TextDisabled("License: %s", ms.spec.license.c_str());
+                ImGui::TextDisabled("Download size: ~%d MiB (converted & quantized locally in C++)", ms.spec.approx_download_mib);
+                if (ms.installed) ImGui::TextDisabled("File: %s", ms.installed_path.filename().string().c_str());
+                ImGui::EndTooltip();
+            }
+
+            // Col 2: Installed / Quant / Size Status
+            std::string& sel_q = model_selected_quant_[ms.spec.id];
+            if (sel_q.empty() || !ms.spec.supports_quant(sel_q)) {
+                sel_q = (ms.installed && ms.spec.supports_quant(ms.installed_quant)) ? ms.installed_quant : ms.spec.default_quant;
+            }
+            const float x_st = x_name + col_name_w + 8.0f;
+            cdl->PushClipRect(ImVec2(x_st, rp0.y + 4.0f), ImVec2(x_st + col_status_w, rp1.y - 4.0f), true);
+            if (is_active_dl) {
+                const std::string ph = active_phase.empty() ? "Installing..." : (active_phase + "...");
+                cdl->AddCircleFilled(ImVec2(x_st + 6.0f, rp0.y + 18.0f), 4.0f, detail::to_u32(th.accent));
+                cdl->AddText(ImVec2(x_st + 16.0f, rp0.y + 10.0f), detail::to_u32(detail::legible_text(th, th.accent)), ph.c_str());
+                cdl->AddText(ImVec2(x_st + 16.0f, rp0.y + 30.0f), detail::to_u32(th.text_secondary),
+                             ("Target: " + quant_label_upper(sel_q)).c_str());
+            } else if (ms.installed) {
+                const std::string sz_str = format_bytes_human(ms.size_bytes);
+                const std::string top_st = "Installed (" + quant_label_upper(ms.installed_quant) + ")";
+                cdl->AddCircleFilled(ImVec2(x_st + 6.0f, rp0.y + 18.0f), 4.0f, detail::to_u32(th.cta_green));
+                cdl->AddText(ImVec2(x_st + 16.0f, rp0.y + 10.0f),
+                             detail::to_u32(detail::legible_text(th, th.cta_green)), top_st.c_str());
+                cdl->AddText(ImVec2(x_st + 16.0f, rp0.y + 30.0f), detail::to_u32(th.text_secondary), sz_str.c_str());
+            } else {
+                const ImVec4 miss_c = ms.spec.required ? th.warning_gold : th.text_disabled;
+                char est_b[48];
+                std::snprintf(est_b, sizeof(est_b), "~%d MiB GGUF", ms.spec.approx_gguf_mib_for_quant(sel_q));
+                cdl->AddCircleFilled(ImVec2(x_st + 6.0f, rp0.y + 18.0f), 4.0f, detail::to_u32(miss_c));
+                cdl->AddText(ImVec2(x_st + 16.0f, rp0.y + 10.0f),
+                             detail::to_u32(ms.spec.required ? detail::legible_text(th, miss_c) : miss_c),
+                             ms.spec.required ? "Missing" : "Not Installed");
+                cdl->AddText(ImVec2(x_st + 16.0f, rp0.y + 30.0f), detail::to_u32(th.text_secondary), est_b);
+            }
+            cdl->PopClipRect();
+
+            // Col 3: Quantization Picker
+            const float x_q = x_st + col_status_w + 6.0f;
+            ImGui::SetCursorScreenPos(ImVec2(x_q, rp0.y + 14.0f));
+            if (ms.spec.supported_quants.size() > 1) {
+                ImGui::BeginDisabled(is_busy());
+                ImGui::SetNextItemWidth(col_quant_w - 6.0f);
+                const std::string cur_lbl = quant_label_upper(sel_q);
+                if (ImGui::BeginCombo(("##q_" + ms.spec.id).c_str(), cur_lbl.c_str())) {
+                    for (const auto& qopt : ms.spec.supported_quants) {
+                        char qlbl[48];
+                        std::snprintf(qlbl, sizeof(qlbl), "%s (~%d MiB)",
+                                      quant_label_upper(qopt).c_str(), ms.spec.approx_gguf_mib_for_quant(qopt));
+                        if (ImGui::Selectable(qlbl, sel_q == qopt)) sel_q = qopt;
+                    }
+                    ImGui::EndCombo();
+                }
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Choose C++ GGUF quantization format (Q8_0 = highest quality, Q4_0 = smallest)");
+                }
+            } else {
+                const std::string q_lbl = quant_label_upper(sel_q);
+                const ImVec2 qts        = ImGui::CalcTextSize(q_lbl.c_str());
+                const ImVec2 qp0(x_q + 4.0f, rp0.y + 16.0f);
+                const ImVec2 qp1(x_q + col_quant_w - 10.0f, rp0.y + 38.0f);
+                cdl->AddRectFilled(qp0, qp1, detail::to_u32(th.bg_button, 0.70f), 4.0f);
+                cdl->AddText(ImVec2(qp0.x + (qp1.x - qp0.x - qts.x) * 0.5f, qp0.y + (22.0f - qts.y) * 0.5f),
+                             detail::to_u32(th.text_secondary), q_lbl.c_str());
+            }
+
+            // Col 4: Action Buttons
+            const float x_act    = x_q + col_quant_w + 6.0f;
+            const bool can_dl    = !is_busy() && model_setup_.python.ready();
+            const bool want_swap = ms.installed && !ms.installed_quant.empty() && (sel_q != ms.installed_quant);
+
+            ImGui::SetCursorScreenPos(ImVec2(x_act, rp0.y + 13.0f));
+            if (!ms.installed) {
+                ImGui::BeginDisabled(!can_dl);
+                if (daw_widgets::styled_button(("Download##dl_" + ms.spec.id).c_str(),
+                                               ImVec2(col_act_w - 8.0f, 28.0f),
+                                               th.accent, ms.spec.required)) {
+                    pending_install_reqs.push_back({ms.spec.id, sel_q});
+                }
+                ImGui::EndDisabled();
+                if (!model_setup_.python.ready() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("Install Python 3.8+ first, then click Re-check");
+                }
+            } else if (want_swap) {
+                const float w_del = 30.0f;
+                const float w_sw  = col_act_w - 8.0f - w_del - 6.0f;
+                ImGui::BeginDisabled(!can_dl);
+                if (daw_widgets::styled_button(("Use " + quant_label_upper(sel_q) + "##sw_" + ms.spec.id).c_str(),
+                                               ImVec2(w_sw, 28.0f), th.accent, true)) {
+                    pending_install_reqs.push_back({ms.spec.id, sel_q});
+                }
+                ImGui::EndDisabled();
+                ImGui::SameLine(0.0f, 6.0f);
+                ImGui::BeginDisabled(is_busy());
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::mix_col(th.bg_button, th.danger, 0.45f));
+                if (ui_icons::icon_button(("##del_" + ms.spec.id).c_str(), Icon::Trash,
+                                          "Delete installed model from disk", false, th.danger, ImVec2(w_del, 28.0f))) {
+                    pending_delete_id = ms.spec.id;
+                }
+                ImGui::PopStyleColor();
+                ImGui::EndDisabled();
+            } else {
+                ImGui::BeginDisabled(is_busy());
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::mix_col(th.bg_button, th.danger, 0.42f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, detail::mix_col(th.bg_button, th.danger, 0.56f));
+                if (ui_icons::icon_text_button(("##del_" + ms.spec.id).c_str(), Icon::Trash, "Delete",
+                                               ms.spec.required
+                                                   ? "Delete this required model (must re-download before processing songs)"
+                                                   : "Delete this optional model from disk to free space",
+                                               false, th.danger, 28.0f, col_act_w - 8.0f)) {
+                    pending_delete_id = ms.spec.id;
+                }
+                ImGui::PopStyleColor(2);
+                ImGui::EndDisabled();
+            }
+
+            ImGui::SetCursorScreenPos(ImVec2(rp0.x, rp1.y));
+            ImGui::Dummy(ImVec2(1.0f, 6.0f));
+            ++row_idx;
+        }
+    };
+
+    render_model_group("REQUIRED MODELS (First-Run Essentials — ~98 MiB)", true);
+    ImGui::Spacing();
+    render_model_group("OPTIONAL MODELS (Download, Quantize, or Delete Anytime)", false);
+}
+
+void WorkstationUI::render_settings_appearance_tab(std::optional<std::pair<DawThemeId, bool>>& deferred_theme_change) {
+    const auto& th            = current_daw_theme();
+    const float pw            = ImGui::GetContentRegionAvail().x;
+    const DawThemeId saved_id = theme_preview_active_ ? theme_preview_saved_id_ : current_daw_theme().id;
+    const auto& saved_pal     = daw_theme_catalog()[static_cast<size_t>(saved_id)];
+
+    ImGui::TextColored(th.accent, "Studio Color Themes (%d)", kNumDawThemes);
+    ImGui::SameLine(0.0f, 12.0f);
+    if (theme_preview_active_) {
+        ImGui::TextColored(detail::legible_text(th, th.warning_gold), "Previewing: %s  (Saved: %s — click to keep)",
+                           th.name, saved_pal.name);
+    } else {
+        ImGui::TextDisabled("Active: %s", saved_pal.name);
+    }
+    ImGui::TextDisabled("Hover any studio theme card to preview live. Click to save, or move away / press Esc to cancel.");
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    int dark_ids[kNumDawThemes], light_ids[kNumDawThemes];
+    size_t n_dark = 0, n_light = 0;
+    for (int i = 0; i < kNumDawThemes; ++i) {
+        if (daw_theme_catalog()[static_cast<size_t>(i)].is_light) light_ids[n_light++] = i;
+        else dark_ids[n_dark++] = i;
+    }
+
+    std::optional<DawThemeId> hovered_theme_id;
+    std::optional<DawThemeId> clicked_theme_id;
+    const bool kb_nav_visible = ImGui::GetCurrentContext()->NavCursorVisible;
+    const float col_w         = std::max(240.0f, std::floor((pw - 14.0f) * 0.5f));
+    const ImVec2 grid_p0      = ImGui::GetCursorScreenPos();
+    ImVec2 grid_p1            = grid_p0;
+
+    if (ImGui::BeginTable("##SettingsThemeGrid", 2, ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("Dark", ImGuiTableColumnFlags_WidthFixed, col_w);
+        ImGui::TableSetupColumn("Light", ImGuiTableColumnFlags_WidthFixed, col_w);
+        ImGui::TableNextRow();
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextDisabled("DARK THEMES (%zu)", n_dark);
+        ImGui::TableSetColumnIndex(1);
+        ImGui::TextDisabled("LIGHT THEMES (%zu)", n_light);
+
+        const size_t n_rows = std::max(n_dark, n_light);
+        for (size_t r = 0; r < n_rows; ++r) {
+            ImGui::TableNextRow();
+            if (r < n_dark) {
+                ImGui::TableSetColumnIndex(0);
+                const auto id   = static_cast<DawThemeId>(dark_ids[r]);
+                const auto& pal = daw_theme_catalog()[static_cast<size_t>(dark_ids[r])];
+                bool row_hov    = false;
+                if (daw_widgets::draw_theme_preview_card(
+                        pal, current_daw_theme().id == id, col_w - 6.0f, &row_hov, id == saved_id)) {
+                    clicked_theme_id = id;
+                }
+                if (row_hov || (kb_nav_visible && ImGui::IsItemFocused())) hovered_theme_id = id;
+            }
+            if (r < n_light) {
+                ImGui::TableSetColumnIndex(1);
+                const auto id   = static_cast<DawThemeId>(light_ids[r]);
+                const auto& pal = daw_theme_catalog()[static_cast<size_t>(light_ids[r])];
+                bool row_hov    = false;
+                if (daw_widgets::draw_theme_preview_card(
+                        pal, current_daw_theme().id == id, col_w - 6.0f, &row_hov, id == saved_id)) {
+                    clicked_theme_id = id;
+                }
+                if (row_hov || (kb_nav_visible && ImGui::IsItemFocused())) hovered_theme_id = id;
+            }
+        }
+        ImGui::EndTable();
+        grid_p1 = ImVec2(grid_p0.x + col_w * 2.0f + 12.0f, ImGui::GetCursorScreenPos().y);
+    }
+
+    const ImVec2 mp        = ImGui::GetIO().MousePos;
+    const bool in_grid_box = (mp.x >= grid_p0.x - 4.0f && mp.x <= grid_p1.x + 4.0f &&
+                              mp.y >= grid_p0.y - 4.0f && mp.y <= grid_p1.y + 4.0f);
+
+    if (theme_preview_suppressed_) {
+        const float dx = mp.x - theme_preview_suppress_mp_.x;
+        const float dy = mp.y - theme_preview_suppress_mp_.y;
+        if (!in_grid_box || (dx * dx + dy * dy) > 9.0f) {
+            theme_preview_suppressed_ = false;
+        }
+    }
+
+    if (clicked_theme_id.has_value()) {
+        theme_preview_active_     = false;
+        theme_preview_suppressed_ = false;
+        theme_preview_saved_id_   = *clicked_theme_id;
+        deferred_theme_change     = {*clicked_theme_id, true};
+    } else if (ImGui::GetIO().AppFocusLost) {
+        if (theme_preview_active_) {
+            theme_preview_active_ = false;
+            if (current_daw_theme().id != theme_preview_saved_id_) {
+                deferred_theme_change = {theme_preview_saved_id_, false};
+            }
+        }
+    } else if (hovered_theme_id.has_value() && !theme_preview_suppressed_) {
+        if (!theme_preview_active_) {
+            theme_preview_saved_id_ = current_daw_theme().id;
+            theme_preview_active_   = true;
+        }
+        if (*hovered_theme_id != current_daw_theme().id) {
+            deferred_theme_change = {*hovered_theme_id, false};
+        }
+    } else if (theme_preview_active_ && !in_grid_box) {
+        theme_preview_active_ = false;
+        if (current_daw_theme().id != theme_preview_saved_id_) {
+            deferred_theme_change = {theme_preview_saved_id_, false};
+        }
+    }
+}
+
+void WorkstationUI::render_settings_separation_tab() {
+    const auto& th   = current_daw_theme();
+    ImDrawList* cdl  = ImGui::GetWindowDrawList();
+    const float pw   = ImGui::GetContentRegionAvail().x;
+    const float rad  = std::clamp(ImGui::GetStyle().FrameRounding + 1.0f, 2.0f, 6.0f);
+    const bool locked = is_busy();
+
+    ImGui::TextColored(th.accent, "STEM SEPARATOR ENGINE");
+    if (locked) {
+        ImGui::SameLine(0.0f, 12.0f);
+        ImGui::TextColored(detail::legible_text(th, th.warning_gold), "(Locked while a job is running)");
+    }
+    ImGui::TextDisabled("Choose the AI model used when clicking \"Decompose Stems\" in Stage 1.");
+    ImGui::Spacing();
+
+    struct SepCardSpec {
+        int         mode;
+        const char* title;
+        const char* tag;
+        const char* desc;
+        bool        installed;
+        const char* req_model_id;
+    };
+    const SepCardSpec cards[] = {
+        {0, "HTDemucs 6-Stem", "6 STEMS",
+         "Drums, Bass, Vocals, Guitar, Piano & Other. Fast required baseline.",
+         htdemucs_installed_, "htdemucs"},
+        {5, "Stem Fission v1-Small", "4 STEMS · SOTA",
+         "Quantized PupuM2D + SFC RoFormer separator (Drums, Bass, Vocals, Other).",
+         fission_small_installed_, "fission_small"},
+        {7, "Fission + HTDemucs Hybrid", "6 STEMS · SOTA",
+         "Combines Stem Fission Vocals/Drums/Bass with HTDemucs Guitar & Piano.",
+         fission_small_installed_ || fission_large_installed_, "fission_small"},
+        {3, "Mel-Band RoFormer", "2 STEMS · VOCAL",
+         "Ultra-clean vocal isolation and karaoke backing track extraction.",
+         roformer_installed_, "roformer"},
+        {4, "RoFormer + HTDemucs", "6 STEMS · VOCAL",
+         "Pairs RoFormer studio vocals with HTDemucs 6-stem instruments.",
+         roformer_installed_, "roformer"},
+        {1, "Hybrid (HTD -> DeFormer)", "12 STEMS · SMART",
+         "Uses HTDemucs to skip silent groups before running DeFormer-S.",
+         deformer_installed_, "deformer"},
+        {2, "DeFormer-S Full 12-Stem", "12 STEMS",
+         "Detailed acoustic/electric guitar, strings, wind, keys & vocals.",
+         deformer_installed_, "deformer"},
+        {6, "Stem Fission v1-Large", "4 STEMS · SLOW",
+         "1B-parameter 3-submodel separator. Studio max quality; slow on iGPUs.",
+         fission_large_installed_, "fission_large"},
+    };
+
+    const float gap_x  = 8.0f;
+    const float card_w = std::max(220.0f, std::floor((pw - gap_x) * 0.5f));
+    constexpr float card_h = 64.0f;
+    bool jump_to_models = false;
+
+    ImGui::BeginDisabled(locked);
+    for (size_t i = 0; i < std::size(cards); ++i) {
+        const auto& c   = cards[i];
+        const bool sel  = (separator_model_mode_ == c.mode);
+        if (i % 2 == 1) ImGui::SameLine(0.0f, gap_x);
+
+        const ImVec2 p0 = ImGui::GetCursorScreenPos();
+        const ImVec2 p1(p0.x + card_w, p0.y + card_h);
+
+        ImGui::PushID(static_cast<int>(i) + 1500);
+        const bool clicked = ImGui::InvisibleButton("##sep_card", ImVec2(card_w, card_h));
+        const bool hov     = ImGui::IsItemHovered();
+        if (hov && !locked) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImGui::PopID();
+
+        const ImVec4 bg = sel
+                              ? detail::mix_col(th.bg_panel, th.accent, th.is_light ? 0.14f : 0.20f)
+                              : (hov ? detail::mix_col(th.bg_panel, th.bg_button_hover, 0.55f) : th.bg_panel);
+        const ImVec4 brd = sel ? th.accent : (hov ? detail::hover_shift(th.border, th.is_light, 0.15f) : th.border);
+        cdl->AddRectFilled(p0, p1, detail::to_u32(bg, c.installed ? 1.0f : 0.72f), rad);
+        if (sel) {
+            cdl->AddRectFilled(ImVec2(p0.x, p0.y + 4.0f), ImVec2(p0.x + 3.5f, p1.y - 4.0f),
+                               detail::to_u32(th.accent), 2.0f);
+        }
+        cdl->AddRect(p0, p1, detail::to_u32(brd, sel ? 0.90f : 0.58f), rad, sel ? 1.4f : 1.0f);
+
+        // Radio indicator circle
+        const ImVec2 rc(p0.x + 15.0f, p0.y + 17.0f);
+        cdl->AddCircle(rc, 5.5f, detail::to_u32(sel ? th.accent : (c.installed ? th.text_secondary : th.text_disabled)), 16, 1.5f);
+        if (sel) cdl->AddCircleFilled(rc, 3.0f, detail::to_u32(th.accent), 12);
+
+        // Top-right badge (tag or "Install ->")
+        const char* pill_txt = c.installed ? c.tag : "Install ->";
+        const ImVec4 pill_c  = c.installed ? (sel ? th.accent : th.text_secondary) : th.warning_gold;
+        const ImVec2 pts     = ImGui::CalcTextSize(pill_txt);
+        const float pill_w   = pts.x + 10.0f;
+        const ImVec2 bp0(p1.x - pill_w - 8.0f, p0.y + 8.0f);
+        const ImVec2 bp1(p1.x - 8.0f, p0.y + 24.0f);
+        cdl->AddRectFilled(bp0, bp1, detail::to_u32(pill_c, th.is_light ? 0.16f : 0.22f), 3.0f);
+        cdl->AddText(ImVec2(bp0.x + 5.0f, bp0.y + (16.0f - pts.y) * 0.5f),
+                     detail::to_u32(c.installed && !sel ? th.text_secondary : detail::legible_text(th, pill_c)),
+                     pill_txt);
+
+        // Title + 2-line clipped description
+        cdl->PushClipRect(ImVec2(p0.x + 26.0f, p0.y + 5.0f), ImVec2(bp0.x - 6.0f, p0.y + 26.0f), true);
+        cdl->AddText(ImVec2(p0.x + 27.0f, p0.y + 9.0f),
+                     detail::to_u32(c.installed ? th.text_primary : th.text_secondary), c.title);
+        cdl->PopClipRect();
+
+        cdl->PushClipRect(ImVec2(p0.x + 12.0f, p0.y + 28.0f), ImVec2(p1.x - 10.0f, p1.y - 4.0f), true);
+        cdl->AddText(nullptr, ImGui::GetFontSize(), ImVec2(p0.x + 12.0f, p0.y + 29.0f),
+                     detail::to_u32(th.text_secondary), c.desc, nullptr, card_w - 22.0f);
+        cdl->PopClipRect();
+
+        if (clicked) {
+            if (c.installed) {
+                separator_model_mode_ = c.mode;
+                status_msg_ = std::string("Separator engine set to ") + c.title + ".";
+            } else {
+                jump_to_models = true;
+            }
+        }
+        if (i % 2 == 1 || i + 1 == std::size(cards)) {
+            ImGui::Dummy(ImVec2(1.0f, 4.0f));
+        }
+    }
+
+    ImGui::Spacing();
+
+    // Quality & Post-Processing Section Card
+    {
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 10.0f);
+        const float iw = pw - 24.0f;
+        ImGui::TextColored(th.accent, "OVERLAP QUALITY & POST-PROCESSING");
+        ImGui::Spacing();
+
+        static const char* kQualLabels[3] = {
+            "Balanced · 50% (Best)",
+            "Fast · 25% (Recommended)",
+            "Turbo · 12.5% (Quick)"};
+        const float seg_w = std::floor((iw - 12.0f) / 3.0f);
+        for (int q = 0; q < 3; ++q) {
+            if (q > 0) ImGui::SameLine(0.0f, 6.0f);
+            if (daw_widgets::styled_button(kQualLabels[q], ImVec2(seg_w, 28.0f), th.accent, separation_speed_mode_ == q)) {
+                separation_speed_mode_ = q;
+            }
+        }
+        if (separator_model_mode_ == 6) {
+            ImGui::Spacing();
+            ImGui::TextDisabled("Stem Fission v1-Large: Fast/Turbo runs 1 refinement pass (3x faster); Balanced runs 3 passes.");
+        }
+        ImGui::Spacing();
+        ImGui::Checkbox("Automatically prune near-silent stems after separation", &auto_prune_silent_);
+        daw_widgets::end_section_card(sc);
+    }
+
+    // DeFormer 12-Stem Mask Section Card
+    {
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 10.0f);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(th.accent, "DEFORMER 12-STEM SUB-STEMS");
+        ImGui::SameLine(0.0f, 14.0f);
+        if (daw_widgets::styled_button("Default 10", ImVec2(76.0f, 22.0f), th.accent, stem_decode_mask_ == kStemMaskDefault10)) {
+            stem_decode_mask_ = kStemMaskDefault10;
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (daw_widgets::styled_button("Band 7", ImVec2(58.0f, 22.0f), th.accent, stem_decode_mask_ == kStemMaskBand7)) {
+            stem_decode_mask_ = kStemMaskBand7;
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (daw_widgets::styled_button("All 12", ImVec2(54.0f, 22.0f), th.accent, stem_decode_mask_ == kStemMaskAll12)) {
+            stem_decode_mask_ = kStemMaskAll12;
+        }
+        ImGui::Spacing();
+
+        if (ImGui::BeginTable("##DeformerMaskGrid", 3, ImGuiTableFlags_SizingStretchSame)) {
+            for (int s = 0; s < kNumStems; ++s) {
+                if (s % 3 == 0) ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(s % 3);
+                const auto sk     = static_cast<StemKind>(s);
+                const ImVec4 scol = stem_color_vec4(sk, 1.0f);
+                const ImVec2 dp   = ImGui::GetCursorScreenPos();
+                const float fh    = ImGui::GetFrameHeight();
+                cdl->AddCircleFilled(ImVec2(dp.x + 5.0f, dp.y + fh * 0.5f), 4.0f, detail::to_u32(scol), 12);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 14.0f);
+                bool bit = (stem_decode_mask_ & (1u << s)) != 0;
+                if (ImGui::Checkbox(kStemRouting[static_cast<size_t>(s)].display_name, &bit)) {
+                    if (bit) stem_decode_mask_ |= static_cast<uint16_t>(1u << s);
+                    else stem_decode_mask_ &= static_cast<uint16_t>(~(1u << s));
+                }
+            }
+            ImGui::EndTable();
+        }
+        daw_widgets::end_section_card(sc);
+    }
+    ImGui::EndDisabled();
+
+    if (jump_to_models) {
+        set_settings_tab(SettingsTab::Models);
+    }
+}
+
+void WorkstationUI::render_settings_studio_tab() {
+    const auto& th = current_daw_theme();
+    const float pw = ImGui::GetContentRegionAvail().x;
+    constexpr float kCtrlW = 240.0f;
+
+    // 1. Playback & Timeline Card
+    {
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 10.0f);
+        ImGui::TextColored(th.accent, "PLAYBACK & TIMELINE WORKFLOW");
+        ImGui::Spacing();
+
+        ImGui::Checkbox("Follow playhead while playing (auto-pauses while dragging markers)", &follow_playhead_);
+        ImGui::Spacing();
+
+        static const char* kSnapFull[5] = {
+            "Off (Free)", "Bar (Downbeats)", "Beat (1/1 Beat)", "Half Beat (1/2)", "Quarter Beat (1/4)"};
+        int snap_i = static_cast<int>(snap_grid_div_);
+        ImGui::SetNextItemWidth(kCtrlW);
+        if (ImGui::Combo("Beat-Grid Snap", &snap_i, kSnapFull, 5)) {
+            snap_grid_div_ = static_cast<SnapGridDiv>(std::clamp(snap_i, 0, 4));
+        }
+
+        char mv_lbl[32];
+        std::snprintf(mv_lbl, sizeof(mv_lbl), "%.0f%%", project_.ui.metronome_volume * 100.0f);
+        if (daw_widgets::daw_fader("##set_metro_v", &project_.ui.metronome_volume, 0.0f, 2.5f, 1.2f,
+                                   ImVec2(kCtrlW, ImGui::GetFrameHeight()), th.warning_gold, mv_lbl)) {
+            audio_.set_metronome_volume(project_.ui.metronome_volume);
+        }
+        ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Metronome Volume");
+
+        static const char* kCountInLabels[3] = {"Off (0 Bars)", "1 Bar Count-In", "2 Bars Count-In"};
+        int ci = std::clamp(project_.session.master.count_in_bars, 0, 2);
+        ImGui::SetNextItemWidth(kCtrlW);
+        if (ImGui::Combo("Metronome Count-In", &ci, kCountInLabels, 3)) {
+            project_.session.master.count_in_bars = ci;
+            project_.ui.metronome_count_in_bars   = ci;
+            audio_.sync_master(project_.session.master);
+        }
+        daw_widgets::end_section_card(sc);
+    }
+
+    // 2. Guitar & Chords Card
+    {
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 10.0f);
+        ImGui::TextColored(th.accent, "GUITAR & CHORDS DISPLAY");
+        ImGui::Spacing();
+
+        ImGui::Checkbox("Show guitar chord diagrams below the chords track", &project_.ui.show_guitar_chords_track);
+        ImGui::SetNextItemWidth(kCtrlW);
+        const auto cur_tun = static_cast<GuitarTuning>(std::clamp(project_.ui.guitar_tuning, 0, kNumGuitarTunings - 1));
+        if (ImGui::BeginCombo("Guitar Tuning", guitar_tuning_spec(cur_tun).display_name)) {
+            for (int ti = 0; ti < kNumGuitarTunings; ++ti) {
+                const auto& ts = guitar_tuning_spec(static_cast<GuitarTuning>(ti));
+                if (ImGui::Selectable(ts.display_name, project_.ui.guitar_tuning == ti)) {
+                    project_.ui.guitar_tuning      = ti;
+                    auto_guitar_setup_user_locked_ = true;
+                    capo_sugg_dirty_               = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        static const char* kCapoLabels[12] = {
+            "No Capo (0)", "Capo 1", "Capo 2", "Capo 3", "Capo 4", "Capo 5",
+            "Capo 6", "Capo 7", "Capo 8", "Capo 9", "Capo 10", "Capo 11"};
+        int capo_i = std::clamp(project_.ui.guitar_capo_fret, 0, 11);
+        ImGui::SetNextItemWidth(kCtrlW);
+        if (ImGui::Combo("Guitar Capo", &capo_i, kCapoLabels, 12)) {
+            project_.ui.guitar_capo_fret   = capo_i;
+            auto_guitar_setup_user_locked_ = true;
+        }
+        daw_widgets::end_section_card(sc);
+    }
+
+    // 3. Export & Project Defaults Card
+    {
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 10.0f);
+        ImGui::TextColored(th.accent, "EXPORT & PROJECT DEFAULTS");
+        ImGui::Spacing();
+
+        ImGui::SetNextItemWidth(kCtrlW);
+        if (ImGui::BeginCombo("Default Audio Format", export_format_label(export_format_))) {
+            static constexpr ExportFormat kFmtOrder[] = {
+                ExportFormat::Wav24, ExportFormat::Wav16, ExportFormat::Wav32F,
+                ExportFormat::Mp3_320, ExportFormat::Mp3_192,
+                ExportFormat::Flac24, ExportFormat::Flac16};
+            const bool has_mp3 = mp3_encoder_available();
+            for (ExportFormat f : kFmtOrder) {
+                const bool mp3_dis = export_format_is_mp3(f) && !has_mp3;
+                ImGui::BeginDisabled(mp3_dis);
+                if (ImGui::Selectable(export_format_label(f), export_format_ == f)) {
+                    export_format_ = f;
+                }
+                ImGui::EndDisabled();
+                if (mp3_dis && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    ImGui::SetTooltip("MP3 export requires libmp3lame, lame, or ffmpeg on this system.");
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::Checkbox("Bake Mute / Solo / Pan / EQ / Ducking into exported mixdowns", &export_bake_fx_);
+        ImGui::Checkbox("Include silent stems when exporting individual stems", &export_include_silent_);
+        ImGui::Checkbox("Embed audio stems inside saved .stem project bundles", &save_embed_stems_);
+        daw_widgets::end_section_card(sc);
+    }
+
+    // 4. Storage Paths & Runtime Info Card
+    {
+        const auto sc = daw_widgets::begin_section_card(pw, 12.0f, 10.0f);
+        ImGui::TextColored(th.accent, "STORAGE PATHS & RUNTIME DIAGNOSTICS");
+        ImGui::Spacing();
+
+        if (ImGui::BeginTable("##SettingsDiagTable", 2, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("Key", ImGuiTableColumnFlags_WidthFixed, 126.0f);
+            ImGui::TableSetupColumn("Val", ImGuiTableColumnFlags_WidthFixed, std::max(200.0f, pw - 160.0f));
+            auto info_row = [&](const char* k, const std::string& v) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextDisabled("%s", k);
+                ImGui::TableSetColumnIndex(1);
+                if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextUnformatted(v.c_str());
+                ImGui::PopTextWrapPos();
+                if (ui_fonts().mono) ImGui::PopFont();
+            };
+
+            info_row("Models Dir", model_setup_.target_models_dir.string());
+            info_row("Model Catalog", model_setup_.catalog_path.empty()
+                                          ? std::string("Built-in default catalog (models_catalog.json not found)")
+                                          : model_setup_.catalog_path.string());
+            info_row("Song Backups", backup_root_dir_.empty()
+                                         ? default_song_backup_dir().string()
+                                         : (backup_root_dir_.string() + " (" + std::to_string(recent_backups_.size()) + " recent)"));
+            info_row("App State Dir", state_dir_.empty() ? default_app_state_dir().string() : state_dir_.string());
+            info_row("Vulkan Compute",
+                     model_setup_.vulkan.available
+                         ? (model_setup_.vulkan.device_name + " (" +
+                            format_bytes_human(model_setup_.vulkan.vram_total_bytes) + " VRAM)")
+                         : std::string("Unavailable (CPU fallback)"));
+            info_row("Python Helper",
+                     model_setup_.python.ready()
+                         ? (model_setup_.python.version_text + " — " + model_setup_.python.executable_path.string())
+                         : std::string("Not found (Python 3.8+ stdlib required for model downloads)"));
+            info_row("YouTube Tool",
+                     model_setup_.yt_dlp.available
+                         ? (model_setup_.yt_dlp.yt_dlp_path.string() +
+                            (model_setup_.yt_dlp.has_ffmpeg ? " (+ ffmpeg)" : " (no ffmpeg)"))
+                         : std::string("Not installed (optional)"));
+            ImGui::EndTable();
+        }
+        daw_widgets::end_section_card(sc);
+    }
+}
+
+void WorkstationUI::render_settings_footer(
+    float                           in_w,
+    float                           pad_x,
+    bool                            models_downloading,
+    bool                            other_busy,
+    const std::string&              active_phase,
+    const std::string&              dl_stage,
+    const std::string&              dl_detail,
+    double                          dl_eta,
+    const std::vector<std::string>& log_copy) {
+    const auto& th = current_daw_theme();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    if (models_downloading) {
+        const float p         = std::clamp(worker_progress_.load(std::memory_order_relaxed), 0.0f, 1.0f);
+        const bool cancelling = is_cancelling();
+        const ImVec4 bar_c    = cancelling ? th.danger : th.accent;
+        const float btn_log_w = 88.0f;
+        const float btn_can_w = 88.0f;
+        const float bar_w     = std::max(180.0f, in_w - btn_log_w - btn_can_w - 16.0f);
+        constexpr float bar_h = 26.0f;
+
+        char pct_txt[96];
+        if (cancelling) {
+            std::snprintf(pct_txt, sizeof(pct_txt), "CANCELLING...");
+        } else if (dl_eta >= 1.0) {
+            const int s = static_cast<int>(std::lround(dl_eta));
+            std::snprintf(pct_txt, sizeof(pct_txt), "%s  —  %.0f%%  (ETA %02d:%02d)",
+                          active_phase.empty() ? "Installing" : active_phase.c_str(),
+                          p * 100.0f, s / 60, s % 60);
+        } else {
+            std::snprintf(pct_txt, sizeof(pct_txt), "%s  —  %.0f%%",
+                          active_phase.empty() ? "Installing" : active_phase.c_str(), p * 100.0f);
+        }
+
+        const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+        daw_widgets::draw_shimmer_progress_bar(dl, bp0, ImVec2(bp0.x + bar_w, bp0.y + bar_h),
+                                               p, bar_c, pct_txt, cancelling, ui_fonts().mono);
+        ImGui::Dummy(ImVec2(bar_w, bar_h));
+
+        ImGui::SameLine(0.0f, 8.0f);
+        if (ImGui::Button(setup_log_expanded_ ? "Hide Log" : "Show Log", ImVec2(btn_log_w, bar_h))) {
+            setup_log_expanded_ = !setup_log_expanded_;
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::BeginDisabled(cancelling);
+        if (daw_widgets::styled_button(cancelling ? "Stopping" : "Cancel", ImVec2(btn_can_w, bar_h), th.danger, true)) {
+            cancel_active_job();
+        }
+        ImGui::EndDisabled();
+
+        ImGui::Spacing();
+        const std::string line = dl_stage.empty() ? dl_detail : (dl_stage + (dl_detail.empty() ? "" : (" — " + dl_detail)));
+        const ImVec2 lp0 = ImGui::GetCursorScreenPos();
+        dl->PushClipRect(lp0, ImVec2(lp0.x + in_w, lp0.y + ImGui::GetTextLineHeight() + 2.0f), true);
+        dl->AddText(lp0, detail::to_u32(th.text_secondary), line.c_str());
+        dl->PopClipRect();
+        ImGui::Dummy(ImVec2(in_w, ImGui::GetTextLineHeight() + 2.0f));
+
+        if (setup_log_expanded_) {
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_canvas);
+            ImGui::BeginChild("##SetupLiveLog", ImVec2(0.0f, 82.0f), ImGuiChildFlags_Borders);
+            if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
+            ImGui::PushTextWrapPos(0.0f);
+            for (const auto& ln : log_copy) ImGui::TextUnformatted(ln.c_str());
+            ImGui::PopTextWrapPos();
+            if (ui_fonts().mono) ImGui::PopFont();
+            ImGui::SetScrollHereY(1.0f);
+            ImGui::EndChild();
+            ImGui::PopStyleColor();
+        }
+        return;
+    }
+
+    const auto missing_req = model_setup_.missing_required_requests();
+    int missing_mib        = 0;
+    for (const auto& r : missing_req) {
+        if (const auto* ms = model_setup_.find_model(r.model_id)) {
+            missing_mib += ms->spec.approx_gguf_mib_for_quant(r.quant);
+        }
+    }
+
+    const float btn_inst_w = missing_req.empty() ? 0.0f : 236.0f;
+    const float btn_cont_w = 166.0f;
+    const float right_w    = btn_cont_w + (btn_inst_w > 0.0f ? (btn_inst_w + 10.0f) : 0.0f);
+
+    const auto cur_sep = static_cast<SeparatorKind>(std::clamp(separator_model_mode_, 0, kNumSeparatorKinds - 1));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6.0f);
+    if (model_setup_.models_ready) {
+        ImGui::TextDisabled("Theme: %s   ·   Separator: %s   ·   Required models ready",
+                            th.name, separator_kind_short_name(cur_sep));
+    } else {
+        ImGui::TextColored(detail::legible_text(th, th.warning_gold), "%zu required model%s missing (~%d MiB total).",
+                           missing_req.size(), missing_req.size() == 1 ? "" : "s", missing_mib);
+    }
+
+    ImGui::SameLine(pad_x + std::max(260.0f, in_w - right_w));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 6.0f);
+    if (!missing_req.empty()) {
+        char cta_lbl[64];
+        std::snprintf(cta_lbl, sizeof(cta_lbl), "Install Required (~%d MiB)", missing_mib);
+        ImGui::BeginDisabled(other_busy || !model_setup_.python.ready());
+        if (daw_widgets::styled_button(cta_lbl, ImVec2(btn_inst_w, 32.0f), th.accent, true)) {
+            start_install_models_async(missing_req);
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0.0f, 10.0f);
+    }
+
+    ImGui::BeginDisabled(!model_setup_.models_ready);
+    if (daw_widgets::styled_button(has_session_ ? "Back to Studio" : "Continue to Stem",
+                                   ImVec2(btn_cont_w, 32.0f), th.cta_green, model_setup_.models_ready)) {
+        close_settings();
+    }
+    ImGui::EndDisabled();
+}
+
+void WorkstationUI::render_settings_page() {
+    if (!model_setup_checked_) {
+        refresh_model_setup_status();
+    }
+    if (!fission_avail_probed_) {
+        refresh_fission_model_availability();
+    }
+
+    const auto& th                = current_daw_theme();
+    const ImVec2 av               = ImGui::GetContentRegionAvail();
+    const bool models_downloading = is_busy() && (active_job_kind_ == ActiveJobKind::DownloadModels);
+    const bool other_busy         = is_busy() && !models_downloading;
+    const bool can_close          = model_setup_.models_ready;
+
+    const float cw = std::min(1120.0f, std::max(680.0f, av.x - 24.0f));
+    const float ch = std::max(440.0f, av.y - 16.0f);
+    ImGui::SetCursorPos(ImVec2(std::max(12.0f, std::floor((av.x - cw) * 0.5f)),
+                               std::max(8.0f, std::floor((av.y - ch) * 0.5f))));
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_panel);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(18.0f, 14.0f));
+    ImGui::BeginChild("##SettingsPagePanel", ImVec2(cw, ch), ImGuiChildFlags_Borders, kFixedPanelFlags);
+
+    ImDrawList* dl    = ImGui::GetWindowDrawList();
+    const float in_w  = ImGui::GetContentRegionAvail().x;
+    const float pad_x = ImGui::GetCursorPosX();
+
+    std::optional<std::pair<DawThemeId, bool>> deferred_theme_change;
+    std::string pending_delete_id;
+    std::vector<ModelInstallRequest> pending_install_reqs;
+
+    // 1. Clean Header Bar (Emblem + Title + single Close icon button)
+    {
+        const ImVec2 h0 = ImGui::GetCursorScreenPos();
+        daw_widgets::draw_stem_emblem(dl, ImVec2(h0.x + 19.0f, h0.y + 19.0f), 38.0f);
+        ImGui::Dummy(ImVec2(46.0f, 38.0f));
+        ImGui::SameLine(0.0f, 6.0f);
+
+        ImGui::BeginGroup();
+        if (ui_fonts().title) ImGui::PushFont(ui_fonts().title);
+        ImGui::TextColored(th.text_primary, "%s",
+                           model_setup_.models_ready ? "Settings" : "First-Run Setup — Welcome to Stem");
+        if (ui_fonts().title) ImGui::PopFont();
+
+        ImGui::TextDisabled("Models, Themes, Stem Separation & Studio Preferences   ·   %d/%d models (%s)",
+                            model_setup_.required_installed_count + model_setup_.optional_installed_count,
+                            model_setup_.required_total_count + model_setup_.optional_total_count,
+                            format_bytes_human(model_setup_.total_installed_bytes).c_str());
+        ImGui::EndGroup();
+
+        if (can_close) {
+            ImGui::SameLine(pad_x + std::max(340.0f, in_w - 28.0f));
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 4.0f);
+            if (ui_icons::icon_button("##settings_close_x", Icon::Close, "Close Settings (Esc)",
+                                      false, th.accent, ImVec2(28.0f, 28.0f))) {
+                close_settings();
+            }
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    // Compute exact footer height first so split sidebar + content pane never overflow!
+    const float footer_h = models_downloading
+                               ? (setup_log_expanded_ ? 174.0f : 78.0f)
+                               : 48.0f;
+    const float body_h   = std::max(180.0f, ImGui::GetContentRegionAvail().y - footer_h - ImGui::GetStyle().ItemSpacing.y * 2.0f);
+
+    std::string active_mid, active_phase, dl_stage, dl_detail;
+    double dl_eta = -1.0;
+    std::vector<std::string> log_copy;
+    if (models_downloading) {
+        std::lock_guard<std::mutex> lk(worker_mutex_);
+        active_mid   = active_model_dl_id_;
+        active_phase = active_model_dl_phase_;
+        dl_stage     = worker_stage_msg_;
+        dl_detail    = worker_detail_msg_;
+        dl_eta       = active_model_dl_eta_;
+        if (setup_log_expanded_) log_copy = model_dl_log_;
+    }
+
+    // 2. Left Navigation Sidebar + Right Scrollable Tab Content Pane
+    constexpr float kSideW = 212.0f;
+    constexpr float kGapW  = 12.0f;
+    const float content_w  = std::max(320.0f, in_w - kSideW - kGapW);
+
+    render_settings_sidebar(kSideW, body_h);
+    ImGui::SameLine(0.0f, kGapW);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_canvas);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 12.0f));
+    ImGui::BeginChild("##SettingsContentPane", ImVec2(content_w, body_h), ImGuiChildFlags_Borders, ImGuiWindowFlags_None);
+    if (settings_tab_ == SettingsTab::Models) {
+        render_settings_models_tab(models_downloading, active_mid, active_phase, pending_delete_id, pending_install_reqs);
+    } else if (settings_tab_ == SettingsTab::Appearance) {
+        render_settings_appearance_tab(deferred_theme_change);
+    } else if (settings_tab_ == SettingsTab::Separation) {
+        render_settings_separation_tab();
+    } else {
+        render_settings_studio_tab();
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+
+    if (!pending_delete_id.empty()) {
+        delete_installed_model(pending_delete_id);
+    } else if (!pending_install_reqs.empty()) {
+        start_install_models_async(pending_install_reqs);
+    }
+
+    ImGui::Spacing();
+    render_settings_footer(in_w, pad_x, models_downloading, other_busy, active_phase, dl_stage, dl_detail, dl_eta, log_copy);
+
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+
+    // Apply live hover preview / confirm / cancel outside pushed style vars & colors!
+    if (deferred_theme_change.has_value()) {
+        set_theme(deferred_theme_change->first, deferred_theme_change->second);
+    }
+}
+
+// ============================================================================
 // Welcome / Empty Landing Hero
 // ============================================================================
 void WorkstationUI::render_empty_landing() {
-    const auto& th   = current_daw_theme();
-    const ImVec2 av  = ImGui::GetContentRegionAvail();
-    const bool loading_project    = is_busy() && (active_job_kind_ == ActiveJobKind::LoadBackup);
-    const bool models_downloading = is_busy() && (active_job_kind_ == ActiveJobKind::DownloadModels);
-    const bool models_missing     = model_setup_checked_ && !model_setup_.models_ready;
-    const bool show_model_setup   = models_downloading || models_missing;
-    const float cw   = std::min(680.0f, std::max(360.0f, av.x - 24.0f));
-    const float ch   = std::min(show_model_setup ? 426.0f : (loading_project ? 310.0f : 358.0f),
-                                std::max(260.0f, av.y - 24.0f));
+    const auto& th             = current_daw_theme();
+    const ImVec2 av            = ImGui::GetContentRegionAvail();
+    const bool loading_project = is_busy() && (active_job_kind_ == ActiveJobKind::LoadBackup);
+    const float cw             = std::min(680.0f, std::max(360.0f, av.x - 24.0f));
+    const float ch             = std::min(loading_project ? 310.0f : 342.0f,
+                                          std::max(260.0f, av.y - 24.0f));
     ImGui::SetCursorPos(ImVec2(std::max(12.0f, std::floor((av.x - cw) * 0.5f)),
                                std::max(12.0f, std::floor((av.y - ch) * 0.5f))));
 
@@ -3921,13 +5041,17 @@ void WorkstationUI::render_empty_landing() {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(26.0f, 22.0f));
     ImGui::BeginChild("##WelcomeHero", ImVec2(cw, ch), ImGuiChildFlags_Borders, kFixedPanelFlags);
 
-    ImDrawList* dl   = ImGui::GetWindowDrawList();
+    ImDrawList* dl    = ImGui::GetWindowDrawList();
+    const ImVec2 wp0  = ImGui::GetWindowPos();
+    const float  ww   = ImGui::GetWindowWidth();
+    dl->AddRectFilled(wp0, ImVec2(wp0.x + ww, wp0.y + 3.0f), detail::to_u32(th.accent, 0.90f), 2.0f, ImDrawFlags_RoundCornersTop);
+
     const ImVec2 top = ImGui::GetCursorScreenPos();
-    daw_widgets::draw_stem_emblem(dl, ImVec2(top.x + 32.0f, top.y + 32.0f), 64.0f);
-    ImGui::Dummy(ImVec2(76.0f, 64.0f));
+    daw_widgets::draw_stem_emblem(dl, ImVec2(top.x + 30.0f, top.y + 30.0f), 60.0f);
+    ImGui::Dummy(ImVec2(72.0f, 60.0f));
     ImGui::SameLine(0.0f, 6.0f);
     ImGui::BeginGroup();
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10.0f);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8.0f);
     if (ui_fonts().title) ImGui::PushFont(ui_fonts().title);
     ImGui::TextColored(th.text_primary, "Stem");
     if (ui_fonts().title) ImGui::PopFont();
@@ -3953,7 +5077,7 @@ void WorkstationUI::render_empty_landing() {
             0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - worker_start_tp_).count());
 
         const ImVec4 lead_c = cancelling ? th.danger : th.accent;
-        ImGui::TextColored(lead_c, "%s",
+        ImGui::TextColored(detail::legible_text(th, lead_c), "%s",
                            cancelling ? "Cancelling Session Load..."
                                       : (stage.empty() ? "Restoring Previous Session" : stage.c_str()));
         if (!title.empty()) {
@@ -3963,29 +5087,6 @@ void WorkstationUI::render_empty_landing() {
         }
         ImGui::Spacing();
 
-        // Crisp full-width loading progress bar with shimmer & high-contrast percentage + elapsed time
-        const ImVec2 bp0 = ImGui::GetCursorScreenPos();
-        const float  bh  = 24.0f;
-        const ImVec2 bp1(bp0.x + inner_w, bp0.y + bh);
-        dl->AddRectFilled(bp0, bp1, detail::to_u32(th.bg_canvas), 5.0f);
-        const float fill_w = std::max(p > 0.005f ? 6.0f : 0.0f, inner_w * p);
-        if (fill_w > 0.0f) {
-            const ImVec2 fp1(bp0.x + fill_w, bp1.y);
-            dl->AddRectFilled(bp0, fp1, detail::to_u32(lead_c, th.is_light ? 0.88f : 0.84f), 5.0f);
-            if (!cancelling && fill_w > 24.0f) {
-                const float sweep = static_cast<float>(std::fmod(ImGui::GetTime() * 0.85, 1.4)) - 0.2f;
-                const float gx0   = bp0.x + sweep * fill_w;
-                dl->PushClipRect(bp0, fp1, true);
-                dl->AddRectFilledMultiColor(ImVec2(gx0, bp0.y), ImVec2(gx0 + 38.0f, bp1.y),
-                                            detail::to_u32(ImVec4(1, 1, 1, 0), 0.0f),
-                                            detail::to_u32(ImVec4(1, 1, 1, 1), 0.22f),
-                                            detail::to_u32(ImVec4(1, 1, 1, 1), 0.22f),
-                                            detail::to_u32(ImVec4(1, 1, 1, 0), 0.0f));
-                dl->PopClipRect();
-            }
-        }
-        dl->AddRect(bp0, bp1, detail::to_u32(th.border, 0.88f), 5.0f);
-
         char pct_lbl[64];
         if (cancelling) {
             std::snprintf(pct_lbl, sizeof(pct_lbl), "CANCELLING...");
@@ -3993,22 +5094,10 @@ void WorkstationUI::render_empty_landing() {
             std::snprintf(pct_lbl, sizeof(pct_lbl), "%.0f%%  (%02d:%02d)",
                           p * 100.0f, static_cast<int>(elapsed_s) / 60, static_cast<int>(elapsed_s) % 60);
         }
-        if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
-        const ImVec2 ts = ImGui::CalcTextSize(pct_lbl);
-        const float tx  = bp0.x + (inner_w - ts.x) * 0.5f;
-        const float ty  = bp0.y + (bh - ts.y) * 0.5f;
-        const float sx  = bp0.x + fill_w;
-        if (fill_w > 0.5f) {
-            dl->PushClipRect(bp0, ImVec2(sx, bp1.y), true);
-            dl->AddText(ImVec2(tx, ty), detail::to_u32(detail::contrast_ink(lead_c)), pct_lbl);
-            dl->PopClipRect();
-        }
-        if (sx < bp1.x - 0.5f) {
-            dl->PushClipRect(ImVec2(sx, bp0.y), bp1, true);
-            dl->AddText(ImVec2(tx, ty), detail::to_u32(th.text_primary), pct_lbl);
-            dl->PopClipRect();
-        }
-        if (ui_fonts().mono) ImGui::PopFont();
+        const ImVec2 bp0 = ImGui::GetCursorScreenPos();
+        const float bh   = 24.0f;
+        daw_widgets::draw_shimmer_progress_bar(dl, bp0, ImVec2(bp0.x + inner_w, bp0.y + bh),
+                                               p, lead_c, pct_lbl, cancelling, ui_fonts().mono);
         ImGui::Dummy(ImVec2(inner_w, bh));
 
         ImGui::Spacing();
@@ -4017,13 +5106,11 @@ void WorkstationUI::render_empty_landing() {
         ImGui::Spacing();
         ImGui::Spacing();
         ImGui::BeginDisabled(cancelling);
-        ImGui::PushStyleColor(ImGuiCol_Button, th.bg_button);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::mix_col(th.bg_button, th.danger, 0.35f));
-        ImGui::PushStyleColor(ImGuiCol_Text, th.text_primary);
         if (ImGui::Button(cancelling ? "Stopping..." : "Cancel & Start Fresh", ImVec2(178.0f, 32.0f))) {
             cancel_active_job();
         }
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor();
         ImGui::EndDisabled();
         ImGui::SameLine(0.0f, 12.0f);
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 7.0f);
@@ -4034,102 +5121,23 @@ void WorkstationUI::render_empty_landing() {
         ImGui::PopStyleColor();
         return;
     }
-    if (show_model_setup) {
-        if (models_downloading) {
-            ImGui::TextColored(th.accent, "First-Run Setup — Downloading Required AI Models");
-            ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + inner_w);
-            ImGui::TextDisabled(
-                "Offline AI model weights were not found, so Stem automatically launched %s (%s) to install them into %s.",
-                model_setup_.downloader_script_path.filename().string().c_str(),
-                model_setup_.python.version_text.c_str(),
-                model_setup_.target_models_dir.string().c_str());
-            ImGui::PopTextWrapPos();
-            ImGui::Spacing();
 
-            std::vector<std::string> log_copy;
-            {
-                std::lock_guard<std::mutex> lk(worker_mutex_);
-                log_copy = model_dl_log_;
-            }
-            const float footer_h = 26.0f;
-            const float log_h    = std::max(72.0f, ImGui::GetContentRegionAvail().y - footer_h);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_canvas);
-            ImGui::BeginChild("##ModelSetupLog", ImVec2(-1.0f, log_h), ImGuiChildFlags_Borders);
-            if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
-            ImGui::PushTextWrapPos(0.0f);
-            for (const auto& ln : log_copy) {
-                ImGui::TextUnformatted(ln.c_str());
-            }
-            ImGui::PopTextWrapPos();
-            if (ui_fonts().mono) ImGui::PopFont();
-            ImGui::SetScrollHereY(1.0f);
-            ImGui::EndChild();
-            ImGui::PopStyleColor();
-
-            ImGui::Spacing();
-            ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextDisabled("One-time setup (~1.2 GiB download -> ~625 MiB offline GGUF). Cancel anytime above.");
-            ImGui::PopTextWrapPos();
-        } else {
-            const char* err_title = !model_setup_.python.available
-                                        ? "Error: Python Not Available — Cannot Download Required Models"
-                                        : (!model_setup_.python.has_numpy
-                                               ? "Error: Python NumPy Missing — Cannot Download Required Models"
-                                               : "Error: Required AI Model Weights Not Found");
-            ImGui::TextColored(th.danger, "%s", err_title);
-            ImGui::Spacing();
-
-            const float btns_h = 44.0f;
-            const float box_h  = std::max(88.0f, ImGui::GetContentRegionAvail().y - btns_h);
-            ImGui::PushStyleColor(ImGuiCol_ChildBg, detail::mix_col(th.bg_canvas, th.danger, th.is_light ? 0.08f : 0.14f));
-            ImGui::PushStyleColor(ImGuiCol_Border, detail::with_alpha(th.danger, 0.72f));
-            ImGui::BeginChild("##ModelSetupErrorBox", ImVec2(-1.0f, box_h), ImGuiChildFlags_Borders);
-            ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextUnformatted(model_setup_error_.empty()
-                                       ? "Offline AI model weights (manifest.json) could not be found."
-                                       : model_setup_error_.c_str());
-            if (!model_setup_.downloader_script_path.empty()) {
-                ImGui::Spacing();
-                ImGui::TextDisabled("Downloader script: %s", model_setup_.downloader_script_path.string().c_str());
-                ImGui::TextDisabled("Target models dir: %s", model_setup_.target_models_dir.string().c_str());
-            }
-            ImGui::PopTextWrapPos();
-            ImGui::EndChild();
-            ImGui::PopStyleColor(2);
-
-            ImGui::Spacing();
-            ImGui::PushStyleColor(ImGuiCol_Button, th.accent);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.accent, 0.08f));
-            ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.accent));
-            if (ImGui::Button("Retry & Download Models", ImVec2(210.0f, 34.0f))) {
-                check_and_bootstrap_models_on_startup();
-            }
-            ImGui::PopStyleColor(3);
-            ImGui::SameLine(0.0f, 8.0f);
-            if (ImGui::Button("Open Recent...", ImVec2(140.0f, 34.0f))) {
-                refresh_recent_song_backups();
-                ImGui::OpenPopup("##OpenRecentHeroPop");
-            }
-            render_open_recent_popup("##OpenRecentHeroPop");
-        }
-
-        ImGui::EndChild();
-        ImGui::PopStyleVar();
-        ImGui::PopStyleColor();
-        return;
-    }
-
-    // 3 Feature workflow chips
-    const float chip_w  = (inner_w - 16.0f) / 3.0f;
+    // 3 Workflow Step Cards with filled circular step badges
+    const float chip_w = (inner_w - 16.0f) / 3.0f;
+    const float rad    = std::clamp(ImGui::GetStyle().FrameRounding + 1.5f, 2.0f, 6.0f);
     auto draw_chip = [&](const char* num, const char* title, const char* sub, ImVec4 accent) {
         const ImVec2 cp0 = ImGui::GetCursorScreenPos();
-        const ImVec2 cp1(cp0.x + chip_w, cp0.y + 66.0f);
-        dl->AddRectFilled(cp0, cp1, detail::to_u32(th.bg_canvas), 6.0f);
-        dl->AddRect(cp0, cp1, detail::to_u32(accent, 0.52f), 6.0f);
-        dl->AddText(ImVec2(cp0.x + 10.0f, cp0.y + 8.0f), detail::to_u32(accent), num);
-        dl->AddText(ImVec2(cp0.x + 26.0f, cp0.y + 8.0f), detail::to_u32(th.text_primary), title);
-        dl->AddText(ImVec2(cp0.x + 10.0f, cp0.y + 30.0f), detail::to_u32(th.text_secondary), sub);
-        ImGui::Dummy(ImVec2(chip_w, 66.0f));
+        const ImVec2 cp1(cp0.x + chip_w, cp0.y + 72.0f);
+        dl->AddRectFilled(cp0, cp1, detail::to_u32(th.bg_canvas), rad);
+        dl->AddRect(cp0, cp1, detail::to_u32(accent, 0.45f), rad);
+        const ImVec2 bc(cp0.x + 19.0f, cp0.y + 18.0f);
+        dl->AddCircleFilled(bc, 9.5f, detail::to_u32(accent, th.is_light ? 0.22f : 0.26f), 18);
+        const ImVec2 nts = ImGui::CalcTextSize(num);
+        dl->AddText(ImVec2(bc.x - nts.x * 0.5f, bc.y - nts.y * 0.5f),
+                    detail::to_u32(detail::legible_text(th, accent)), num);
+        dl->AddText(ImVec2(cp0.x + 34.0f, cp0.y + 10.0f), detail::to_u32(th.text_primary), title);
+        dl->AddText(ImVec2(cp0.x + 11.0f, cp0.y + 34.0f), detail::to_u32(th.text_secondary), sub);
+        ImGui::Dummy(ImVec2(chip_w, 72.0f));
     };
     draw_chip("1", "Beat & Warp", "Bar Pivots, Trim\n& Tempo Straighten", th.warning_gold);
     ImGui::SameLine(0.0f, 8.0f);
@@ -4140,194 +5148,75 @@ void WorkstationUI::render_empty_landing() {
     ImGui::Spacing();
     ImGui::Spacing();
 
-    // Primary Open Audio + YouTube Download + Open Recent... + Open .stem buttons
-    const float row_w        = inner_w;
-    const float btn_open_w   = std::floor(row_w * 0.27f);
-    const float btn_yt_w     = std::floor(row_w * 0.27f);
-    const float btn_recent_w = std::floor(row_w * 0.24f);
-    const float btn_proj_w   = std::max(100.0f, row_w - btn_open_w - btn_yt_w - btn_recent_w - 24.0f);
+    // Balanced 2x2 Action Grid (Primary row: Open Audio + YouTube | Secondary row: Open Recent + Open .stem)
+    const float half_w = std::floor((inner_w - 10.0f) * 0.5f);
+    const float btn_r1_w = half_w;
+    const float btn_r2_w = inner_w - half_w - 10.0f;
 
     ImGui::BeginDisabled(is_busy());
-    ImGui::PushStyleColor(ImGuiCol_Button, th.accent);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.accent, 0.08f));
-    ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.accent));
-    if (ImGui::Button("Open Audio File", ImVec2(btn_open_w, 38.0f))) {
+    if (ui_icons::icon_text_button("##open_audio_hero", Icon::FolderOpen, "Open Audio File",
+                                   "Open a local audio file (WAV / FLAC / MP3)  [Ctrl+O]",
+                                   true, th.accent, 38.0f, btn_r1_w)) {
         if (dialog_hooks_.open_audio_dialog) dialog_hooks_.open_audio_dialog();
         else { popup_mode_ = PathPopupMode::OpenAudio; open_popup_next_ = true; }
     }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Open a local audio file (WAV / FLAC / MP3)");
-    }
-    ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
 
-    ImGui::SameLine(0.0f, 8.0f);
+    ImGui::SameLine(0.0f, 10.0f);
     {
         const bool yt_avail    = yt_dlp_status_.available;
         const bool yt_disabled = !yt_avail || is_busy();
-        const ImVec4 yt_bg     = detail::mix_col(th.bg_button, th.danger, th.is_light ? 0.16f : 0.24f);
-        const ImVec4 yt_hov    = detail::mix_col(th.bg_button_hover, th.danger, th.is_light ? 0.24f : 0.34f);
+        const ImVec4 yt_bg     = detail::mix_col(th.bg_button, th.danger, th.is_light ? 0.14f : 0.22f);
+        const ImVec4 yt_hov    = detail::mix_col(th.bg_button_hover, th.danger, th.is_light ? 0.22f : 0.32f);
+        const ImVec4 yt_act    = detail::mix_col(th.bg_button_active, th.danger, 0.38f);
         ImGui::BeginDisabled(yt_disabled);
         ImGui::PushStyleColor(ImGuiCol_Button, yt_bg);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, yt_hov);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, detail::mix_col(th.bg_button_active, th.danger, 0.40f));
-        if (ImGui::Button("##yt_download_hero", ImVec2(btn_yt_w, 38.0f))) {
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, yt_act);
+        if (ui_icons::icon_text_button("##yt_download_hero", Icon::YouTube, "YouTube Download", nullptr,
+                                       false, th.danger, 38.0f, btn_r2_w, yt_avail ? th.danger : th.text_disabled)) {
             open_youtube_modal_next_ = true;
             yt_focus_input_next_     = true;
             yt_modal_error_.clear();
         }
-        const ImVec2 bp0 = ImGui::GetItemRectMin();
-        const ImVec2 bp1 = ImGui::GetItemRectMax();
-        const char* yt_lbl = "YouTube Download";
-        const ImVec2 ts    = ImGui::CalcTextSize(yt_lbl);
-        constexpr float kIconSpan = 18.0f;
-        const float content_w = kIconSpan + 5.0f + ts.x;
-        const float start_x   = bp0.x + (bp1.x - bp0.x - content_w) * 0.5f;
-        const float mid_y     = 0.5f * (bp0.y + bp1.y);
-        const ImU32 icon_col  = ImGui::GetColorU32(yt_avail ? th.danger : th.text_disabled);
-        const ImU32 text_col  = ImGui::GetColorU32(th.text_primary);
-        ui_icons::draw_icon(dl, Icon::YouTube, ImVec2(start_x + 8.0f, mid_y), 7.8f, icon_col);
-        dl->AddText(ImVec2(start_x + kIconSpan + 3.0f, mid_y - ts.y * 0.5f), text_col, yt_lbl);
         ImGui::PopStyleColor(3);
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            if (yt_avail) {
-                ImGui::SetTooltip("Download audio from a YouTube link using yt-dlp");
-            } else {
-                ImGui::SetTooltip("%s", yt_dlp_install_help_text().c_str());
-            }
+            ImGui::SetTooltip("%s", yt_avail ? "Download audio from a YouTube link using yt-dlp"
+                                             : yt_dlp_install_help_text().c_str());
         }
     }
 
-    ImGui::SameLine(0.0f, 8.0f);
-    {
-        ImGui::BeginDisabled(is_busy());
-        if (ImGui::Button("##open_recent_hero", ImVec2(btn_recent_w, 38.0f))) {
-            refresh_recent_song_backups();
-            ImGui::OpenPopup("##OpenRecentHeroPop");
-        }
-        const ImVec2 bp0 = ImGui::GetItemRectMin();
-        const ImVec2 bp1 = ImGui::GetItemRectMax();
-        const char* rec_lbl = "Open Recent...";
-        const ImVec2 ts     = ImGui::CalcTextSize(rec_lbl);
-        constexpr float kIconSpan = 16.0f;
-        const float content_w = kIconSpan + 5.0f + ts.x;
-        const float start_x   = bp0.x + (bp1.x - bp0.x - content_w) * 0.5f;
-        const float mid_y     = 0.5f * (bp0.y + bp1.y);
-        ui_icons::draw_icon(dl, Icon::History, ImVec2(start_x + 7.5f, mid_y), 7.2f, ImGui::GetColorU32(th.accent));
-        dl->AddText(ImVec2(start_x + kIconSpan + 3.0f, mid_y - ts.y * 0.5f), ImGui::GetColorU32(th.text_primary), rec_lbl);
-        ImGui::EndDisabled();
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-            ImGui::SetTooltip("Browse previously processed song backups from ~/.stem");
-        }
-        render_open_recent_popup("##OpenRecentHeroPop");
-    }
+    ImGui::Spacing();
 
-    ImGui::SameLine(0.0f, 8.0f);
     ImGui::BeginDisabled(is_busy());
-    if (ImGui::Button("Open .stem", ImVec2(btn_proj_w, 38.0f))) {
+    if (ui_icons::icon_text_button("##open_recent_hero", Icon::History, "Open Recent...",
+                                   "Browse previously processed song backups from ~/.stem",
+                                   false, th.accent, 34.0f, btn_r1_w, th.accent)) {
+        refresh_recent_song_backups();
+        ImGui::OpenPopup("##OpenRecentHeroPop");
+    }
+    render_open_recent_popup("##OpenRecentHeroPop");
+
+    ImGui::SameLine(0.0f, 10.0f);
+    if (ui_icons::icon_text_button("##open_stem_hero", Icon::FolderOpen, "Open .stem Project",
+                                   "Open a saved .stem project bundle or .json workspace",
+                                   false, th.accent, 34.0f, btn_r2_w, th.text_secondary)) {
         if (dialog_hooks_.open_project_dialog) dialog_hooks_.open_project_dialog();
         else { popup_mode_ = PathPopupMode::OpenProject; open_popup_next_ = true; }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Open a saved .stem project bundle or .json workspace");
     }
     ImGui::EndDisabled();
 
     ImGui::Spacing();
-    ImGui::TextDisabled("Supports WAV / FLAC / MP3 — or drag & drop any song directly onto this window.");
-
-    // Theme quick swatches (organized Dark + Light rows with live hover preview, confirm on click, cancel on leave!)
     ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    std::optional<std::pair<DawThemeId, bool>> hero_theme_change;
-    std::optional<DawThemeId> hero_hov_id;
-    std::optional<DawThemeId> hero_click_id;
-    ImVec2 sw_bbox_min(1e9f, 1e9f);
-    ImVec2 sw_bbox_max(-1e9f, -1e9f);
-
-    auto render_swatch_row = [&](const char* label, bool want_light, bool show_active_name) {
-        const float row_start_x = ImGui::GetCursorPosX();
-        const ImVec2 lp = ImGui::GetCursorScreenPos();
-        dl->AddText(ImVec2(lp.x, lp.y + (18.0f - ImGui::GetTextLineHeight()) * 0.5f),
-                    detail::to_u32(th.text_disabled), label);
-        ImGui::Dummy(ImVec2(46.0f, 18.0f));
-        for (int i = 0; i < kNumDawThemes; ++i) {
-            const auto& pal = daw_theme_catalog()[static_cast<size_t>(i)];
-            if (pal.is_light != want_light) continue;
-            const auto id = static_cast<DawThemeId>(i);
-            ImGui::SameLine(0.0f, 5.0f);
-            ImGui::PushID(100 + i);
-            const ImVec2 sp0 = ImGui::GetCursorScreenPos();
-            const ImVec2 sp1(sp0.x + 24.0f, sp0.y + 18.0f);
-            sw_bbox_min.x = std::min(sw_bbox_min.x, sp0.x - 4.0f);
-            sw_bbox_min.y = std::min(sw_bbox_min.y, sp0.y - 4.0f);
-            sw_bbox_max.x = std::max(sw_bbox_max.x, sp1.x + 4.0f);
-            sw_bbox_max.y = std::max(sw_bbox_max.y, sp1.y + 4.0f);
-            if (ImGui::InvisibleButton("##sw", ImVec2(24.0f, 18.0f))) hero_click_id = id;
-            const bool hov = ImGui::IsItemHovered();
-            const bool sel = (th.id == id);
-            if (hov) {
-                hero_hov_id = id;
-                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                ImGui::SetTooltip("%s — %s (Click to confirm)", pal.name, pal.subtitle);
-            }
-            // Left half = surface bg, right half = accent color so Light vs Dark is instantly recognizable!
-            dl->AddRectFilled(sp0, sp1, detail::to_u32(pal.swatches[0]), 3.5f);
-            dl->AddRectFilled(ImVec2(sp0.x + 11.0f, sp0.y + 1.0f), ImVec2(sp1.x - 1.0f, sp1.y - 1.0f),
-                              detail::to_u32(pal.swatches[1]), 2.5f, ImDrawFlags_RoundCornersRight);
-            dl->AddRect(sp0, sp1, detail::to_u32(sel ? th.text_primary : (hov ? th.accent : th.border)),
-                        3.5f, sel ? 2.0f : 1.0f);
-            ImGui::PopID();
-        }
-        if (show_active_name) {
-            const float right_w_t = ImGui::CalcTextSize(th.name).x;
-            const float target_x  = row_start_x + inner_w - right_w_t;
-            if (target_x > ImGui::GetCursorPosX() + 10.0f) {
-                ImGui::SameLine(target_x);
-                const ImVec2 np = ImGui::GetCursorScreenPos();
-                dl->AddText(ImVec2(np.x, np.y + (18.0f - ImGui::GetTextLineHeight()) * 0.5f),
-                            detail::to_u32(th.accent), th.name);
-                ImGui::Dummy(ImVec2(right_w_t, 18.0f));
-            }
-        }
-    };
-    render_swatch_row("Dark:", false, true);
-    render_swatch_row("Light:", true, false);
-
-    if (!theme_picker_open_) {
-        const ImVec2 mp        = ImGui::GetIO().MousePos;
-        const bool in_sw_block = (mp.x >= sw_bbox_min.x && mp.x <= sw_bbox_max.x &&
-                                  mp.y >= sw_bbox_min.y && mp.y <= sw_bbox_max.y);
-        if (hero_click_id.has_value()) {
-            hero_swatch_previewing_ = false;
-            hero_theme_change       = {*hero_click_id, true};
-        } else if (hero_hov_id.has_value()) {
-            if (!hero_swatch_previewing_) {
-                hero_swatch_saved_id_   = current_daw_theme().id;
-                hero_swatch_previewing_ = true;
-            }
-            if (*hero_hov_id != current_daw_theme().id) {
-                hero_theme_change = {*hero_hov_id, false};
-            }
-        } else if (hero_swatch_previewing_ &&
-                   (!in_sw_block || ImGui::GetIO().AppFocusLost || ImGui::IsKeyPressed(ImGuiKey_Escape))) {
-            hero_swatch_previewing_ = false;
-            if (current_daw_theme().id != hero_swatch_saved_id_) {
-                hero_theme_change = {hero_swatch_saved_id_, false};
-            }
-        }
-    }
+    const char* drop_hint = "Supports WAV / FLAC / MP3 — or drag & drop any song directly onto this window.";
+    const float hint_w    = ImGui::CalcTextSize(drop_hint).x;
+    if (hint_w < inner_w) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (inner_w - hint_w) * 0.5f);
+    ImGui::TextDisabled("%s", drop_hint);
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
-
-    if (hero_theme_change.has_value()) {
-        set_theme(hero_theme_change->first, hero_theme_change->second);
-    }
 }
 
 // ============================================================================
@@ -4396,9 +5285,9 @@ void WorkstationUI::render_beat_setup_stage() {
         const size_t spi = static_cast<size_t>(selected_pivot_index_);
         const auto&  pv  = grid.bar_pivots[spi];
 
-        ImGui::SameLine(0.0f, 8.0f);
+        daw_widgets::toolbar_divider(kBeatCtrlH, 5.0f);
         ImGui::AlignTextToFramePadding();
-        ImGui::TextColored(th.warning_gold, "P%zu", spi + 1);
+        ImGui::TextColored(detail::legible_text(th, th.warning_gold), "P%zu", spi + 1);
         ImGui::SameLine(0.0f, 4.0f);
 
         float bpm_f = static_cast<float>(pv.bpm > 1.0 ? pv.bpm : 120.0);
@@ -4486,7 +5375,7 @@ void WorkstationUI::render_beat_setup_stage() {
     }
 
     // Beat-Grid Tempo Straightening (Warp) Toggle & Target BPM right in Stage 1!
-    ImGui::SameLine(0.0f, 10.0f);
+    daw_widgets::toolbar_divider(kBeatCtrlH, 6.0f);
     ImGui::Checkbox("Straighten Tempo", &sess.tempo_warp.enabled);
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Phase-locked time-stretch all stems so every bar lands on an exact constant BPM");
@@ -4514,10 +5403,10 @@ void WorkstationUI::render_beat_setup_stage() {
     if (trim_x > ImGui::GetCursorPosX() + 10.0f) ImGui::SameLine(trim_x);
     else ImGui::SameLine(0.0f, 10.0f);
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(th.cta_green, "%s", s_disp);
+    ImGui::TextColored(detail::legible_text(th, th.cta_green), "%s", s_disp);
     ImGui::SameLine(0.0f, 10.0f);
     ImGui::AlignTextToFramePadding();
-    ImGui::TextColored(th.danger, "%s", e_disp);
+    ImGui::TextColored(detail::legible_text(th, th.danger), "%s", e_disp);
     if (ui_fonts().mono) ImGui::PopFont();
 
     ImGui::EndChild();
@@ -5180,15 +6069,12 @@ void WorkstationUI::render_studio_stage() {
     }
 
     // One-click Karaoke & Reset Mix pills
-    ImGui::SameLine(0.0f, 10.0f);
+    daw_widgets::toolbar_divider(kStCtrlH, 6.0f);
     const bool vocals_muted = sess.track_mixer[static_cast<size_t>(StemKind::Vocals)].mute;
-    ImGui::PushStyleColor(ImGuiCol_Button, vocals_muted ? th.accent : th.bg_button);
-    ImGui::PushStyleColor(ImGuiCol_Text, vocals_muted ? detail::contrast_ink(th.accent) : th.text_primary);
-    if (ImGui::Button("Karaoke", ImVec2(66.0f, kStCtrlH))) {
+    if (daw_widgets::styled_button("Karaoke", ImVec2(66.0f, kStCtrlH), th.accent, vocals_muted)) {
         sess.track_mixer[static_cast<size_t>(StemKind::Vocals)].mute = !vocals_muted;
         audio_.sync_track_mixers(sess.track_mixer);
     }
-    ImGui::PopStyleColor(2);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Quick-toggle Vocal mute for instant Karaoke");
 
     // Non-destructive Meta Stem Fission De-Reverb Vocals button / Dry-Wet A/B toggle
@@ -5198,25 +6084,19 @@ void WorkstationUI::render_studio_stage() {
                                sess.stem_rms_db[static_cast<size_t>(StemKind::Vocals)] > -65.0f;
     if (sess.has_dereverb_vocals()) {
         const bool dry_on = sess.vocals_dereverbed;
-        ImGui::PushStyleColor(ImGuiCol_Button, dry_on ? th.cta_green : th.bg_button);
-        ImGui::PushStyleColor(ImGuiCol_Text, dry_on ? detail::contrast_ink(th.cta_green) : th.text_primary);
-        if (ImGui::Button("Dry Vox", ImVec2(66.0f, kStCtrlH))) {
+        if (daw_widgets::styled_button("Dry Vox", ImVec2(66.0f, kStCtrlH), th.cta_green, dry_on)) {
             toggle_vocals_dereverb_ab();
         }
-        ImGui::PopStyleColor(2);
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Stem Fission De-Reverb: %s active\nClick to toggle Dry Booth vs Original Wet Vocals instantaneously",
                               dry_on ? "Dry Vocals" : "Original Wet Vocals");
         }
     } else {
         ImGui::BeginDisabled(is_busy() || !has_vox_audio);
-        ImGui::PushStyleColor(ImGuiCol_Button, th.bg_button);
-        ImGui::PushStyleColor(ImGuiCol_Text, th.text_primary);
-        if (ImGui::Button("De-Reverb", ImVec2(76.0f, kStCtrlH))) {
+        if (daw_widgets::styled_button("De-Reverb", ImVec2(76.0f, kStCtrlH), th.accent, false)) {
             if (fission_dereverb_installed_) start_dereverb_vocals_async();
             else start_download_models_subset_async("fission_dereverb");
         }
-        ImGui::PopStyleColor(2);
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
             if (!has_vox_audio) {
@@ -5262,27 +6142,22 @@ void WorkstationUI::render_studio_stage() {
 
     // Right-aligned Show Silent/Skipped Stems & Export Modal trigger (exact measured right edge!)
     const auto& st_style = ImGui::GetStyle();
-    const float all_cb_w = ImGui::GetFrameHeight() + st_style.ItemInnerSpacing.x + ImGui::CalcTextSize("All").x;
-    const float exp_bt_w = 82.0f;
+    const float all_cb_w = ImGui::GetFrameHeight() + st_style.ItemInnerSpacing.x + ImGui::CalcTextSize("All Stems").x;
+    const float exp_bt_w = 96.0f;
     const float rx       = ImGui::GetWindowWidth() - (all_cb_w + 8.0f + exp_bt_w + 8.0f);
     if (rx > ImGui::GetCursorPosX() + 6.0f) ImGui::SameLine(rx);
     else ImGui::SameLine(0.0f, 8.0f);
 
-    ImGui::Checkbox("All", &project_.ui.show_silent_stems);
+    ImGui::Checkbox("All Stems", &project_.ui.show_silent_stems);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show silent and skipped stems (click Extract on skipped tracks)");
     ImGui::SameLine(0.0f, 8.0f);
     ImGui::BeginDisabled(live_sep_all);
-    ImGui::PushStyleColor(ImGuiCol_Button, th.cta_green);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.cta_green, 0.08f));
-    ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.cta_green));
-    if (ImGui::Button("Export...", ImVec2(exp_bt_w, kStCtrlH))) {
+    if (ui_icons::icon_text_button("##studio_export_btn", Icon::ExportMidi, "Export...",
+                                   "Export Mixdown, Loop, Individual Stems, or Chord Chart (Ctrl+E)",
+                                   true, th.cta_green, kStCtrlH, exp_bt_w)) {
         open_export_modal();
     }
-    ImGui::PopStyleColor(3);
     ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Export Mixdown, Loop, Individual Stems, or Chord Chart (Ctrl+E)");
-    }
 
     ImGui::EndChild();
     ImGui::PopStyleVar(2);
@@ -5361,7 +6236,10 @@ void WorkstationUI::render_studio_stage() {
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->AddRectFilled(area_p0, ImVec2(r_min.x - 2.0f, r_max.y), detail::to_u32(th.bg_ruler));
-    dl->AddText(ImVec2(area_p0.x + 8.0f, area_p0.y + 6.0f), detail::to_u32(th.text_secondary), "STEM MIXER (M/S  Gain  Pan  EQ)");
+    dl->AddText(ImVec2(area_p0.x + 8.0f, area_p0.y + 6.0f), detail::to_u32(th.text_primary), "STEM MIXER");
+    const char* mix_hint = "M/S · Gain · Pan · EQ";
+    const float mh_w     = ImGui::CalcTextSize(mix_hint).x;
+    dl->AddText(ImVec2(r_min.x - mh_w - 8.0f, area_p0.y + 6.0f), detail::to_u32(th.text_disabled), mix_hint);
     dl->AddRectFilled(r_min, r_max, detail::to_u32(th.bg_ruler));
     dl->PushClipRect(r_min, r_max, true);
 
@@ -5550,7 +6428,7 @@ void WorkstationUI::render_studio_stage() {
         const float ch_lbl_h = (!sess.harmony.chords.empty() || live_sep_all) ? 22.0f : 0.0f;
         const float ch_wf_h  = (!sess.harmony.chords.empty() || live_sep_all) ? 18.0f : 0.0f;
         const float ch_h     = ch_lbl_h + ch_wf_h;
-        const float gtr_h    = ((!sess.harmony.chords.empty() || live_sep_all) && project_.ui.show_guitar_chords_track) ? 68.0f : 0.0f;
+        const float gtr_h    = ((!sess.harmony.chords.empty() || live_sep_all) && project_.ui.show_guitar_chords_track) ? 72.0f : 0.0f;
         lanes_h = sec_h + ch_h + gtr_h;
 
         const ImVec2 l0(r_min.x, r_max.y);
@@ -5609,39 +6487,30 @@ void WorkstationUI::render_studio_stage() {
             // Row 1 right: Guitar Track show/hide toggle aligned flush with right edge of mixer cards (x + 254)
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(3.0f, 1.0f));
             ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 220.0f, ch_hdr_y + 2.0f));
-            ImGui::PushStyleColor(ImGuiCol_Button, project_.ui.show_guitar_chords_track ? th.cta_green : th.bg_button);
-            ImGui::PushStyleColor(ImGuiCol_Text, project_.ui.show_guitar_chords_track ? detail::contrast_ink(th.cta_green) : th.text_secondary);
-            if (ImGui::Button("Gtr##tog_gtr_lane", ImVec2(34.0f, 18.0f))) {
+            if (daw_widgets::styled_button("Gtr##tog_gtr_lane", ImVec2(34.0f, 18.0f), th.cta_green, project_.ui.show_guitar_chords_track)) {
                 project_.ui.show_guitar_chords_track = !project_.ui.show_guitar_chords_track;
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show / hide Guitar Chords & Capo track below Chords lane");
-            ImGui::PopStyleColor(2);
 
             // Row 2: Chords Audio Track Mixer (Mute [default ON], Solo, Volume slider, Sine/Triangle Wave toggle!)
             const float row2_y = ch_hdr_y + 21.0f;
             auto& cmx = sess.chords_mixer;
             ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 8.0f, row2_y));
-            ImGui::PushStyleColor(ImGuiCol_Button, cmx.mute ? th.danger : th.bg_button);
-            ImGui::PushStyleColor(ImGuiCol_Text, cmx.mute ? detail::contrast_ink(th.danger) : th.text_primary);
-            if (ImGui::Button("M##chords_mute", ImVec2(22.0f, 17.0f))) {
+            if (daw_widgets::styled_button("M##chords_mute", ImVec2(22.0f, 17.0f), th.danger, cmx.mute)) {
                 cmx.mute = !cmx.mute;
                 audio_.sync_chords_mixer(cmx);
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Mute / unmute synthesized Chords audio track (muted by default) to audition detected chords alongside stems.");
             }
-            ImGui::PopStyleColor(2);
 
             ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 33.0f, row2_y));
-            ImGui::PushStyleColor(ImGuiCol_Button, cmx.solo ? th.warning_gold : th.bg_button);
-            ImGui::PushStyleColor(ImGuiCol_Text, cmx.solo ? detail::contrast_ink(th.warning_gold) : th.text_primary);
-            if (ImGui::Button("S##chords_solo", ImVec2(22.0f, 17.0f))) {
+            if (daw_widgets::styled_button("S##chords_solo", ImVec2(22.0f, 17.0f), th.warning_gold, cmx.solo)) {
                 cmx.solo = !cmx.solo;
                 if (cmx.solo) cmx.mute = false;
                 audio_.sync_chords_mixer(cmx);
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Solo synthesized Chords audio track");
-            ImGui::PopStyleColor(2);
 
             ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 59.0f, row2_y));
             char ch_vol_lbl[24];
@@ -5670,7 +6539,7 @@ void WorkstationUI::render_studio_stage() {
         if (gtr_h > 0.0f) {
             const float g_hdr_y = r_max.y + sec_h + ch_h;
             dl->AddLine(ImVec2(area_p0.x + 4.0f, g_hdr_y), ImVec2(r_min.x - 6.0f, g_hdr_y), detail::to_u32(th.border_subtle, 0.8f), 1.0f);
-            dl->AddText(ImVec2(area_p0.x + 8.0f, g_hdr_y + 6.0f), detail::to_u32(th.cta_green), "GUITAR");
+            dl->AddText(ImVec2(area_p0.x + 8.0f, g_hdr_y + 6.0f), detail::to_u32(detail::legible_text(th, th.cta_green)), "GUITAR");
 
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 2.0f));
 
@@ -5791,7 +6660,7 @@ void WorkstationUI::render_studio_stage() {
                 }
                 ImGui::PopStyleColor(3);
             } else if (alt_tuning) {
-                ImGui::TextColored(th.cta_green, "Plays in %s (%d%% open)",
+                ImGui::TextColored(detail::legible_text(th, th.cta_green), "Plays in %s (%d%% open)",
                                    compact_key_str(shape_lbl_tr).c_str(), cached_capo_sugg_.open_pct_at_0);
                 ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 220.0f, g_hdr_y + 26.0f));
                 if (ImGui::Button("Std##clr_tun_top", ImVec2(34.0f, 18.0f))) {
@@ -5804,7 +6673,7 @@ void WorkstationUI::render_studio_stage() {
             }
 
             // Row 3: Secondary suggestion shortcut OR active tuning open-string readout
-            ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 8.0f, g_hdr_y + 48.0f));
+            ImGui::SetCursorScreenPos(ImVec2(area_p0.x + 8.0f, g_hdr_y + 49.0f));
             if (capo_fret > 0 && cached_capo_sugg_.recommended && capo_fret != cached_capo_sugg_.capo_fret) {
                 char alt_btn[64];
                 const std::string skey = compact_key_str(transpose_i - cached_capo_sugg_.capo_fret + tuning_spec.shape_offset);
@@ -5815,7 +6684,7 @@ void WorkstationUI::render_studio_stage() {
                     auto_guitar_setup_user_locked_ = true;
                 }
             } else if (alt_tuning) {
-                ImGui::TextColored(th.cta_green, "%s", tuning_spec.notes_label);
+                ImGui::TextColored(detail::legible_text(th, th.cta_green), "%s", tuning_spec.notes_label);
                 if (capo_fret > 0) {
                     ImGui::SameLine(0.0f, 8.0f);
                     ImGui::TextDisabled("| Capo %d", capo_fret);
@@ -6431,7 +7300,7 @@ void WorkstationUI::render_studio_stage() {
                 constexpr uint16_t kSf3  = (1u << 0) | (1u << 1) | (1u << 2);
                 const uint16_t sbit      = static_cast<uint16_t>(1u << s);
                 SeparatorKind run_kind   = SeparatorKind::DeFormer12;
-                if (pipeline_) {
+                if (pipeline_ && !is_busy()) {
                     run_kind = pipeline_->resolve_single_stem_backend(algo_used, sk);
                 } else if (algo_used == SeparatorKind::StemFissionSmall) {
                     run_kind = (sbit & kSf4) ? SeparatorKind::StemFissionSmall
@@ -6476,26 +7345,28 @@ void WorkstationUI::render_studio_stage() {
             if (mx.mute) std::snprintf(db_lbl, sizeof(db_lbl), "MUTE");
             else if (sess.stem_rms_db[idx] < -60.0f) std::snprintf(db_lbl, sizeof(db_lbl), "-inf");
             else std::snprintf(db_lbl, sizeof(db_lbl), "%.0fdB", sess.stem_rms_db[idx]);
+            if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
             const float db_w = ImGui::CalcTextSize(db_lbl).x;
             rdl->AddText(ImVec2(hdr_max.x - db_w - 5.0f, hdr_y0 + 2.0f),
-                         detail::to_u32(mx.mute ? th.danger : th.text_disabled), db_lbl);
+                         detail::to_u32(mx.mute ? detail::legible_text(th, th.danger) : th.text_disabled), db_lbl);
+            if (ui_fonts().mono) ImGui::PopFont();
         }
 
         // Bottom line inside header (spans full 260px cleanly): M, S, Gain fader, Bipolar Pan slider, EQ button
         ImGui::BeginDisabled(skipped || stem_extracting);
         ImGui::SetCursorScreenPos(ImVec2(row_p0.x + 8.0f, hdr_y0 + 22.0f));
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, 2.0f));
-        ImGui::PushStyleColor(ImGuiCol_Button, mx.mute ? th.danger : th.bg_button);
-        ImGui::PushStyleColor(ImGuiCol_Text, mx.mute ? detail::contrast_ink(th.danger) : th.text_primary);
-        if (ImGui::Button("M", ImVec2(20.0f, 20.0f))) { mx.mute = !mx.mute; audio_.sync_track_mixers(sess.track_mixer); }
-        ImGui::PopStyleColor(2);
+        if (daw_widgets::styled_button("M", ImVec2(20.0f, 20.0f), th.danger, mx.mute)) {
+            mx.mute = !mx.mute;
+            audio_.sync_track_mixers(sess.track_mixer);
+        }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Mute %s", kStemRouting[idx].display_name);
 
         ImGui::SameLine(0.0f, 2.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, mx.solo ? th.warning_gold : th.bg_button);
-        ImGui::PushStyleColor(ImGuiCol_Text, mx.solo ? detail::contrast_ink(th.warning_gold) : th.text_primary);
-        if (ImGui::Button("S", ImVec2(20.0f, 20.0f))) { mx.solo = !mx.solo; audio_.sync_track_mixers(sess.track_mixer); }
-        ImGui::PopStyleColor(2);
+        if (daw_widgets::styled_button("S", ImVec2(20.0f, 20.0f), th.warning_gold, mx.solo)) {
+            mx.solo = !mx.solo;
+            audio_.sync_track_mixers(sess.track_mixer);
+        }
         ImGui::PopStyleVar();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Solo %s", kStemRouting[idx].display_name);
 
@@ -6515,10 +7386,9 @@ void WorkstationUI::render_studio_stage() {
 
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, 2.0f));
-        ImGui::PushStyleColor(ImGuiCol_Button, mx.eq.enabled ? th.accent_secondary : th.bg_button);
-        ImGui::PushStyleColor(ImGuiCol_Text, mx.eq.enabled ? detail::contrast_ink(th.accent_secondary) : th.text_primary);
-        if (ImGui::Button("EQ", ImVec2(28.0f, 20.0f))) ImGui::OpenPopup("##EqPop");
-        ImGui::PopStyleColor(2);
+        if (daw_widgets::styled_button("EQ", ImVec2(28.0f, 20.0f), th.accent_secondary, mx.eq.enabled)) {
+            ImGui::OpenPopup("##EqPop");
+        }
         ImGui::PopStyleVar();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("3-Band Studio EQ");
         if (ImGui::BeginPopup("##EqPop")) {
@@ -6950,12 +7820,9 @@ void WorkstationUI::render_export_modal() {
     ImGui::Spacing();
 
     const bool is_loop = (export_range_ == ExportRange::Loop && has_loop);
-    ImGui::PushStyleColor(ImGuiCol_Button, th.cta_green);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.cta_green, 0.08f));
-    ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.cta_green));
     if (export_preset_ == ExportPreset::BatchStems) {
         const char* stems_lbl = is_loop ? "Export Loop Stems Folder..." : "Export Individual Stems Folder...";
-        if (ImGui::Button(stems_lbl, ImVec2(290.0f, 32.0f))) {
+        if (daw_widgets::styled_button(stems_lbl, ImVec2(290.0f, 32.0f), th.cta_green, true)) {
             ImGui::CloseCurrentPopup();
             if (dialog_hooks_.export_stems_dialog) dialog_hooks_.export_stems_dialog();
             else { popup_mode_ = PathPopupMode::ExportStems; open_popup_next_ = true; }
@@ -6969,7 +7836,7 @@ void WorkstationUI::render_export_modal() {
             std::snprintf(btn_lbl, sizeof(btn_lbl), "Export %s (%s)...",
                           export_preset_label(export_preset_), export_format_extension(export_format_));
         }
-        if (ImGui::Button(btn_lbl, ImVec2(320.0f, 32.0f))) {
+        if (daw_widgets::styled_button(btn_lbl, ImVec2(320.0f, 32.0f), th.cta_green, true)) {
             ImGui::CloseCurrentPopup();
             if (dialog_hooks_.export_mix_dialog) {
                 dialog_hooks_.export_mix_dialog();
@@ -6980,7 +7847,6 @@ void WorkstationUI::render_export_modal() {
             }
         }
     }
-    ImGui::PopStyleColor(3);
 
     ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 92.0f);
     if (ImGui::Button("Close", ImVec2(92.0f, 32.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
@@ -7095,7 +7961,9 @@ void WorkstationUI::render_path_modal_popups() {
         if (popup_mode_ == PathPopupMode::SaveProject) {
             ImGui::Checkbox("Embed stems into single .stem file", &save_embed_stems_);
         }
-        if (ImGui::Button("OK", ImVec2(100.0f, 0.0f)) || submit_enter) {
+        ImGui::Spacing();
+        const auto& pth = current_daw_theme();
+        if (daw_widgets::styled_button("OK", ImVec2(100.0f, 28.0f), pth.accent, true) || submit_enter) {
             const std::filesystem::path p(path_input_buf_.data());
             if (!p.empty()) {
                 if (popup_mode_ == PathPopupMode::OpenAudio)    start_open_audio_async(p);
@@ -7108,8 +7976,8 @@ void WorkstationUI::render_path_modal_popups() {
             popup_mode_ = PathPopupMode::None;
             ImGui::CloseCurrentPopup();
         }
-        ImGui::SameLine();
-        if (ImGui::Button("Cancel", ImVec2(100.0f, 0.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 100.0f);
+        if (ImGui::Button("Cancel", ImVec2(100.0f, 28.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             popup_mode_ = PathPopupMode::None;
             ImGui::CloseCurrentPopup();
         }
@@ -7312,7 +8180,7 @@ void WorkstationUI::render_youtube_download_modal() {
 
         if (!yt_dlp_status_.has_ffmpeg) {
             ImGui::Spacing();
-            ImGui::TextColored(th.warning_gold, "Note: ffmpeg was not detected — install ffmpeg to convert audio to lossless FLAC.");
+            ImGui::TextColored(detail::legible_text(th, th.warning_gold), "Note: ffmpeg was not detected — install ffmpeg to convert audio to lossless FLAC.");
         }
 
         ImGui::Spacing();
@@ -7330,10 +8198,7 @@ void WorkstationUI::render_youtube_download_modal() {
             ImGuiInputTextFlags_EnterReturnsTrue);
 
         ImGui::SameLine(0.0f, 6.0f);
-        ImGui::PushStyleColor(ImGuiCol_Button, th.accent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.accent, 0.08f));
-        ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.accent));
-        if (ImGui::Button("Paste", ImVec2(76.0f, 0.0f))) {
+        if (daw_widgets::styled_button("Paste", ImVec2(76.0f, 0.0f), th.accent, true)) {
             const char* clip = ImGui::GetClipboardText();
             if (clip && clip[0] != '\0') {
                 std::string clip_str(clip);
@@ -7358,7 +8223,6 @@ void WorkstationUI::render_youtube_download_modal() {
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Paste link directly from clipboard without using a keyboard");
         }
-        ImGui::PopStyleColor(3);
 
         ImGui::SameLine(0.0f, 4.0f);
         ImGui::BeginDisabled(yt_url_buf_[0] == '\0');
@@ -7371,7 +8235,7 @@ void WorkstationUI::render_youtube_download_modal() {
         if (!yt_modal_error_.empty()) {
             ImGui::Spacing();
             ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 545.0f);
-            ImGui::TextColored(th.danger, "%s", yt_modal_error_.c_str());
+            ImGui::TextColored(detail::legible_text(th, th.danger), "%s", yt_modal_error_.c_str());
             ImGui::PopTextWrapPos();
         }
 
@@ -7381,10 +8245,7 @@ void WorkstationUI::render_youtube_download_modal() {
 
         const bool can_submit = (yt_url_buf_[0] != '\0') && yt_dlp_status_.available && !is_busy();
         ImGui::BeginDisabled(!can_submit);
-        ImGui::PushStyleColor(ImGuiCol_Button, th.cta_green);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.cta_green, 0.08f));
-        ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.cta_green));
-        if (ImGui::Button("Download & Open", ImVec2(158.0f, 30.0f)) || (submit && can_submit)) {
+        if (daw_widgets::styled_button("Download & Open", ImVec2(158.0f, 30.0f), th.cta_green, true) || (submit && can_submit)) {
             std::string err;
             const std::string norm = normalize_youtube_url(yt_url_buf_.data(), &err);
             if (!norm.empty()) {
@@ -7395,10 +8256,9 @@ void WorkstationUI::render_youtube_download_modal() {
                 yt_modal_error_ = err.empty() ? "Please enter a valid YouTube link." : err;
             }
         }
-        ImGui::PopStyleColor(3);
         ImGui::EndDisabled();
 
-        ImGui::SameLine(0.0f, 8.0f);
+        ImGui::SameLine(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - 96.0f);
         if (ImGui::Button("Cancel", ImVec2(96.0f, 30.0f)) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
             yt_modal_error_.clear();
             ImGui::CloseCurrentPopup();
@@ -7450,7 +8310,9 @@ void WorkstationUI::render_open_recent_popup(const char* popup_id) {
 
             constexpr float kListW = 440.0f;
             constexpr float kRowH  = 44.0f;
-            const float list_h = std::min(360.0f, static_cast<float>(recent_backups_.size()) * (kRowH + 4.0f) + 2.0f);
+            const float list_h = std::min(
+                360.0f,
+                static_cast<float>(recent_backups_.size()) * (kRowH + ImGui::GetStyle().ItemSpacing.y) + 2.0f);
             ImGui::PushStyleColor(ImGuiCol_ChildBg, th.bg_canvas);
             ImGui::BeginChild("##RecentBackupsScroll", ImVec2(kListW, list_h), ImGuiChildFlags_None);
             ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -7488,7 +8350,7 @@ void WorkstationUI::render_open_recent_popup(const char* popup_id) {
                 const ImVec2 bp1(p1.x - 8.0f, p0.y + 4.0f + bh);
                 const ImVec4 bcol = is_studio ? th.cta_green : th.warning_gold;
                 const ImVec4 bbg  = detail::mix_col(bg, bcol, th.is_light ? 0.22f : 0.26f);
-                const ImVec4 bfg  = th.is_light ? detail::mix_col(bcol, ImVec4(0.05f, 0.05f, 0.06f, 1.0f), 0.35f) : bcol;
+                const ImVec4 bfg  = detail::legible_text(th, bcol);
                 dl->AddRectFilled(bp0, bp1, detail::to_u32(bbg, 1.0f), 3.0f);
                 dl->AddText(ImVec2(bp0.x + 6.0f, bp0.y + (bh - bts.y) * 0.5f), detail::to_u32(bfg), badge);
 
@@ -7615,13 +8477,13 @@ void WorkstationUI::render_live_progress_strip() {
     const float text_x1  = std::max(text_x0 + 40.0f, bar_x - 14.0f);
     const std::string lead_txt = cancelling ? std::string("Stopping...") : (headline.empty() ? std::string("Processing") : headline);
     dl->PushClipRect(ImVec2(text_x0, win_p0.y), ImVec2(text_x1, win_p0.y + kStripH), true);
-    dl->AddText(ImVec2(text_x0, txt_y), detail::to_u32(lead_c), lead_txt.c_str());
+    dl->AddText(ImVec2(text_x0, txt_y), detail::to_u32(detail::legible_text(th, lead_c)), lead_txt.c_str());
     const float lead_w = ImGui::CalcTextSize(lead_txt.c_str()).x;
     std::string sub_txt;
     if (!detail.empty()) {
-        sub_txt = "  |  " + detail;
+        sub_txt = "  ·  " + detail;
     } else if (!job_title.empty()) {
-        sub_txt = "  |  " + job_title;
+        sub_txt = "  ·  " + job_title;
     }
     if (!sub_txt.empty()) {
         dl->AddText(ImVec2(text_x0 + lead_w, txt_y), detail::to_u32(th.text_secondary), sub_txt.c_str());
@@ -7629,29 +8491,6 @@ void WorkstationUI::render_live_progress_strip() {
     dl->PopClipRect();
 
     // Sleek custom progress bar with subtle animated sweep shimmer & centered mono % + ETA
-    const ImVec2 bp0(bar_x, bar_y);
-    const ImVec2 bp1(bar_x + bar_w, bar_y + bar_h);
-    dl->AddRectFilled(bp0, bp1, detail::to_u32(th.bg_canvas), 4.0f);
-    const float fill_w = std::max(overall_p > 0.005f ? 4.0f : 0.0f, bar_w * overall_p);
-    if (fill_w > 0.0f) {
-        const ImVec2 fp1(bar_x + fill_w, bar_y + bar_h);
-        dl->AddRectFilled(bp0, fp1, detail::to_u32(lead_c, th.is_light ? 0.86f : 0.82f), 4.0f);
-        // Subtle animated gleam moving across filled portion
-        if (!cancelling && fill_w > 18.0f) {
-            const float sweep = static_cast<float>(std::fmod(ImGui::GetTime() * 0.75, 1.4)) - 0.2f;
-            const float gx0   = bar_x + sweep * fill_w;
-            const float gx1   = gx0 + 26.0f;
-            dl->PushClipRect(bp0, fp1, true);
-            dl->AddRectFilledMultiColor(ImVec2(gx0, bar_y), ImVec2(gx1, bar_y + bar_h),
-                                        detail::to_u32(ImVec4(1, 1, 1, 0), 0.0f),
-                                        detail::to_u32(ImVec4(1, 1, 1, 1), 0.22f),
-                                        detail::to_u32(ImVec4(1, 1, 1, 1), 0.22f),
-                                        detail::to_u32(ImVec4(1, 1, 1, 0), 0.0f));
-            dl->PopClipRect();
-        }
-    }
-    dl->AddRect(bp0, bp1, detail::to_u32(th.border, 0.85f), 4.0f);
-
     char ov_lbl[64];
     if (cancelling) {
         std::snprintf(ov_lbl, sizeof(ov_lbl), "CANCELLING...");
@@ -7662,35 +8501,16 @@ void WorkstationUI::render_live_progress_strip() {
         std::snprintf(ov_lbl, sizeof(ov_lbl), "%.0f%%  (%02d:%02d)",
                       overall_p * 100.0f, static_cast<int>(elapsed_s) / 60, static_cast<int>(elapsed_s) % 60);
     }
-    if (ui_fonts().mono) ImGui::PushFont(ui_fonts().mono);
-    const ImVec2 ots = ImGui::CalcTextSize(ov_lbl);
-    const float  otx = bar_x + (bar_w - ots.x) * 0.5f;
-    const float  oty = bar_y + (bar_h - ots.y) * 0.5f;
-    // Render crisp high-contrast ink over filled region and normal primary text over unfilled track
-    const float split_x = bar_x + fill_w;
-    if (fill_w > 0.5f) {
-        dl->PushClipRect(bp0, ImVec2(split_x, bp1.y), true);
-        dl->AddText(ImVec2(otx, oty), detail::to_u32(detail::contrast_ink(lead_c)), ov_lbl);
-        dl->PopClipRect();
-    }
-    if (split_x < bp1.x - 0.5f) {
-        dl->PushClipRect(ImVec2(split_x, bp0.y), bp1, true);
-        dl->AddText(ImVec2(otx, oty), detail::to_u32(th.text_primary), ov_lbl);
-        dl->PopClipRect();
-    }
-    if (ui_fonts().mono) ImGui::PopFont();
+    daw_widgets::draw_shimmer_progress_bar(dl, ImVec2(bar_x, bar_y), ImVec2(bar_x + bar_w, bar_y + bar_h),
+                                           overall_p, lead_c, ov_lbl, cancelling, ui_fonts().mono);
 
     // Red Cancel button docked flush right
     ImGui::SetCursorScreenPos(ImVec2(cancel_x, win_p0.y + (kStripH - cancel_h) * 0.5f));
     ImGui::BeginDisabled(cancelling);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 2.0f));
-    ImGui::PushStyleColor(ImGuiCol_Button, th.danger);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, detail::lift(th.danger, 0.08f));
-    ImGui::PushStyleColor(ImGuiCol_Text, detail::contrast_ink(th.danger));
-    if (ImGui::Button(cancelling ? "Stopping..." : "Cancel", ImVec2(cancel_w, cancel_h))) {
+    if (daw_widgets::styled_button(cancelling ? "Stopping..." : "Cancel", ImVec2(cancel_w, cancel_h), th.danger, true)) {
         cancel_active_job();
     }
-    ImGui::PopStyleColor(3);
     ImGui::PopStyleVar();
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -7722,11 +8542,8 @@ void WorkstationUI::render_frame() {
         }
     }
 
-    if (has_session_ && hero_swatch_previewing_) {
-        hero_swatch_previewing_ = false;
-        if (!theme_picker_open_ && current_daw_theme().id != hero_swatch_saved_id_) {
-            set_theme(hero_swatch_saved_id_, false);
-        }
+    if ((!is_settings_open() || settings_tab_ != SettingsTab::Appearance) && theme_preview_active_) {
+        cancel_theme_preview();
     }
 
     // If yt-dlp wasn't present at launch, gently re-check every 15s so installing it enables the button live
@@ -7754,7 +8571,8 @@ void WorkstationUI::render_frame() {
     ImGui::PopStyleVar(3);
 
     render_top_toolbar();
-    if (is_busy()) {
+    const bool settings_visible = is_settings_open();
+    if (is_busy() && !(settings_visible && active_job_kind_ == ActiveJobKind::DownloadModels)) {
         render_live_progress_strip();
     }
 
@@ -7763,7 +8581,9 @@ void WorkstationUI::render_frame() {
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     ImGui::BeginChild("##StemWorkspaceBody", ImVec2(0.0f, body_h), ImGuiChildFlags_None, kFixedPanelFlags);
 
-    if (!has_session_) {
+    if (settings_visible) {
+        render_settings_page();
+    } else if (!has_session_) {
         render_empty_landing();
     } else if (view_stage_ == WorkflowStage::BeatSetup) {
         render_beat_setup_stage();

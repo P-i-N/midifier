@@ -1,0 +1,275 @@
+{
+  "schema_version": 1,
+  "models": [
+    {
+      "id": "beat_this",
+      "manifest_role": "beat_tracker",
+      "name": "CPJKU BeatThis!",
+      "description": "Neural beat, downbeat & dynamic BPM tracker (required for tempo grid).",
+      "license": "MIT (CPJKU BeatThis!)",
+      "converter": "beat_this",
+      "required": true,
+      "default_quant": "f16",
+      "supported_quants": ["f16"],
+      "gguf_template": "beat-this-final0-{quant}.gguf",
+      "approx_download_mib": 77,
+      "approx_gguf_mib": {
+        "f16": 39
+      },
+      "files": [
+        {
+          "role": "checkpoint",
+          "filename": "beat_this_final0.ckpt",
+          "url": "https://cloud.cp.jku.at/index.php/s/7ik4RrBKTS273gp/download?path=%2F&files=final0.ckpt"
+        }
+      ]
+    },
+    {
+      "id": "htdemucs",
+      "manifest_role": "fast_separator",
+      "name": "Meta HTDemucs 6-Stem",
+      "description": "Fast 6-stem separator (Drums, Bass, Vocals, Guitar, Piano, Other).",
+      "license": "MIT (Meta Research HTDemucs 6-Stem)",
+      "converter": "htdemucs",
+      "required": true,
+      "default_quant": "f16",
+      "supported_quants": ["f16"],
+      "gguf_template": "htdemucs-6s-{quant}.gguf",
+      "approx_download_mib": 52,
+      "approx_gguf_mib": {
+        "f16": 59
+      },
+      "files": [
+        {
+          "role": "checkpoint",
+          "filename": "htdemucs_6s.th",
+          "url": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th"
+        }
+      ]
+    },
+    {
+      "id": "fission_small",
+      "manifest_role": "fission_small",
+      "name": "Meta Stem Fission v1-Small",
+      "description": "Fast state-of-the-art 4-stem separator (Drums, Bass, Vocals, Other).",
+      "license": "MIT (Meta FAIR Stem Fission + PupuM2D)",
+      "converter": "stem_fission",
+      "required": false,
+      "default_quant": "q8_0",
+      "supported_quants": ["q8_0", "q4_0"],
+      "gguf_template": "stem-fission-v1-small-{quant}.gguf",
+      "approx_download_mib": 1750,
+      "approx_gguf_mib": {
+        "q8_0": 454,
+        "q4_0": 290
+      },
+      "files": [
+        {
+          "role": "encoder",
+          "filename": "stem-fission-v1-Small-encoder-da2aaa09.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-v1-Small-encoder-da2aaa09.pt"
+        },
+        {
+          "role": "separator",
+          "stems": "drums,bass,other,vocals",
+          "filename": "stem-fission-v1-Small-separator-967e9642.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-v1-Small-separator-967e9642.pt"
+        }
+      ],
+      "fission": {
+        "variant": "v1-small",
+        "residual": "",
+        "extend_edges": 1,
+        "enc": {
+          "dim": 1024,
+          "depth": 24,
+          "heads": 16,
+          "loudest_channel": 0
+        },
+        "sep": {
+          "stems": 4,
+          "dim": 384,
+          "heads": 6,
+          "bands": 128,
+          "spectral_dim": 128,
+          "spectral_heads": 4,
+          "feature_layers": 25,
+          "refinement_passes": 0,
+          "strides": "1,2,4,8,8,4,2,1",
+          "conv_kernel": 9,
+          "value_gain": 1,
+          "band_bias": 0
+        }
+      }
+    },
+    {
+      "id": "fission_dereverb",
+      "manifest_role": "fission_dereverb",
+      "name": "Meta Stem Fission De-Reverb",
+      "description": "Removes room reverb from extracted vocals for a dry studio booth sound.",
+      "license": "MIT (Meta FAIR Stem Fission + PupuM2D)",
+      "converter": "stem_fission",
+      "required": false,
+      "default_quant": "q8_0",
+      "supported_quants": ["q8_0", "q4_0"],
+      "gguf_template": "stem-fission-dereverb-v1-large-{quant}.gguf",
+      "approx_download_mib": 3480,
+      "approx_gguf_mib": {
+        "q8_0": 934,
+        "q4_0": 570
+      },
+      "files": [
+        {
+          "role": "encoder",
+          "filename": "stem-fission-dereverb-v1-Large-encoder-1b0c2502.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-dereverb-v1-Large-encoder-1b0c2502.pt"
+        },
+        {
+          "role": "separator",
+          "stems": "vocals",
+          "filename": "stem-fission-dereverb-v1-Large-separator-c089cc9b.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-dereverb-v1-Large-separator-c089cc9b.pt"
+        }
+      ],
+      "fission": {
+        "variant": "dereverb-v1-large",
+        "residual": "reverb",
+        "extend_edges": 0,
+        "enc": {
+          "dim": 1280,
+          "depth": 32,
+          "heads": 16,
+          "loudest_channel": 1
+        },
+        "sep": {
+          "stems": 1,
+          "dim": 512,
+          "heads": 8,
+          "bands": 256,
+          "spectral_dim": 192,
+          "spectral_heads": 8,
+          "feature_layers": 33,
+          "refinement_passes": 0,
+          "strides": "1,1,1,1,1,1,1,1",
+          "conv_kernel": 0,
+          "value_gain": 1,
+          "band_bias": 1
+        }
+      }
+    },
+    {
+      "id": "roformer",
+      "manifest_role": "karaoke_separator",
+      "name": "Mel-Band RoFormer Vocals",
+      "description": "Ultra-clean vocal & karaoke separator (2-stem or Hybrid + HTDemucs).",
+      "license": "MIT (KimberleyJSN Mel-Band RoFormer)",
+      "converter": "roformer",
+      "required": false,
+      "default_quant": "f16",
+      "supported_quants": ["f16", "q8_0"],
+      "gguf_template": "mel-band-roformer-vocal-{quant}.gguf",
+      "approx_download_mib": 871,
+      "approx_gguf_mib": {
+        "f16": 436,
+        "q8_0": 232
+      },
+      "files": [
+        {
+          "role": "checkpoint",
+          "filename": "MelBandRoformer.ckpt",
+          "url": "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/main/MelBandRoformer.ckpt"
+        }
+      ]
+    },
+    {
+      "id": "deformer",
+      "manifest_role": "separator",
+      "name": "Meta/Sony DeFormer-S 12-Stem",
+      "description": "Detailed 12-stem instrument splitter (Acoustic/Electric Guitar, Strings, Wind, etc.).",
+      "license": "CC-BY-NC 4.0 (Meta/Sony DeFormer 12-Stem)",
+      "converter": "deformer",
+      "required": false,
+      "default_quant": "f16",
+      "supported_quants": ["f16"],
+      "gguf_template": "deformer-s-{quant}.gguf",
+      "approx_download_mib": 176,
+      "approx_gguf_mib": {
+        "f16": 91
+      },
+      "files": [
+        {
+          "role": "checkpoint",
+          "filename": "deformer_s.pt",
+          "url": "https://huggingface.co/facebook/DeFormer/resolve/main/deformer_s.pt"
+        }
+      ]
+    },
+    {
+      "id": "fission_large",
+      "manifest_role": "fission_large",
+      "name": "Meta Stem Fission v1-Large",
+      "description": "Highest-quality 1B-param 4-stem separator (slow; best on discrete desktop GPUs).",
+      "license": "MIT (Meta FAIR Stem Fission + PupuM2D)",
+      "converter": "stem_fission",
+      "required": false,
+      "default_quant": "q8_0",
+      "supported_quants": ["q8_0", "q4_0"],
+      "gguf_template": "stem-fission-v1-large-{quant}.gguf",
+      "approx_download_mib": 3950,
+      "approx_gguf_mib": {
+        "q8_0": 1072,
+        "q4_0": 660
+      },
+      "files": [
+        {
+          "role": "encoder",
+          "filename": "stem-fission-v1-Large-encoder-8045edcd.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-v1-Large-encoder-8045edcd.pt"
+        },
+        {
+          "role": "separator",
+          "stems": "vocals",
+          "filename": "stem-fission-v1-Large-vocals-9b7b98a7.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-v1-Large-vocals-9b7b98a7.pt"
+        },
+        {
+          "role": "separator",
+          "stems": "drums",
+          "filename": "stem-fission-v1-Large-drums-d6cba0a7.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-v1-Large-drums-d6cba0a7.pt"
+        },
+        {
+          "role": "separator",
+          "stems": "bass",
+          "filename": "stem-fission-v1-Large-bass-ebeedc44.pt",
+          "url": "https://huggingface.co/facebook/stem-fission/resolve/main/stem-fission-v1-Large-bass-ebeedc44.pt"
+        }
+      ],
+      "fission": {
+        "variant": "v1-large",
+        "residual": "other",
+        "extend_edges": 1,
+        "enc": {
+          "dim": 1280,
+          "depth": 32,
+          "heads": 16,
+          "loudest_channel": 0
+        },
+        "sep": {
+          "stems": 1,
+          "dim": 512,
+          "heads": 8,
+          "bands": 256,
+          "spectral_dim": 192,
+          "spectral_heads": 8,
+          "feature_layers": 33,
+          "refinement_passes": 3,
+          "strides": "1,1,1,1,1,1,1,1",
+          "conv_kernel": 0,
+          "value_gain": 0,
+          "band_bias": 0
+        }
+      }
+    }
+  ]
+}

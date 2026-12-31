@@ -477,7 +477,8 @@ int main(int argc, char** argv) {
             ImGuiContext* g = ImGui::GetCurrentContext();
             static const char* kFixedTokens[] = {
                 "##StemRoot", "##StemWorkspaceBody", "##TopToolbar", "##LiveProgressBar", "##StatusBar",
-                "##WelcomeHero", "##BeatControls", "##BeatCanvasWrap",
+                "##WelcomeHero", "##SettingsPagePanel", "##SettingsSidebar",
+                "##BeatControls", "##BeatCanvasWrap",
                 "##StudioTools", "##StemTracksArea",
             };
             for (int wi = 0; wi < g->Windows.Size; ++wi) {
@@ -967,107 +968,160 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 9. Test First-Run Model Setup: colocated download_models.py, missing-Python error, & automatic bootstrap
+        // 9. Test First-Run Setup & AI Model Manager: colocated models_catalog.json, prerequisites, install & delete
         {
-            // 9a. Verify download_models.py is copied right next to the compiled binary (in build/)
-            const auto colocated_script = stem::current_executable_dir() / "download_models.py";
-            require(std::filesystem::is_regular_file(colocated_script),
-                    "download_models.py must be copied next to the final binary");
-            require(stem::find_model_downloader_script() == std::filesystem::weakly_canonical(colocated_script),
-                    "find_model_downloader_script() prefers download_models.py right next to the binary");
+            // 9a. Verify models_catalog.json is copied right next to the compiled binary (no external .py required!)
+            const auto colocated_catalog = stem::current_executable_dir() / "models_catalog.json";
+            require(std::filesystem::is_regular_file(colocated_catalog),
+                    "models_catalog.json must be copied next to the final binary");
+            require(stem::find_models_catalog_file({}, {}) == std::filesystem::weakly_canonical(colocated_catalog),
+                    "find_models_catalog_file() prefers models_catalog.json right next to the binary");
 
-            // 9b. Missing models + Python NOT available -> reports clear error to user (no crash, no hang, zero UI overflow!)
+            // 9b. Missing models + Python NOT available -> Setup screen auto-opens with clear Python prerequisite error (0 overflow!)
             const auto empty_models_dir = tmp_dir / "empty_models_first_run";
             std::filesystem::create_directories(empty_models_dir);
             {
                 stem::AudioEngine no_py_eng(44100);
                 stem::WorkstationUI no_py_ui(no_py_eng, empty_models_dir, 0, false);
                 const bool ready = no_py_ui.check_and_bootstrap_models_on_startup(
-                    "/nonexistent/python3", colocated_script, /*allow_system_python=*/false);
-                require(!ready, "First-run check returns false when models are missing");
-                require(!no_py_ui.is_busy(), "Must not launch downloader when Python is unavailable");
+                    "/nonexistent/python3", colocated_catalog, /*allow_system_python=*/false);
+                require(!ready, "First-run check returns false when required models are missing");
+                require(no_py_ui.is_setup_screen_open(), "First-run Setup screen opens automatically when models are missing");
+                require(!no_py_ui.is_busy(), "Must not start download when Python is unavailable");
                 require(!no_py_ui.model_setup_status().python.available, "Python correctly reported unavailable");
                 require(no_py_ui.model_setup_error().find("Python") != std::string::npos,
                         "Missing-Python error message clearly tells the user Python is unavailable");
 
-                for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
-                    io.DisplaySize = sz;
-                    for (int f = 0; f < 3; ++f) {
-                        io.DeltaTime = 1.0f / 60.0f;
-                        ImGui::NewFrame();
-                        no_py_ui.render_frame();
-                        ImGui::Render();
+                for (auto theme_id : {stem::DawThemeId::MidnightStudio, stem::DawThemeId::NordicFrost}) {
+                    no_py_ui.set_theme(theme_id, false);
+                    for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+                        io.DisplaySize = sz;
+                        for (int f = 0; f < 3; ++f) {
+                            io.DeltaTime = 1.0f / 60.0f;
+                            ImGui::NewFrame();
+                            no_py_ui.render_frame();
+                            ImGui::Render();
+                        }
+                        require(ImGui::GetDrawData()->TotalVtxCount > 200, "Setup screen renders cleanly with missing Python");
+                        assert_fixed_panels_clean("FirstRunSetupMissingPython");
                     }
-                    require(ImGui::GetDrawData()->TotalVtxCount > 150, "Missing-Python error UI renders cleanly");
-                    assert_fixed_panels_clean("FirstRunMissingPythonError");
                 }
+                no_py_ui.set_theme(stem::DawThemeId::MidnightStudio, false);
             }
 
-            // 9c. Missing models + Python available -> tells user and runs download_models.py automatically!
-            const auto mock_script = tmp_dir / "mock_download_models.py";
+            // 9c. Missing models + Python available + local file:// catalog -> Setup screen -> Install Required -> Delete!
+            const auto py = stem::detect_python_for_models();
+            require(py.ready(), "System Python 3.8+ detected for Setup UI installation test");
+
+            const auto mock_ckpt_dir = tmp_dir / "setup_ui_mock_ckpts";
+            std::filesystem::create_directories(mock_ckpt_dir);
+            const auto gen_mock_py = tmp_dir / "gen_setup_ui_mock.py";
             {
-                std::ofstream ofs(mock_script);
-                ofs << "#!/usr/bin/env python3\n"
-                    << "import argparse, json, time\n"
+                std::ofstream ofs(gen_mock_py);
+                ofs << "import collections, fractions, io, pickle, struct, sys, types, zipfile\n"
                     << "from pathlib import Path\n"
-                    << "p = argparse.ArgumentParser()\n"
-                    << "p.add_argument('--output', type=Path, required=True)\n"
-                    << "p.add_argument('--clean-cache', action='store_true')\n"
-                    << "args = p.parse_args()\n"
-                    << "args.output.mkdir(parents=True, exist_ok=True)\n"
-                    << "print('[1/2] CPJKU BeatThis! (final0)', flush=True)\n"
-                    << "time.sleep(0.05)\n"
-                    << "print('  ...  50% (38.0 MiB / 77.3 MiB)', flush=True)\n"
-                    << "print('  [gguf]   Converting beat_this -> beat-this-final0-f16.gguf', flush=True)\n"
-                    << "print('  [done]   Wrote beat-this-final0-f16.gguf', flush=True)\n"
-                    << "print('[2/2] Meta HTDemucs 6-Stem', flush=True)\n"
-                    << "time.sleep(0.05)\n"
-                    << "print('  ... 100% (52.4 MiB / 52.4 MiB)', flush=True)\n"
-                    << "print('  [done]   Wrote htdemucs-6s-f16.gguf', flush=True)\n"
-                    << "(args.output / 'manifest.json').write_text(json.dumps({'schema_version': 2, 'files': {}}))\n";
+                    << "out = Path(sys.argv[1])\n"
+                    << "tm = types.ModuleType('torch'); tu = types.ModuleType('torch._utils')\n"
+                    << "class FloatStorage: pass\n"
+                    << "FloatStorage.__module__ = 'torch'\n"
+                    << "def _rebuild_tensor_v2(st, o, s, sr, rg, h): return (st, o, s, sr)\n"
+                    << "_rebuild_tensor_v2.__module__ = 'torch._utils'\n"
+                    << "tm.FloatStorage = FloatStorage; tu._rebuild_tensor_v2 = _rebuild_tensor_v2\n"
+                    << "sys.modules['torch'] = tm; sys.modules['torch._utils'] = tu\n"
+                    << "class S:\n"
+                    << "  def __init__(self, k, v): self.k=k; self.v=v\n"
+                    << "class T:\n"
+                    << "  def __init__(self, st, sh):\n"
+                    << "    self.st=st; self.sh=tuple(sh); s=[]; a=1\n"
+                    << "    for d in reversed(sh): s.append(a); a*=d\n"
+                    << "    self.sr=tuple(reversed(s))\n"
+                    << "  def __reduce_ex__(self, p): return (_rebuild_tensor_v2, (self.st, 0, self.sh, self.sr, False, collections.OrderedDict()))\n"
+                    << "def save(p, obj, sts):\n"
+                    << "  b = io.BytesIO()\n"
+                    << "  class P(pickle.Pickler):\n"
+                    << "    def persistent_id(self, o): return ('storage', FloatStorage, o.k, 'cpu', len(o.v)) if isinstance(o, S) else None\n"
+                    << "  P(b, protocol=2).dump(obj)\n"
+                    << "  with zipfile.ZipFile(p, 'w') as z:\n"
+                    << "    z.writestr('a/data.pkl', b.getvalue())\n"
+                    << "    for st in sts: z.writestr(f'a/data/{st.k}', struct.pack(f'<{len(st.v)}f', *st.v))\n"
+                    << "s0 = S('0', [0.1]*256); save(out/'bt.ckpt', {'hyper_parameters':{'transformer_dim':32,'n_heads':4}, 'model':{'w': T(s0, [8,32])}}, [s0])\n"
+                    << "s1 = S('0', [0.2]*256); save(out/'ht.th', {'kwargs':{'samplerate':44100,'nfft':256,'segment':fractions.Fraction(39,5),'depth':2,'channels':8,'t_layers':1,'t_heads':4,'sources':['drums','bass','other','vocals','guitar','piano']}, 'state':{'w': T(s1, [8,32])}}, [s1])\n";
             }
+            const std::string mk_cmd = "\"" + py.executable_path.string() + "\" \"" + gen_mock_py.string() + "\" \"" + mock_ckpt_dir.string() + "\"";
+            require(std::system(mk_cmd.c_str()) == 0, "Created synthetic checkpoints for Setup UI test");
+
+            auto file_url = [](const std::filesystem::path& p) {
+                std::string s = p.generic_string();
+                if (!s.empty() && s[0] != '/') s = "/" + s;
+                return "file://" + s;
+            };
+            const auto test_cat = tmp_dir / "setup_ui_catalog.json";
+            {
+                std::ofstream ofs(test_cat);
+                ofs << "{\n"
+                    << "  \"schema_version\": 1,\n"
+                    << "  \"models\": [\n"
+                    << "    {\"id\":\"beat_this\",\"manifest_role\":\"beat_tracker\",\"name\":\"CPJKU BeatThis!\",\"description\":\"Beat tracker\",\"license\":\"MIT\",\"converter\":\"beat_this\",\"required\":true,\"default_quant\":\"f16\",\"supported_quants\":[\"f16\"],\"gguf_template\":\"beat-this-final0-{quant}.gguf\",\"approx_download_mib\":77,\"approx_gguf_mib\":{\"f16\":39},\"files\":[{\"role\":\"checkpoint\",\"filename\":\"bt.ckpt\",\"url\":\"" << file_url(mock_ckpt_dir / "bt.ckpt") << "\"}]},\n"
+                    << "    {\"id\":\"htdemucs\",\"manifest_role\":\"fast_separator\",\"name\":\"Meta HTDemucs 6-Stem\",\"description\":\"6-stem separator\",\"license\":\"MIT\",\"converter\":\"htdemucs\",\"required\":true,\"default_quant\":\"f16\",\"supported_quants\":[\"f16\"],\"gguf_template\":\"htdemucs-6s-{quant}.gguf\",\"approx_download_mib\":52,\"approx_gguf_mib\":{\"f16\":59},\"files\":[{\"role\":\"checkpoint\",\"filename\":\"ht.th\",\"url\":\"" << file_url(mock_ckpt_dir / "ht.th") << "\"}]}\n"
+                    << "  ]\n"
+                    << "}\n";
+            }
+
             {
                 const auto boot_models_dir = tmp_dir / "bootstrapped_models";
                 stem::AudioEngine boot_eng(44100);
                 stem::WorkstationUI boot_ui(boot_eng, boot_models_dir, 0, false);
 
+                const bool ready = boot_ui.check_and_bootstrap_models_on_startup({}, test_cat, true);
+                require(!ready, "First-run check opens Setup screen when target models dir is empty");
+                require(boot_ui.is_setup_screen_open(), "Setup screen stays open when required models are missing");
+                require(boot_ui.model_setup_status().python.ready(), "Detects stock Python 3 runtime cleanly");
+
                 io.DisplaySize = ImVec2(1280.0f, 720.0f);
-                io.DeltaTime   = 1.0f / 60.0f;
-                ImGui::NewFrame();
-                boot_ui.render_frame();
-                ImGui::Render();
+                for (int f = 0; f < 3; ++f) {
+                    io.DeltaTime = 1.0f / 60.0f;
+                    ImGui::NewFrame();
+                    boot_ui.render_frame();
+                    ImGui::Render();
+                }
+                assert_fixed_panels_clean("FirstRunSetupIdle");
 
-                const bool ready = boot_ui.check_and_bootstrap_models_on_startup({}, mock_script, true);
-                require(!ready, "Starts downloading when target models dir is empty");
-                require(boot_ui.model_setup_status().python.ready(), "Detects Python + NumPy runtime cleanly");
-                require(boot_ui.is_busy(), "Automatically starts download_models.py on first run");
+                // Trigger 1-click Install Required Models in background
+                boot_ui.start_install_models_async();
+                require(boot_ui.is_busy(), "Starts background download + C++ GGUF conversion");
 
-                bool saw_downloading_frame = false;
-                int  dl_frames             = 0;
                 while (boot_ui.is_busy()) {
                     io.DeltaTime = 1.0f / 60.0f;
                     ImGui::NewFrame();
                     boot_ui.render_frame();
                     ImGui::Render();
-                    if (boot_ui.is_busy()) {
-                        saw_downloading_frame = true;
-                        if (++dl_frames >= 2) assert_fixed_panels_clean("FirstRunDownloadingModels");
-                    }
+                    assert_fixed_panels_clean("FirstRunSetupDownloading");
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 boot_ui.wait_for_worker();
-                for (int f = 0; f < 2; ++f) {
+                for (int f = 0; f < 3; ++f) {
                     io.DeltaTime = 1.0f / 60.0f;
                     ImGui::NewFrame();
                     boot_ui.render_frame();
                     ImGui::Render();
                 }
-                assert_fixed_panels_clean("PostFirstRunDownloadReady");
-                require(saw_downloading_frame, "Rendered live First-Run Model Setup download UI");
-                require(boot_ui.model_setup_status().models_ready, "Marks models_ready once script creates manifest.json");
+                assert_fixed_panels_clean("PostFirstRunInstallReady");
+                require(boot_ui.model_setup_status().models_ready, "Marks models_ready once required models are installed");
                 require(std::filesystem::is_regular_file(boot_models_dir / "manifest.json"),
-                        "Auto-bootstrap script created manifest.json in target models directory");
-                require(boot_ui.model_setup_error().empty(), "No error after successful auto-bootstrap");
+                        "Native model manager wrote manifest.json");
+                require(std::filesystem::is_regular_file(boot_models_dir / "beat-this-final0-f16.gguf"),
+                        "Native C++ converter wrote beat-this-final0-f16.gguf");
+                require(std::filesystem::is_regular_file(boot_models_dir / "htdemucs-6s-f16.gguf"),
+                        "Native C++ converter wrote htdemucs-6s-f16.gguf");
+                require(boot_ui.model_setup_error().empty(), "No error after successful installation");
+
+                // Close Setup screen now that required models are installed, then re-open and delete one model
+                boot_ui.close_setup_screen();
+                require(!boot_ui.is_setup_screen_open(), "Setup screen closes cleanly once required models are ready");
+                boot_ui.open_setup_screen();
+                require(boot_ui.delete_installed_model("htdemucs"), "Deleting installed model from Setup UI succeeds");
+                require(!boot_ui.model_setup_status().models_ready && boot_ui.is_setup_screen_open(),
+                        "Deleting a required model updates models_ready=false and keeps Setup open");
             }
         }
 
@@ -1211,6 +1265,16 @@ int main(int argc, char** argv) {
             io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
             stem::AudioEngine th_eng(44100);
             stem::WorkstationUI th_ui(th_eng, models_dir, 0, true);
+            require(th_ui.current_song_title().empty() &&
+                        th_ui.window_title() == "Stem — Vulkan Audio Stem Splitter, Tempo Warp & Chord Studio",
+                    "Empty landing uses default Stem window title");
+            th_ui.set_project(loaded_bin, bin_path);
+            require(!th_ui.current_song_title().empty() &&
+                        th_ui.window_title() == th_ui.current_song_title() + " — Stem",
+                    "Loaded song displays '<Song Title> — Stem' in window title");
+            th_ui.project().session.source_path = "/tmp/Dáda Patrasová - Rudla Šmudla.mp3";
+            require(th_ui.window_title() == "Dáda Patrasová - Rudla Šmudla — Stem",
+                    "Window title updates cleanly with UTF-8 song title");
             th_ui.set_project(loaded_bin, bin_path);
             th_ui.set_theme(stem::DawThemeId::MidnightStudio, true);
             io.DisplaySize = ImVec2(1600.0f, 960.0f);
@@ -1222,12 +1286,13 @@ int main(int argc, char** argv) {
                 ImGui::Render();
             };
 
-            auto find_theme_popup = [&]() -> ImGuiWindow* {
+            auto find_settings_pane = [&]() -> ImGuiWindow* {
                 ImGuiContext* g = ImGui::GetCurrentContext();
                 for (int i = g->Windows.Size - 1; i >= 0; --i) {
                     ImGuiWindow* w = g->Windows[i];
-                    if (w && w->WasActive && (w->Flags & ImGuiWindowFlags_Popup) != 0 &&
-                        std::string(w->Name).rfind("##Popup_", 0) == 0 && w->Size.x > 380.0f) {
+                    if (!w || (!w->Active && !w->WasActive)) continue;
+                    const std::string wn(w->Name);
+                    if (wn.find("##SettingsContentPane") != std::string::npos) {
                         return w;
                     }
                 }
@@ -1238,67 +1303,109 @@ int main(int argc, char** argv) {
             io.AddMousePosEvent(100.0f, 400.0f);
             pump_frame();
 
-            // 12a. Open theme picker -> hover a Light theme row (column 2, row 0) -> immediately previews!
-            th_ui.open_theme_picker();
-            pump_frame();
-            pump_frame();
-            ImGuiWindow* pop = find_theme_popup();
-            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker popup opened");
+            // 12a. Sweep all 4 consolidated Settings tabs (Models, Appearance, Separation, Studio) at 1280x720 & 1600x960
+            for (auto tab : {stem::SettingsTab::Models, stem::SettingsTab::Appearance,
+                             stem::SettingsTab::Separation, stem::SettingsTab::Studio}) {
+                th_ui.open_settings(tab);
+                require(th_ui.is_settings_open() && th_ui.active_settings_tab() == tab,
+                        "Consolidated Settings opens directly to requested tab");
+                for (ImVec2 sz : {ImVec2(1280.0f, 720.0f), ImVec2(1600.0f, 960.0f)}) {
+                    io.DisplaySize = sz;
+                    pump_frame();
+                    pump_frame();
+                    assert_fixed_panels_clean("ConsolidatedSettingsTabs");
+                }
+            }
 
-            // Point inside Light column (right half of popup), row 0 (Paper Studio)
-            const ImVec2 light_row0_pt(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            // 12b. Settings -> Appearance: hover a Light theme row (right column, row 0) -> immediately previews!
+            io.DisplaySize = ImVec2(1600.0f, 960.0f);
+            th_ui.open_theme_picker();
+            require(th_ui.is_theme_picker_open() && th_ui.active_settings_tab() == stem::SettingsTab::Appearance,
+                    "open_theme_picker routes directly to Settings -> Appearance");
+            pump_frame();
+            pump_frame();
+            ImGuiWindow* pane = find_settings_pane();
+            require(pane != nullptr, "Settings Appearance content pane rendered");
+
+            // Point inside Light column (right half of content pane), row 0
+            const ImVec2 light_row0_pt(pane->Pos.x + pane->Size.x * 0.72f, pane->Pos.y + 100.0f);
             io.AddMousePosEvent(light_row0_pt.x, light_row0_pt.y);
             pump_frame();
             pump_frame();
             const stem::DawThemeId previewed_light = stem::current_daw_theme().id;
             require(previewed_light != stem::DawThemeId::MidnightStudio &&
                         stem::current_daw_theme().is_light,
-                    "Hovering a Light theme row immediately applies the hovered theme");
+                    "Hovering a Light theme row in Settings -> Appearance immediately previews it");
             require(stem::load_ui_theme_preference() == stem::DawThemeId::MidnightStudio,
                     "Hover preview must NOT overwrite persisted theme preference on disk");
 
-            // 12b. Leave via Escape -> cancels preview and restores MidnightStudio!
+            // 12c. Press Escape while mouse STAYS hovering the Light theme card -> cancels preview & stays cancelled
+            //      (no flicker-back on subsequent frames!), and 2nd Escape closes Settings!
             io.AddKeyEvent(ImGuiKey_Escape, true);
             pump_frame();
             io.AddKeyEvent(ImGuiKey_Escape, false);
             pump_frame();
-            require(!th_ui.is_theme_picker_open(), "Escape closes theme picker popup");
+            pump_frame();
             require(stem::current_daw_theme().id == stem::DawThemeId::MidnightStudio,
-                    "Escaping theme picker cancels preview and restores previous theme");
+                    "Escaping theme preview while still hovering card cancels preview without flickering back");
+            require(th_ui.is_settings_open(), "First Escape cancels theme preview while keeping Settings open");
+            io.AddKeyEvent(ImGuiKey_Escape, true);
+            pump_frame();
+            io.AddKeyEvent(ImGuiKey_Escape, false);
+            pump_frame();
+            require(!th_ui.is_settings_open(), "Second Escape closes Settings cleanly once preview is cleared");
 
-            // 12c. Open again -> hover Light row -> click OUTSIDE popup -> cancels and restores MidnightStudio!
-            io.AddMousePosEvent(100.0f, 400.0f);
+            // 12c2. Verify shortcuts (Space / Delete) never leak through to an underlying session while Settings is open,
+            //       and verify MP3 320 export_format + metronome_count_in_bars survive last-state persistence!
+            {
+                const auto persist_dir = tmp_dir / "settings_persist_check";
+                std::filesystem::create_directories(persist_dir);
+                th_ui.enable_state_persistence(persist_dir);
+                th_ui.set_project(proj);
+                th_ui.set_export_format(stem::ExportFormat::Mp3_320);
+                th_ui.project().session.master.count_in_bars = 2;
+                th_ui.save_last_state(nullptr, true);
+
+                th_ui.open_settings(stem::SettingsTab::Studio);
+                pump_frame();
+                require(!engine.is_playing(), "Audio starts paused before Space-leak test");
+                io.AddKeyEvent(ImGuiKey_Space, true);
+                pump_frame();
+                io.AddKeyEvent(ImGuiKey_Space, false);
+                pump_frame();
+                require(!engine.is_playing(), "Pressing Space while Settings is open must NOT toggle playback behind Settings");
+                th_ui.close_settings();
+
+                stem::AudioEngine eng2(44100);
+                stem::WorkstationUI th_ui2(eng2, models_dir, 0, false);
+                th_ui2.enable_state_persistence(persist_dir);
+                require(th_ui2.restore_last_state(true), "Restored last_state for export_format & count_in_bars check");
+                require(th_ui2.export_format() == stem::ExportFormat::Mp3_320,
+                        "MP3 320 export_format persists across last_state save/reload (clamp 0..6)");
+                require(th_ui2.project().session.master.count_in_bars == 2,
+                        "Metronome count_in_bars persists across last_state save/reload");
+            }
+
+            // 12d. Re-open Settings -> Appearance -> hover Light row -> switch tab to Separation -> cancels preview!
+            th_ui.open_settings(stem::SettingsTab::Appearance);
             pump_frame();
-            th_ui.open_theme_picker();
-            pump_frame();
-            pump_frame();
-            pop = find_theme_popup();
-            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker reopened");
-            io.AddMousePosEvent(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            pane = find_settings_pane();
+            require(pane != nullptr, "Settings Appearance pane reopened");
+            io.AddMousePosEvent(pane->Pos.x + pane->Size.x * 0.72f, pane->Pos.y + 100.0f);
             pump_frame();
             pump_frame();
             require(stem::current_daw_theme().id == previewed_light, "Re-hovering Light row applies preview again");
-
-            // Click outside popup (left side of screen)
-            io.AddMousePosEvent(40.0f, 400.0f);
+            th_ui.set_settings_tab(stem::SettingsTab::Separation);
             pump_frame();
-            io.AddMouseButtonEvent(0, true);
-            pump_frame();
-            io.AddMouseButtonEvent(0, false);
-            pump_frame();
-            require(!th_ui.is_theme_picker_open(), "Clicking outside closes theme picker popup");
             require(stem::current_daw_theme().id == stem::DawThemeId::MidnightStudio,
-                    "Clicking outside theme picker cancels preview and restores previous theme");
+                    "Switching Settings tab cancels unconfirmed theme preview");
 
-            // 12c2. Open again -> hover Light row -> OS window focus lost -> cancels & restores MidnightStudio!
+            // 12e. Back to Appearance -> hover Light row -> OS window focus lost -> cancels & restores MidnightStudio!
             io.AddMousePosEvent(100.0f, 400.0f);
+            th_ui.set_settings_tab(stem::SettingsTab::Appearance);
             pump_frame();
-            th_ui.open_theme_picker();
-            pump_frame();
-            pump_frame();
-            pop = find_theme_popup();
-            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker reopened for focus-loss cancel");
-            io.AddMousePosEvent(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            pane = find_settings_pane();
+            io.AddMousePosEvent(pane->Pos.x + pane->Size.x * 0.72f, pane->Pos.y + 100.0f);
             pump_frame();
             pump_frame();
             require(stem::current_daw_theme().id == previewed_light, "Re-hovering Light row applies preview before focus loss");
@@ -1306,17 +1413,11 @@ int main(int argc, char** argv) {
             pump_frame();
             io.AddFocusEvent(true);
             pump_frame();
-            require(!th_ui.is_theme_picker_open(), "Window focus loss closes theme picker popup");
             require(stem::current_daw_theme().id == stem::DawThemeId::MidnightStudio,
                     "Window focus loss cancels theme preview and restores previous theme");
 
-            // 12d. Open again -> hover Light row -> CLICK row -> confirms & persists selection!
-            th_ui.open_theme_picker();
-            pump_frame();
-            pump_frame();
-            pop = find_theme_popup();
-            require(pop != nullptr && th_ui.is_theme_picker_open(), "Theme picker reopened for click confirm");
-            const ImVec2 confirm_pt(pop->Pos.x + pop->Size.x * 0.72f, pop->Pos.y + 70.0f);
+            // 12f. Hover Light row -> CLICK row -> confirms & persists selection!
+            const ImVec2 confirm_pt(pane->Pos.x + pane->Size.x * 0.72f, pane->Pos.y + 100.0f);
             io.AddMousePosEvent(confirm_pt.x, confirm_pt.y);
             pump_frame();
             io.AddMouseButtonEvent(0, true);
@@ -1324,11 +1425,14 @@ int main(int argc, char** argv) {
             io.AddMouseButtonEvent(0, false);
             pump_frame();
             pump_frame();
-            require(!th_ui.is_theme_picker_open(), "Clicking theme row closes theme picker popup");
             require(stem::current_daw_theme().id == previewed_light,
-                    "Clicking theme row confirms and keeps selected theme");
+                    "Clicking theme row in Settings -> Appearance confirms and keeps selected theme");
             require(stem::load_ui_theme_preference() == previewed_light,
                     "Clicking theme row persists confirmed theme to disk");
+            th_ui.close_settings();
+            pump_frame();
+            require(!th_ui.is_settings_open() && stem::current_daw_theme().id == previewed_light,
+                    "Confirmed theme remains active after closing Settings");
 
             io.ConfigFlags = saved_cfg_flags;
 #ifndef _WIN32

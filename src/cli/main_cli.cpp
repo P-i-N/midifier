@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
@@ -171,17 +170,19 @@ int main(int argc, char** argv) {
                 std::cerr << "[stem-cli] ERROR: " << setup.error_message << "\n";
                 return 1;
             }
-            std::cout << "[stem-cli] Running " << setup.downloader_script_path.string()
-                      << " (" << setup.python.version_text << ") to download models into "
-                      << setup.target_models_dir.string() << "...\n" << std::flush;
-            cfg.models_dir = stem::run_model_downloader_script(
-                setup, nullptr,
+            std::cout << "[stem-cli] Installing required models using " << setup.python.version_text
+                      << " + native C++ GGUF converter into " << setup.target_models_dir.string() << "...\n"
+                      << std::flush;
+            cfg.models_dir = stem::install_catalog_models(
+                setup, {}, nullptr,
                 [](const stem::ModelDownloadProgress& p) {
                     if (!p.log_line.empty()) {
                         std::cout << "  " << p.log_line << "\n" << std::flush;
                     }
                 },
                 true);
+        } else if (cfg.models_dir.empty() && !setup.resolved_models_dir.empty()) {
+            cfg.models_dir = setup.resolved_models_dir;
         }
         stem::StemPipeline pipeline(cfg);
         std::cout << "[stem-cli] Compute device: " << pipeline.engine().device_name() << "\n";

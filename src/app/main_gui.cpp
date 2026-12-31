@@ -10,7 +10,10 @@
 #include <SDL3/SDL_dialog.h>
 #include <SDL3/SDL_vulkan.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -19,6 +22,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -714,6 +718,16 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
 
         render_to_png(opt.capture_screenshots_dir / "00_welcome_landing.png", 3);
 
+        ui.open_settings(stem::SettingsTab::Models);
+        render_to_png(opt.capture_screenshots_dir / "09_settings_models.png", 3);
+        ui.set_settings_tab(stem::SettingsTab::Appearance);
+        render_to_png(opt.capture_screenshots_dir / "10_settings_appearance.png", 3);
+        ui.set_settings_tab(stem::SettingsTab::Separation);
+        render_to_png(opt.capture_screenshots_dir / "11_settings_separation.png", 3);
+        ui.set_settings_tab(stem::SettingsTab::Studio);
+        render_to_png(opt.capture_screenshots_dir / "12_settings_studio.png", 3);
+        ui.close_settings();
+
         if (!opt.open_path.empty()) {
             if (opt.open_path.extension() == ".stem" || opt.open_path.extension() == ".json") {
                 ui.load_project_file(opt.open_path);
@@ -1075,6 +1089,7 @@ int main(int argc, char** argv) {
         };
 
         bool done = false;
+        std::string last_window_title = "Stem — Vulkan Audio Stem Splitter, Tempo Warp & Chord Studio";
         auto last_input_tp  = std::chrono::steady_clock::now();
         auto last_render_tp = last_input_tp;
         while (!done && !workstation.should_quit() && !g_SignalQuitRequested.load(std::memory_order_acquire)) {
@@ -1147,6 +1162,12 @@ int main(int argc, char** argv) {
             ImGui::NewFrame();
 
             workstation.render_frame();
+
+            const std::string desired_title = workstation.window_title();
+            if (desired_title != last_window_title) {
+                SDL_SetWindowTitle(window, desired_title.c_str());
+                last_window_title = desired_title;
+            }
 
             ImGui::Render();
             ImDrawData* draw_data      = ImGui::GetDrawData();

@@ -4,6 +4,8 @@
 #include "core/dsp.hpp"
 #include "core/harmony.hpp"
 #include "core/htdemucs.hpp"
+#include "core/model_converter.hpp"
+#include "core/model_setup.hpp"
 #include "core/models.hpp"
 #include "core/roformer.hpp"
 #include "core/sections.hpp"
@@ -1711,6 +1713,431 @@ int main(int argc, char** argv) {
                           << "s | Dry=" << stem::compute_rms_db(dry) << "dB Rev=" << stem::compute_rms_db(rev)
                           << "dB max_res_err=" << std::scientific << max_res_err << std::fixed << "\n";
             }
+        }
+
+        // =====================================================================
+        // Native C++ GGUF v3 Writer/Quantizer + Zero-NumPy Python Unpacker + Model Catalog Manager
+        // =====================================================================
+        {
+            const auto conv_tmp = std::filesystem::temp_directory_path() / "stem_cpp_gguf_converter_test";
+            std::error_code ec;
+            std::filesystem::remove_all(conv_tmp, ec);
+            std::filesystem::create_directories(conv_tmp, ec);
+
+            // (a) GgufFileWriter multi-threaded F32 / F16 / Q8_0 / Q4_0 round-trip parity via GgufWeightStore
+            {
+                std::vector<float> ref_mat(64 * 96);
+                for (size_t i = 0; i < ref_mat.size(); ++i) {
+                    ref_mat[i] = static_cast<float>(std::sin(static_cast<double>(i) * 0.13) * 1.4 +
+                                                    std::cos(static_cast<double>(i) * 0.037) * 0.6);
+                }
+                std::vector<float> ref_vec(48);
+                for (size_t i = 0; i < ref_vec.size(); ++i) ref_vec[i] = static_cast<float>(i) * 0.05f - 1.2f;
+
+                const auto gguf_p = conv_tmp / "quant_roundtrip.gguf";
+                stem::GgufFileWriter w("stem.test_arch");
+                w.add_string("general.name", "quant-roundtrip");
+                w.add_uint32("test.u32", 42u);
+                w.add_float32("test.f32", 0.25f);
+                w.add_string_array("test.arr", {"drums", "bass", "vocals"});
+                w.add_tensor_f32("t.vec_f32", {48}, ref_vec.data(), GGML_TYPE_F32);
+                w.add_tensor_f32("t.mat_f16", {64, 96}, ref_mat.data(), GGML_TYPE_F16);
+                w.add_tensor_f32("t.mat_q8", {64, 96}, ref_mat.data(), GGML_TYPE_Q8_0);
+                w.add_tensor_f32("t.mat_q4", {64, 96}, ref_mat.data(), GGML_TYPE_Q4_0);
+                w.write_file(gguf_p);
+
+                require_cond(stem::inspect_gguf_quant_label(gguf_p) == "q4_0",
+                             "inspect_gguf_quant_label detects dominant Q4_0 header without loading payload");
+                const std::string sha = stem::sha256_file_hex(gguf_p);
+                require_cond(sha.size() == 64, "Pure C++ SHA-256 outputs 64-char lowercase hex digest");
+
+                stem::GgufWeightStore ws;
+                ws.load(gguf_p, nullptr);
+                require_cond(ws.get_str("general.architecture") == "stem.test_arch", "GGUF architecture string preserved");
+                require_cond(ws.get_u32("test.u32") == 42u, "GGUF uint32 preserved");
+                require_cond(std::abs(ws.get_f32("test.f32") - 0.25f) < 1e-6f, "GGUF float32 preserved");
+                require_cond(ws.tensor("t.mat_q8")->ne[0] == 96 && ws.tensor("t.mat_q8")->ne[1] == 64,
+                             "GGUF stores dims reversed relative to row-major [64, 96]");
+                require_cond(ws.tensor("t.mat_f16")->type == GGML_TYPE_F16, "F16 tensor type matches");
+                require_cond(ws.tensor("t.mat_q8")->type == GGML_TYPE_Q8_0, "Q8_0 tensor type matches");
+                require_cond(ws.tensor("t.mat_q4")->type == GGML_TYPE_Q4_0, "Q4_0 tensor type matches");
+
+                const auto s_f32 = compare_vectors(ws.read_tensor_f32("t.vec_f32"), ref_vec);
+                const auto s_f16 = compare_vectors(ws.read_tensor_f32("t.mat_f16"), ref_mat);
+                const auto s_q8  = compare_vectors(ws.read_tensor_f32("t.mat_q8"), ref_mat);
+                const auto s_q4  = compare_vectors(ws.read_tensor_f32("t.mat_q4"), ref_mat);
+                require_cond(s_f32.max_abs_err == 0.0, "F32 round-trip must be bit-exact");
+                require_cond(s_f16.cosine_sim > 0.999999 && s_f16.max_abs_err < 2e-3, "F16 round-trip parity");
+                require_cond(s_q8.cosine_sim > 0.9999 && s_q8.max_abs_err < 2e-2, "Q8_0 round-trip parity");
+                require_cond(s_q4.cosine_sim > 0.994 && s_q4.max_abs_err < 0.30, "Q4_0 round-trip parity");
+                std::cout << "  [GGUF-C++] Round-trip cos: F16=" << std::fixed << std::setprecision(6) << s_f16.cosine_sim
+                          << " Q8_0=" << s_q8.cosine_sim << " Q4_0=" << s_q4.cosine_sim << "\n";
+            }
+
+            // (b) Default embedded models_catalog.json verifies BeatThis! + HTDemucs are the ONLY required models
+            {
+                const auto cat = stem::parse_model_catalog_json(stem::default_models_catalog_json());
+                require_cond(cat.size() == 7, "Default catalog defines all 7 models");
+                int req_cnt = 0;
+                for (const auto& e : cat) {
+                    if (e.required) {
+                        ++req_cnt;
+                        require_cond(e.id == "beat_this" || e.id == "htdemucs",
+                                     "Only BeatThis! and HTDemucs 6-Stem are required on first run");
+                    }
+                }
+                require_cond(req_cnt == 2, "Exactly 2 models are required on first run");
+            }
+
+            // (c) End-to-End Zero-NumPy Python Unpack + Native C++ Converters + Local Catalog Install/Re-Quant/Delete
+            const auto py = stem::detect_python_for_models();
+            require_cond(py.ready(), "Stock Python 3.8+ (stdlib only) detected for model helper tests");
+
+            const auto ckpt_dir = conv_tmp / "synthetic_ckpts";
+            std::filesystem::create_directories(ckpt_dir, ec);
+            const auto gen_py = conv_tmp / "make_synth_ckpts.py";
+            {
+                std::ofstream ofs(gen_py);
+                ofs << R"PY(
+import collections, fractions, io, math, pickle, struct, sys, types, zipfile
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+out_dir.mkdir(parents=True, exist_ok=True)
+
+# Fake torch module hierarchy solely to emit genuine PyTorch ZIP/pickle reducers with zero PyTorch/NumPy!
+torch_mod = types.ModuleType("torch")
+torch_utils = types.ModuleType("torch._utils")
+class FloatStorage: pass
+FloatStorage.__module__ = "torch"
+class HalfStorage: pass
+HalfStorage.__module__ = "torch"
+def _rebuild_tensor_v2(st, off, shape, stride, rg, hooks):
+    return (st, off, shape, stride)
+_rebuild_tensor_v2.__module__ = "torch._utils"
+torch_mod.FloatStorage = FloatStorage
+torch_mod.HalfStorage = HalfStorage
+torch_utils._rebuild_tensor_v2 = _rebuild_tensor_v2
+sys.modules["torch"] = torch_mod
+sys.modules["torch._utils"] = torch_utils
+
+class _St:
+    def __init__(self, key, vals, half=False):
+        self.key = key
+        self.vals = vals
+        self.half = half
+
+class _FakeTensor:
+    def __init__(self, st, shape, stride=None, offset=0):
+        self.st = st
+        self.shape = tuple(shape)
+        if stride is None:
+            s = []
+            acc = 1
+            for d in reversed(self.shape):
+                s.append(acc)
+                acc *= max(1, d)
+            stride = tuple(reversed(s))
+        self.stride = tuple(stride)
+        self.offset = offset
+    def __reduce_ex__(self, proto):
+        return (_rebuild_tensor_v2, (self.st, self.offset, self.shape, self.stride, False, collections.OrderedDict()))
+
+def write_pt_zip(path, obj, storages):
+    buf = io.BytesIO()
+    class _P(pickle.Pickler):
+        def persistent_id(self, o):
+            if isinstance(o, _St):
+                cls = HalfStorage if o.half else FloatStorage
+                return ("storage", cls, o.key, "cpu", len(o.vals))
+            return None
+    _P(buf, protocol=2).dump(obj)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("archive/data.pkl", buf.getvalue())
+        for st in storages:
+            fmt = "<" + ("e" if st.half else "f") * len(st.vals)
+            zf.writestr(f"archive/data/{st.key}", struct.pack(fmt, *st.vals))
+
+def mk_tensor(storages, shape, seed=0.1, half=False):
+    n = 1
+    for d in shape:
+        n *= d
+    vals = [math.sin((i + 1) * 0.17 + seed) * 0.5 for i in range(n)]
+    st = _St(str(len(storages)), vals, half=half)
+    storages.append(st)
+    return _FakeTensor(st, shape)
+
+# 1. BeatThis! synthetic checkpoint (includes `model.` prefix + HalfStorage)
+st = []
+bt_obj = {
+    "hyper_parameters": {"transformer_dim": 64, "n_heads": 4},
+    "model": {
+        "model.encoder.weight": mk_tensor(st, [32, 64], 0.3, half=True),
+        "model.encoder.norm.weight": mk_tensor(st, [32], 0.5),
+    },
+}
+write_pt_zip(out_dir / "beat_this.ckpt", bt_obj, st)
+
+# 2. HTDemucs synthetic checkpoint (includes Fraction(39, 5), freq_emb, cross_attn, conv_tr)
+st = []
+d_model = 16
+ht_obj = {
+    "kwargs": {
+        "samplerate": 44100, "nfft": 256, "segment": fractions.Fraction(39, 5),
+        "depth": 2, "channels": 8, "t_layers": 1, "t_heads": 4,
+        "t_max_period": 10000.0, "sources": ["drums", "bass", "other", "vocals", "guitar", "piano"],
+        "freq_emb": 0.2, "emb_scale": 10.0,
+    },
+    "state": {
+        "freq_emb.embedding.weight": mk_tensor(st, [8, d_model], 0.2),
+        "crosstransformer.layers.0.cross_attn.in_proj_weight": mk_tensor(st, [3 * d_model, d_model], 0.4),
+        "crosstransformer.layers.0.cross_attn.in_proj_bias": mk_tensor(st, [3 * d_model], 0.6),
+        "decoder.0.conv_tr.weight": mk_tensor(st, [8, 4, 8, 1], 0.8),
+        "crosstransformer.layers.0.linear1.weight": mk_tensor(st, [32, d_model], 1.1),
+    },
+}
+write_pt_zip(out_dir / "htdemucs.th", ht_obj, st)
+
+# 3. DeFormer synthetic checkpoint
+st = []
+df_obj = {
+    "config": {"sample_rate": 44100, "segment_samples": 16384, "nfft": 1024, "hop_size": 256,
+               "dims": [4, 32, 64], "slot_width": 64},
+    "model_weights": {
+        "module.demix.0.proj.weight": mk_tensor(st, [64, 64], 0.9),
+        "module.demix.0.norm.weight": mk_tensor(st, [64], 1.2),
+    },
+}
+write_pt_zip(out_dir / "deformer.pt", df_obj, st)
+
+# 4. Stem Fission synthetic mini encoder + mini separator (tests Q8_0 + Q4_0!)
+st_enc = []
+D = 64
+enc_sd = {
+    "patch_embedding.weight": mk_tensor(st_enc, [D, 1, 4, 16], 0.1),
+    "patch_embedding.bias": mk_tensor(st_enc, [D], 0.2),
+    "patch_norm.weight": mk_tensor(st_enc, [D], 0.3),
+    "patch_norm.bias": mk_tensor(st_enc, [D], 0.4),
+    "blocks.0.attention_norm.weight": mk_tensor(st_enc, [D], 0.5),
+    "blocks.0.attention_norm.bias": mk_tensor(st_enc, [D], 0.6),
+    "blocks.0.qkv.weight": mk_tensor(st_enc, [3 * D, D], 0.7),
+    "blocks.0.qkv.bias": mk_tensor(st_enc, [3 * D], 0.8),
+    "blocks.0.attention_out.weight": mk_tensor(st_enc, [D, D], 0.9),
+    "blocks.0.attention_out.bias": mk_tensor(st_enc, [D], 1.0),
+    "blocks.0.feed_forward_norm.weight": mk_tensor(st_enc, [D], 1.1),
+    "blocks.0.feed_forward_norm.bias": mk_tensor(st_enc, [D], 1.2),
+    "blocks.0.feed_forward_in.weight": mk_tensor(st_enc, [2 * D, D], 1.3),
+    "blocks.0.feed_forward_in.bias": mk_tensor(st_enc, [2 * D], 1.4),
+    "blocks.0.feed_forward_out.weight": mk_tensor(st_enc, [D, 2 * D], 1.5),
+    "blocks.0.feed_forward_out.bias": mk_tensor(st_enc, [D], 1.6),
+    "norm.weight": mk_tensor(st_enc, [D], 1.7),
+    "norm.bias": mk_tensor(st_enc, [D], 1.8),
+}
+write_pt_zip(out_dir / "fission_enc.pt", {"model": enc_sd}, st_enc)
+
+st_sep = []
+SD = 64
+sep_sd = {}
+def add_sa(p, q_len, k_len):
+    sep_sd[f"{p}.queries"] = mk_tensor(st_sep, [2, q_len, 16], 0.2)
+    sep_sd[f"{p}.bias"] = mk_tensor(st_sep, [2, q_len, k_len], 0.3)
+    sep_sd[f"{p}.norm.weight"] = mk_tensor(st_sep, [32], 0.4)
+    sep_sd[f"{p}.key_value.weight"] = mk_tensor(st_sep, [64, 32], 0.5)
+    sep_sd[f"{p}.out.weight"] = mk_tensor(st_sep, [32, 32], 0.6)
+    sep_sd[f"{p}.feed_forward_norm.weight"] = mk_tensor(st_sep, [32], 0.7)
+    sep_sd[f"{p}.feed_forward_in.weight"] = mk_tensor(st_sep, [64, 32], 0.8)
+    sep_sd[f"{p}.feed_forward_in.bias"] = mk_tensor(st_sep, [64], 0.9)
+    sep_sd[f"{p}.feed_forward_out.weight"] = mk_tensor(st_sep, [32, 64], 1.0)
+    sep_sd[f"{p}.feed_forward_out.bias"] = mk_tensor(st_sep, [32], 1.1)
+
+sep_sd["encoder.conv_in.weight"] = mk_tensor(st_sep, [32, 4, 3, 3], 0.1)
+sep_sd["encoder.conv_in.bias"] = mk_tensor(st_sep, [32], 0.1)
+sep_sd["encoder.norm_in.weight"] = mk_tensor(st_sep, [32], 0.1)
+add_sa("encoder.attention", 8, 16)
+sep_sd["encoder.conv_out.weight"] = mk_tensor(st_sep, [SD, 32, 3, 3], 0.1)
+sep_sd["encoder.conv_out.bias"] = mk_tensor(st_sep, [SD], 0.1)
+sep_sd["encoder.norm_out.weight"] = mk_tensor(st_sep, [SD], 0.1)
+sep_sd["decoder.conv_in.weight"] = mk_tensor(st_sep, [32, SD, 3, 3], 0.1)
+sep_sd["decoder.conv_in.bias"] = mk_tensor(st_sep, [32], 0.1)
+add_sa("decoder.attention", 16, 8)
+sep_sd["decoder.conv_out.weight"] = mk_tensor(st_sep, [16, 32, 3, 3], 0.1)
+sep_sd["decoder.conv_out.bias"] = mk_tensor(st_sep, [16], 0.1)
+
+for a in range(3):
+    sep_sd[f"adapters.{a}.layer_weight"] = mk_tensor(st_sep, [2], 0.1)
+    sep_sd[f"adapters.{a}.layer_bias"] = mk_tensor(st_sep, [D], 0.1)
+    sep_sd[f"adapters.{a}.proj_in.weight"] = mk_tensor(st_sep, [SD, D], 0.2)
+    sep_sd[f"adapters.{a}.proj_in.bias"] = mk_tensor(st_sep, [SD], 0.2)
+    sep_sd[f"adapters.{a}.proj_out.weight"] = mk_tensor(st_sep, [SD, SD], 0.3)
+    sep_sd[f"adapters.{a}.proj_out.bias"] = mk_tensor(st_sep, [SD], 0.3)
+    sep_sd[f"adapters.{a}.conv.weight"] = mk_tensor(st_sep, [SD, 1, 3], 0.4)
+    sep_sd[f"adapters.{a}.conv.bias"] = mk_tensor(st_sep, [SD], 0.4)
+
+for l in range(2):
+    for ax in ("time", "band"):
+        p = f"layers.{l}.{ax}"
+        sep_sd[f"{p}.attention.norm.weight"] = mk_tensor(st_sep, [SD], 0.1)
+        sep_sd[f"{p}.attention.qkv.weight"] = mk_tensor(st_sep, [3 * SD, SD], 0.2)
+        sep_sd[f"{p}.attention.gate.weight"] = mk_tensor(st_sep, [4, SD], 0.3)
+        sep_sd[f"{p}.attention.gate.bias"] = mk_tensor(st_sep, [4], 0.3)
+        sep_sd[f"{p}.attention.out.weight"] = mk_tensor(st_sep, [SD, SD], 0.4)
+        sep_sd[f"{p}.attention.value_gain"] = mk_tensor(st_sep, [4], 0.5)
+        if ax == "time":
+            sep_sd[f"{p}.conv.norm_in.weight"] = mk_tensor(st_sep, [SD], 0.1)
+            sep_sd[f"{p}.conv.proj_in.weight"] = mk_tensor(st_sep, [2 * SD, SD], 0.2)
+            sep_sd[f"{p}.conv.proj_in.bias"] = mk_tensor(st_sep, [2 * SD], 0.2)
+            sep_sd[f"{p}.conv.conv.weight"] = mk_tensor(st_sep, [SD, 1, 5], 0.3)
+            sep_sd[f"{p}.conv.conv.bias"] = mk_tensor(st_sep, [SD], 0.3)
+            sep_sd[f"{p}.conv.norm_out.weight"] = mk_tensor(st_sep, [SD], 0.4)
+            sep_sd[f"{p}.conv.proj_out.weight"] = mk_tensor(st_sep, [SD, SD], 0.5)
+            sep_sd[f"{p}.conv.proj_out.bias"] = mk_tensor(st_sep, [SD], 0.5)
+        sep_sd[f"{p}.feed_forward.0.weight"] = mk_tensor(st_sep, [SD], 0.1)
+        sep_sd[f"{p}.feed_forward.1.weight"] = mk_tensor(st_sep, [2 * SD, SD], 0.2)
+        sep_sd[f"{p}.feed_forward.1.bias"] = mk_tensor(st_sep, [2 * SD], 0.2)
+        sep_sd[f"{p}.feed_forward.3.weight"] = mk_tensor(st_sep, [SD, 2 * SD], 0.3)
+        sep_sd[f"{p}.feed_forward.3.bias"] = mk_tensor(st_sep, [SD], 0.3)
+        sep_sd[f"{p}.norm.weight"] = mk_tensor(st_sep, [SD], 0.4)
+
+sep_sd["downsample.0.conv.weight"] = mk_tensor(st_sep, [SD, 1, 5], 0.1)
+sep_sd["downsample.0.conv.bias"] = mk_tensor(st_sep, [SD], 0.1)
+sep_sd["downsample.0.proj.weight"] = mk_tensor(st_sep, [SD, SD], 0.2)
+sep_sd["downsample.0.proj.bias"] = mk_tensor(st_sep, [SD], 0.2)
+sep_sd["downsample.0.norm.weight"] = mk_tensor(st_sep, [SD], 0.3)
+sep_sd["upsample.0.proj.weight"] = mk_tensor(st_sep, [SD, SD], 0.4)
+sep_sd["upsample.0.proj.bias"] = mk_tensor(st_sep, [SD], 0.4)
+write_pt_zip(out_dir / "fission_sep.pt", {"model": sep_sd}, st_sep)
+)PY";
+            }
+
+            const std::string gen_cmd = "\"" + py.executable_path.string() + "\" \"" + gen_py.string() + "\" \"" + ckpt_dir.string() + "\"";
+            require_cond(std::system(gen_cmd.c_str()) == 0, "Generated synthetic PyTorch ZIP checkpoints via pure stdlib Python");
+
+            // Test DeFormer direct unpack + C++ conversion
+            {
+                const auto df_unpack = conv_tmp / "df_unpacked";
+                const auto df_gguf   = conv_tmp / "deformer-s-f16.gguf";
+                stem::unpack_pytorch_checkpoint_with_python(py, ckpt_dir / "deformer.pt", df_unpack);
+                stem::convert_deformer_unpacked(df_unpack, df_gguf, GGML_TYPE_F16);
+                stem::GgufWeightStore ws;
+                ws.load(df_gguf, nullptr);
+                require_cond(ws.get_str("general.architecture") == "stem.deformer", "DeFormer GGUF architecture matches");
+                require_cond(ws.has_tensor("dsp.ola_hann_window") && ws.has_tensor("rope.demix_time_cos") &&
+                                 ws.has_tensor("demix.0.proj.weight"),
+                             "DeFormer converter stripped module. prefix & generated DSP/FIS-RoPE tensors");
+                require_cond(ws.tensor("demix.0.proj.weight")->type == GGML_TYPE_F16 &&
+                                 ws.tensor("demix.0.norm.weight")->type == GGML_TYPE_F32,
+                             "DeFormer keeps norms in F32 and weights in F16");
+            }
+
+            // Build local file:// models_catalog.json and verify complete Install -> Switch Quant -> Delete lifecycle!
+            auto to_file_url = [](const std::filesystem::path& p) {
+                std::string s = p.generic_string();
+                if (!s.empty() && s[0] != '/') s = "/" + s;
+                return "file://" + s;
+            };
+            const auto cat_path = conv_tmp / "test_catalog.json";
+            {
+                nlohmann::json cj = {
+                    {"schema_version", 1},
+                    {"models", {
+                        {
+                            {"id", "beat_this"}, {"manifest_role", "beat_tracker"}, {"name", "BeatThis! Test"},
+                            {"license", "MIT"}, {"converter", "beat_this"}, {"required", true},
+                            {"default_quant", "f16"}, {"supported_quants", {"f16"}},
+                            {"gguf_template", "beat-this-final0-{quant}.gguf"},
+                            {"files", {{{"role", "checkpoint"}, {"filename", "beat_this.ckpt"}, {"url", to_file_url(ckpt_dir / "beat_this.ckpt")}}}}
+                        },
+                        {
+                            {"id", "htdemucs"}, {"manifest_role", "fast_separator"}, {"name", "HTDemucs Test"},
+                            {"license", "MIT"}, {"converter", "htdemucs"}, {"required", true},
+                            {"default_quant", "f16"}, {"supported_quants", {"f16"}},
+                            {"gguf_template", "htdemucs-6s-{quant}.gguf"},
+                            {"files", {{{"role", "checkpoint"}, {"filename", "htdemucs.th"}, {"url", to_file_url(ckpt_dir / "htdemucs.th")}}}}
+                        },
+                        {
+                            {"id", "fission_small"}, {"manifest_role", "fission_small"}, {"name", "Stem Fission Mini"},
+                            {"license", "MIT"}, {"converter", "stem_fission"}, {"required", false},
+                            {"default_quant", "q8_0"}, {"supported_quants", {"q8_0", "q4_0"}},
+                            {"gguf_template", "stem-fission-v1-small-{quant}.gguf"},
+                            {"files", {
+                                {{"role", "encoder"}, {"filename", "fission_enc.pt"}, {"url", to_file_url(ckpt_dir / "fission_enc.pt")}},
+                                {{"role", "separator"}, {"stems", "drums,bass,other,vocals"}, {"filename", "fission_sep.pt"}, {"url", to_file_url(ckpt_dir / "fission_sep.pt")}}
+                            }},
+                            {"fission", {
+                                {"variant", "v1-small"}, {"residual", ""}, {"extend_edges", 1},
+                                {"enc", {{"dim", 64}, {"depth", 1}, {"heads", 4}, {"loudest_channel", 0}}},
+                                {"sep", {{"stems", 4}, {"dim", 64}, {"heads", 4}, {"bands", 8}, {"spectral_dim", 32},
+                                         {"spectral_heads", 2}, {"feature_layers", 2}, {"refinement_passes", 0},
+                                         {"strides", "1,2"}, {"conv_kernel", 5}, {"value_gain", 1}, {"band_bias", 0}}}
+                            }}
+                        }
+                    }}
+                };
+                std::ofstream ofs(cat_path);
+                ofs << cj.dump(2);
+            }
+
+            const auto test_models_dir = conv_tmp / "installed_models";
+            auto st0 = stem::inspect_model_setup(test_models_dir, py.executable_path, cat_path, false);
+            require_cond(!st0.models_ready && st0.required_installed_count == 0 && st0.required_total_count == 2,
+                         "Empty models dir reports 0/2 required models installed");
+
+            // Install required models (empty requests -> installs ONLY BeatThis! + HTDemucs)
+            stem::install_catalog_models(st0, {}, nullptr, nullptr, true);
+            auto st1 = stem::inspect_model_setup(test_models_dir, py.executable_path, cat_path, false);
+            require_cond(st1.models_ready && st1.required_installed_count == 2 && st1.optional_installed_count == 0,
+                         "Installing required models marks models_ready without installing optional models");
+
+            // Verify converted BeatThis! & HTDemucs GGUFs load cleanly with exact metadata & derived tensors
+            {
+                stem::GgufWeightStore wbt;
+                wbt.load(test_models_dir / "beat-this-final0-f16.gguf", nullptr);
+                require_cond(wbt.get_str("general.architecture") == "stem.beat_this" &&
+                                 wbt.has_tensor("dsp.slaney_mel_fb") && wbt.has_tensor("rope.time_cos") &&
+                                 wbt.has_tensor("encoder.weight") && wbt.tensor("encoder.weight")->type == GGML_TYPE_F16,
+                             "BeatThis! native C++ GGUF conversion matches schema");
+
+                stem::GgufWeightStore wht;
+                wht.load(test_models_dir / "htdemucs-6s-f16.gguf", nullptr);
+                require_cond(wht.get_u32("htdemucs.segment_samples") == 343980u,
+                             "HTDemucs Fraction(39, 5) * 44100 converts accurately to 343980");
+                require_cond(wht.has_tensor("pos_emb_2d") && wht.has_tensor("pos_emb_1d") &&
+                                 wht.has_tensor("freq_emb.scaled") &&
+                                 wht.has_tensor("crosstransformer.layers.0.cross_attn.q_weight") &&
+                                 wht.has_tensor("crosstransformer.layers.0.cross_attn.kv_weight") &&
+                                 wht.has_tensor("decoder.0.conv_tr.weight.patch_mat"),
+                             "HTDemucs native C++ converter creates all split/transposed tensors");
+            }
+
+            // Install optional Stem Fission as Q8_0, then switch to Q4_0, then delete!
+            stem::install_catalog_models(st1, {{"fission_small", "q8_0"}}, nullptr, nullptr, true);
+            auto st2 = stem::inspect_model_setup(test_models_dir, py.executable_path, cat_path, false);
+            const auto* fs_q8 = st2.find_model("fission_small");
+            require_cond(fs_q8 && fs_q8->installed && fs_q8->installed_quant == "q8_0",
+                         "Stem Fission installed and detected as Q8_0");
+
+            stem::install_catalog_models(st2, {{"fission_small", "q4_0"}}, nullptr, nullptr, true);
+            auto st3 = stem::inspect_model_setup(test_models_dir, py.executable_path, cat_path, false);
+            const auto* fs_q4 = st3.find_model("fission_small");
+            require_cond(fs_q4 && fs_q4->installed && fs_q4->installed_quant == "q4_0",
+                         "Re-quantizing Stem Fission to Q4_0 succeeds and updates manifest");
+            require_cond(!std::filesystem::exists(test_models_dir / "stem-fission-v1-small-q8_0.gguf"),
+                         "Switching quant automatically removes stale Q8_0 file");
+
+            const uint64_t freed = stem::delete_catalog_model(test_models_dir, "fission_small", cat_path);
+            require_cond(freed > 0 && !std::filesystem::exists(test_models_dir / "stem-fission-v1-small-q4_0.gguf"),
+                         "delete_catalog_model removes GGUF file and reports freed bytes");
+            auto st4 = stem::inspect_model_setup(test_models_dir, py.executable_path, cat_path, false);
+            require_cond(st4.models_ready && st4.optional_installed_count == 0,
+                         "Deleting optional model keeps models_ready=true");
+
+            stem::delete_catalog_model(test_models_dir, "htdemucs", cat_path);
+            auto st5 = stem::inspect_model_setup(test_models_dir, py.executable_path, cat_path, false);
+            require_cond(!st5.models_ready && st5.required_installed_count == 1,
+                         "Deleting required model marks models_ready=false");
+
+            std::filesystem::remove_all(conv_tmp, ec);
+            std::cout << "  [CATALOG] Zero-NumPy Python unpack + C++ GGUF converters (BeatThis/HTDemucs/DeFormer/Fission Q8_0/Q4_0) + Delete lifecycle PASSED!\n";
         }
 
         std::cout << "[stem_test_core] ALL CORE VULKAN, STEM FISSION, BPM & HARMONY TESTS PASSED!\n";

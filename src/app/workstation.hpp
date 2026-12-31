@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace stem {
@@ -37,6 +38,13 @@ enum class SnapGridDiv : int {
     Beat        = 2,
     HalfBeat    = 3,
     QuarterBeat = 4,
+};
+
+enum class SettingsTab : int {
+    Models     = 0, // Setup & AI Models (prerequisites, required/optional models, quantize, download/delete)
+    Appearance = 1, // Studio Color Themes (18 dark & light themes with live hover preview)
+    Separation = 2, // Stem Separator Engine, overlap quality, auto-prune & DeFormer 12-stem mask
+    Studio     = 3, // Playback, timeline, guitar, export defaults & paths/diagnostics
 };
 
 struct WaveformEnvelope {
@@ -75,9 +83,16 @@ public:
     WorkstationUI& operator=(const WorkstationUI&) = delete;
 
     static void apply_stem_theme(DawThemeId id = DawThemeId::MidnightStudio, bool persist = false);
-    void        set_theme(DawThemeId id, bool persist = true) { apply_stem_theme(id, persist); }
-    void        open_theme_picker() { open_theme_picker_next_ = true; }
-    bool        is_theme_picker_open() const { return theme_picker_open_; }
+    void        set_theme(DawThemeId id, bool persist = true);
+    void        open_settings(SettingsTab tab = SettingsTab::Models);
+    void        close_settings();
+    bool        is_settings_open() const { return settings_open_ || (model_setup_checked_ && !model_setup_.models_ready); }
+    SettingsTab active_settings_tab() const { return settings_tab_; }
+    void        set_settings_tab(SettingsTab tab);
+
+    // Compatibility aliases routed straight to the unified Settings page
+    void        open_theme_picker() { open_settings(SettingsTab::Appearance); }
+    bool        is_theme_picker_open() const { return is_settings_open() && settings_tab_ == SettingsTab::Appearance; }
 
     void set_dialog_hooks(NativeDialogHooks hooks) { dialog_hooks_ = std::move(hooks); }
     void set_window_state_provider(std::function<AppWindowState()> provider) {
@@ -96,19 +111,20 @@ public:
     const std::filesystem::path& active_song_backup_dir() const { return active_backup_dir_; }
     void refresh_recent_song_backups();
     const std::vector<SongBackupSummary>& recent_song_backups() const { return recent_backups_; }
-    bool load_song_backup_dir(const std::filesystem::path& song_dir);
     void start_open_recent_backup_async(const std::filesystem::path& song_dir);
     void wait_for_song_backup_writer();
 
-    // First-run AI model check & automatic bootstrap via colocated `download_models.py`
+    // First-run prerequisite check & Setup / AI Model Manager screen
     bool check_and_bootstrap_models_on_startup(
         const std::filesystem::path& explicit_python     = {},
-        const std::filesystem::path& explicit_script     = {},
+        const std::filesystem::path& explicit_catalog    = {},
         bool                         allow_system_python = true);
-    void start_download_models_async(
-        const std::filesystem::path& explicit_python     = {},
-        const std::filesystem::path& explicit_script     = {},
-        bool                         allow_system_python = true);
+    void refresh_model_setup_status();
+    void open_setup_screen() { open_settings(SettingsTab::Models); }
+    void close_setup_screen() { close_settings(); }
+    bool is_setup_screen_open() const { return is_settings_open(); }
+    void start_install_models_async(const std::vector<ModelInstallRequest>& requests = {});
+    bool delete_installed_model(const std::string& model_id);
     const ModelSetupStatus& model_setup_status() const { return model_setup_; }
     const std::string&      model_setup_error() const { return model_setup_error_; }
 
@@ -167,6 +183,8 @@ public:
     StemProject&        project() { return project_; }
     CommandHistory&     history() { return history_; }
     const std::string&  status_message() const { return status_msg_; }
+    std::string         current_song_title() const;
+    std::string         window_title() const;
 
     void            select_stem(StemKind stem);
     void            set_timeline_tool(TimelineTool t) { timeline_tool_ = t; }
@@ -175,9 +193,11 @@ public:
     void            set_view_stage(WorkflowStage stage);
 
 private:
-    void poll_worker_and_queued_actions();
-    void ensure_pipeline_initialized_on_worker();
-    void record_worker_progress(const PipelineProgressUpdate& upd);
+    void           poll_worker_and_queued_actions();
+    PipelineConfig make_pipeline_config_snapshot() const;
+    void           ensure_pipeline_initialized_on_worker(const PipelineConfig& cfg);
+    void           reset_completed_worker_outputs_locked();
+    void           record_worker_progress(const PipelineProgressUpdate& upd);
     void rebuild_waveform_envelopes();
     void rebuild_stem_waveform_envelope(StemKind stem, double dirty_t0_sec = -1.0, double dirty_t1_sec = -1.0);
     void ensure_chords_synth_synced();
@@ -187,6 +207,27 @@ private:
     void render_top_toolbar();
     void render_live_progress_strip();
     void render_status_bar();
+    void render_settings_page();
+    void render_settings_sidebar(float side_w, float body_h);
+    void render_settings_models_tab(
+        bool                               models_downloading,
+        const std::string&                 active_mid,
+        const std::string&                 active_phase,
+        std::string&                       pending_delete_id,
+        std::vector<ModelInstallRequest>&  pending_install_reqs);
+    void render_settings_appearance_tab(std::optional<std::pair<DawThemeId, bool>>& deferred_theme_change);
+    void render_settings_separation_tab();
+    void render_settings_studio_tab();
+    void render_settings_footer(
+        float                              in_w,
+        float                              pad_x,
+        bool                               models_downloading,
+        bool                               other_busy,
+        const std::string&                 active_phase,
+        const std::string&                 dl_stage,
+        const std::string&                 dl_detail,
+        double                             dl_eta,
+        const std::vector<std::string>&    log_copy);
     void render_empty_landing();
     void render_beat_setup_stage();
     void render_studio_stage();
@@ -224,6 +265,7 @@ private:
     bool                  has_session_ = false;
     WorkflowStage         view_stage_  = WorkflowStage::Empty;
     std::filesystem::path current_project_path_;
+    std::string           loading_song_title_;
     CommandHistory        history_;
 
     // Visualization caches
@@ -285,13 +327,14 @@ private:
     bool           need_zoom_to_fit_        = true;
     bool           quit_requested_          = false;
 
-    // Color theme selector live-hover preview & cancel-on-dismiss state
-    bool           open_theme_picker_next_  = false;
-    bool           theme_picker_open_       = false;
-    DawThemeId     theme_picker_saved_id_   = DawThemeId::MidnightStudio;
-    bool           theme_picker_confirmed_  = false;
-    bool           hero_swatch_previewing_  = false;
-    DawThemeId     hero_swatch_saved_id_    = DawThemeId::MidnightStudio;
+    // Unified Settings page & live theme hover-preview state
+    void           cancel_theme_preview(bool suppress_until_mouse_moves = false);
+    bool           settings_open_              = false;
+    SettingsTab    settings_tab_               = SettingsTab::Models;
+    bool           theme_preview_active_       = false;
+    bool           theme_preview_suppressed_   = false;
+    ImVec2         theme_preview_suppress_mp_{};
+    DawThemeId     theme_preview_saved_id_     = DawThemeId::MidnightStudio;
 
     static constexpr float kStudioHeaderW = 264.0f;
     float                last_timeline_w_ = 900.0f; // Last visible timeline width for center/playhead-anchored zoom
@@ -326,6 +369,8 @@ private:
     int            separator_model_mode_       = 0; // 0=HTDemucs 6s, 1=Hybrid, 2=DeFormer 12s, 3=RoFormer, 4=RoFormer+HTDemucs, 5=Fission Small, 6=Fission Large, 7=Fission+HTDemucs
     int            separation_speed_mode_      = 1; // 0=Balanced (50%), 1=Fast (25%), 2=Turbo (12.5%)
     bool           fission_avail_probed_       = false;
+    bool           htdemucs_installed_         = true;
+    bool           deformer_installed_         = false;
     bool           roformer_installed_         = false;
     bool           fission_small_installed_    = false;
     bool           fission_large_installed_    = false;
@@ -468,12 +513,20 @@ private:
     bool                                   startup_restore_in_flight_ = false;
     std::filesystem::path                  completed_downloaded_models_dir_;
     std::vector<std::string>               model_dl_log_;
+    std::string                            active_model_dl_id_;
+    std::string                            active_model_dl_phase_;
+    double                                 active_model_dl_eta_ = -1.0;
     std::string                            worker_error_;
 
-    // First-run AI model check & automatic downloader state
-    ModelSetupStatus                      model_setup_;
-    bool                                  model_setup_checked_ = false;
-    std::string                           model_setup_error_;
+    // First-run prerequisites & AI Model Manager state
+    ModelSetupStatus                             model_setup_;
+    bool                                         model_setup_checked_        = false;
+    bool                                         setup_log_expanded_         = false;
+    std::unordered_map<std::string, std::string> model_selected_quant_;
+    std::filesystem::path                        setup_explicit_python_;
+    std::filesystem::path                        setup_explicit_catalog_;
+    bool                                         setup_allow_system_python_  = true;
+    std::string                                  model_setup_error_;
 
     struct QueuedExternalAction {
         std::filesystem::path path;

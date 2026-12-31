@@ -173,6 +173,7 @@ nlohmann::json serialize_project_json(const StemProject& proj, bool embed_stems,
         {"guitar_capo_fret", proj.ui.guitar_capo_fret},
         {"guitar_tuning", proj.ui.guitar_tuning},
         {"show_guitar_chords_track", proj.ui.show_guitar_chords_track},
+        {"metronome_count_in_bars", proj.ui.metronome_count_in_bars},
     };
 
     // Harmony (M2)
@@ -262,8 +263,9 @@ StemProject deserialize_project_json(const nlohmann::json& j) {
         proj.ui.view_stage             = static_cast<WorkflowStage>(std::clamp(u.value("view_stage", static_cast<int>(s.workflow_stage)), 0, 2));
         proj.ui.selected_stem          = static_cast<StemKind>(std::clamp(u.value("selected_stem", 2), 0, kNumStems - 1));
         proj.ui.playhead_sec           = std::max(0.0, u.value("playhead_sec", 0.0));
-        proj.ui.metronome_enabled      = u.value("metronome_enabled", false);
-        proj.ui.metronome_volume       = std::clamp(u.value("metronome_volume", 1.20f), 0.0f, 2.5f);
+        proj.ui.metronome_enabled        = u.value("metronome_enabled", false);
+        proj.ui.metronome_volume         = std::clamp(u.value("metronome_volume", 1.20f), 0.0f, 2.5f);
+        proj.ui.metronome_count_in_bars  = std::clamp(u.value("metronome_count_in_bars", s.master.count_in_bars), 0, 2);
         proj.ui.loop_enabled           = u.value("loop_enabled", false);
         proj.ui.loop_start_sec         = std::max(0.0, u.value("loop_start_sec", 0.0));
         proj.ui.loop_end_sec           = std::max(0.0, u.value("loop_end_sec", 4.0));
@@ -283,8 +285,8 @@ StemProject deserialize_project_json(const nlohmann::json& j) {
         proj.ui.separation_speed_mode  = std::clamp(u.value("separation_speed_mode", 1), 0, 2);
         proj.ui.auto_prune_silent      = u.value("auto_prune_silent", true);
         proj.ui.stem_decode_mask       = static_cast<uint16_t>(u.value("stem_decode_mask", static_cast<int>(kStemMaskDefault10)));
-        proj.ui.export_preset          = std::clamp(u.value("export_preset", static_cast<int>(ExportPreset::Karaoke)), 0, 7);
-        proj.ui.export_format          = std::clamp(u.value("export_format", static_cast<int>(ExportFormat::Wav24)), 0, 4);
+        proj.ui.export_preset          = std::clamp(u.value("export_preset", static_cast<int>(ExportPreset::CustomMix)), 0, 7);
+        proj.ui.export_format          = std::clamp(u.value("export_format", static_cast<int>(ExportFormat::Wav24)), 0, 6);
         proj.ui.export_include_silent  = u.value("export_include_silent", false);
         proj.ui.export_bake_fx         = u.value("export_bake_fx", true);
         proj.ui.save_embed_stems         = u.value("save_embed_stems", true);

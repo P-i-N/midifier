@@ -146,9 +146,15 @@ inline ImVec4 hover_shift(const ImVec4& c, bool is_light, float amount) {
     return lift(c, is_light ? -amount : amount);
 }
 
+// High-contrast foreground accent text on Light themes (deepens bright gold/green/cyan so contrast >= 4.5:1)
+inline ImVec4 legible_text(const DawThemePalette& th, const ImVec4& col) {
+    if (!th.is_light) return col;
+    return (luma(col) > 0.36f) ? mix_col(col, th.text_primary, 0.34f) : col;
+}
+
 // High-contrast gold text color for Capo / fret labels on Light themes
 inline ImVec4 legible_gold(const DawThemePalette& th) {
-    return th.is_light ? mix_col(th.warning_gold, th.text_primary, 0.34f) : th.warning_gold;
+    return legible_text(th, th.warning_gold);
 }
 
 } // namespace detail
@@ -216,7 +222,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::BitwigCarbon,
             "bitwig_carbon",
             "Bitwig Carbon",
-            "Matte studio carbon with signature burnt-orange accents",
+            "Matte carbon studio with burnt-orange accents",
             false,
             rgb(26, 26, 29),            // bg_root
             rgb(36, 36, 40),            // bg_panel
@@ -271,7 +277,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::AbletonDark,
             "ableton_dark",
             "Ableton Graphite",
-            "Neutral flat graphite with amber-gold & sky-cyan states",
+            "Flat graphite with amber-gold & sky-cyan",
             false,
             rgb(34, 35, 38),            // bg_root
             rgb(44, 46, 50),            // bg_panel
@@ -326,7 +332,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::NordicFrost,
             "nordic_frost",
             "Nordic Frost",
-            "Warm alabaster daylight desk with high-contrast studio ink",
+            "Warm alabaster desk with crisp studio ink",
             true,
             rgb(228, 232, 238),         // bg_root
             rgb(244, 246, 249),         // bg_panel
@@ -381,7 +387,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::SynthwaveNeon,
             "synthwave_neon",
             "Synthwave Neon",
-            "Midnight plum synth deck with electric cyan & magenta",
+            "Midnight plum deck with cyan & magenta",
             false,
             rgb(17, 13, 29),            // bg_root
             rgb(25, 20, 42),            // bg_panel
@@ -436,7 +442,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::TapeWarmth,
             "tape_warmth",
             "Tape Warmth",
-            "Analog charcoal console with vintage VU amber & sage",
+            "Analog charcoal console with VU amber & sage",
             false,
             rgb(23, 20, 17),            // bg_root
             rgb(33, 29, 24),            // bg_panel
@@ -491,7 +497,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::ImpulseTracker,
             "impulse_tracker",
             "Impulse Tracker",
-            "Classic IT 2.14 stone-taupe bevels, CRT black wells & phosphor green",
+            "Classic IT 2.14 bevels, CRT wells & phosphor",
             false,
             rgb(38, 35, 29),            // bg_root (deep warm IT taupe-slate)
             rgb(58, 53, 45),            // bg_panel (iconic IT stone-taupe panel)
@@ -546,7 +552,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::CatppuccinMocha,
             "catppuccin_mocha",
             "Catppuccin Mocha",
-            "Velvety mocha slate with sapphire blue, mauve & pastel mint",
+            "Velvety mocha slate with sapphire & mint",
             false,
             rgb(17, 17, 27),            // bg_root (Crust)
             rgb(30, 30, 46),            // bg_panel (Base)
@@ -601,7 +607,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::GruvboxDark,
             "gruvbox_dark",
             "Gruvbox Studio",
-            "Warm retro espresso dark with golden amber & aqua accents",
+            "Retro espresso dark with amber & aqua",
             false,
             rgb(29, 32, 33),            // bg_root (bg0_h)
             rgb(40, 40, 40),            // bg_panel (bg0)
@@ -656,7 +662,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::NordNight,
             "nord_night",
             "Arctic Nord",
-            "Polar blue-slate studio with frost cyan & aurora green",
+            "Polar blue-slate with frost cyan & aurora",
             false,
             rgb(31, 36, 45),            // bg_root
             rgb(46, 52, 64),            // bg_panel (Nord0)
@@ -711,7 +717,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::ObsidianOLED,
             "oled_black",
             "OLED Pitch Black",
-            "True pure-black OLED mastering console with emerald & cyan",
+            "Pure-black OLED console with emerald & cyan",
             false,
             rgb(0, 0, 0),               // bg_root (True OLED Black)
             rgb(10, 12, 16),            // bg_panel
@@ -766,7 +772,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::AbletonLight,
             "ableton_light",
             "Ableton Silver",
-            "Matte neutral silver-grey daylight desk with warm amber & blue",
+            "Matte silver-grey desk with warm amber & blue",
             true,
             rgb(198, 202, 208),         // bg_root
             rgb(219, 222, 227),         // bg_panel
@@ -821,7 +827,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::CatppuccinLatte,
             "catppuccin_latte",
             "Catppuccin Latte",
-            "Silky lavender-cream light studio with sapphire & mauve",
+            "Lavender-cream studio with sapphire & mauve",
             true,
             rgb(220, 224, 232),         // bg_root (Crust)
             rgb(239, 241, 245),         // bg_panel (Base)
@@ -876,7 +882,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::SolarizedLight,
             "solarized_light",
             "Solarized Daylight",
-            "Warm parchment cream desk with solarized blue & cyan-teal",
+            "Warm parchment desk with blue & cyan-teal",
             true,
             rgb(226, 219, 196),         // bg_root
             rgb(238, 232, 213),         // bg_panel (Base2)
@@ -931,7 +937,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::PaperStudio,
             "paper_studio",
             "Paper Studio",
-            "Crisp architectural warm white with Braun vermilion & emerald",
+            "Warm architectural white with vermilion ink",
             true,
             rgb(230, 228, 222),         // bg_root
             rgb(245, 244, 240),         // bg_panel
@@ -986,7 +992,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::RosePineDawn,
             "rose_pine_dawn",
             "Rose Pine Dawn",
-            "Warm blush-ivory daylight palette with dusty rose & pine teal",
+            "Blush-ivory daylight with dusty rose & pine",
             true,
             rgb(235, 226, 218),         // bg_root
             rgb(250, 244, 237),         // bg_panel (Base)
@@ -1041,7 +1047,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::GruvboxLight,
             "gruvbox_light",
             "Gruvbox Paper",
-            "Vintage cream-sand paper desk with terracotta & deep teal",
+            "Vintage cream paper with terracotta & teal",
             true,
             rgb(224, 210, 172),         // bg_root
             rgb(242, 229, 188),         // bg_panel (bg0_s)
@@ -1096,7 +1102,7 @@ inline const std::array<DawThemePalette, kNumDawThemes>& daw_theme_catalog() {
             DawThemeId::MintStudio,
             "mint_studio",
             "Mint Daylight",
-            "Airy sage-white studio with crisp emerald-teal & coral",
+            "Airy sage-white studio with emerald & coral",
             true,
             rgb(218, 232, 226),         // bg_root
             rgb(239, 247, 243),         // bg_panel

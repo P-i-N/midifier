@@ -105,6 +105,7 @@ add_library(stem_core STATIC
     src/core/pipeline.cpp
     src/core/project.cpp
     src/core/youtube_dl.cpp
+    src/core/model_converter.cpp
     src/core/model_setup.cpp
 )
 
@@ -165,9 +166,9 @@ if(STEM_BUILD_CLI)
     target_link_libraries(stem-cli PRIVATE stem_core)
     add_custom_command(TARGET stem-cli POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/download_models.py"
-            "$<TARGET_FILE_DIR:stem-cli>/download_models.py"
-        COMMENT "Copying download_models.py next to stem-cli binary"
+            "${CMAKE_CURRENT_SOURCE_DIR}/models_catalog.json"
+            "$<TARGET_FILE_DIR:stem-cli>/models_catalog.json"
+        COMMENT "Copying models_catalog.json next to stem-cli binary"
     )
 endif()
 
@@ -252,9 +253,9 @@ if(STEM_BUILD_GUI)
     target_link_libraries(stem PRIVATE stem_app)
     add_custom_command(TARGET stem POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/download_models.py"
-            "$<TARGET_FILE_DIR:stem>/download_models.py"
-        COMMENT "Copying download_models.py next to stem binary"
+            "${CMAKE_CURRENT_SOURCE_DIR}/models_catalog.json"
+            "$<TARGET_FILE_DIR:stem>/models_catalog.json"
+        COMMENT "Copying models_catalog.json next to stem binary"
     )
 endif()
 
@@ -272,6 +273,12 @@ if(STEM_BUILD_TESTS)
 
     add_executable(stem_test_studio tests/cpp/test_phase3.cpp)
     target_link_libraries(stem_test_studio PRIVATE stem_app)
+    add_custom_command(TARGET stem_test_studio POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/models_catalog.json"
+            "$<TARGET_FILE_DIR:stem_test_studio>/models_catalog.json"
+        COMMENT "Copying models_catalog.json next to stem_test_studio binary"
+    )
     add_test(
         NAME stem_studio_workstation_suite
         COMMAND stem_test_studio
