@@ -4,7 +4,7 @@
 
 Built in pure C++20 (`ggml-vulkan`, SDL3, Dear ImGui, Signalsmith Stretch) — fast, offline, cross-platform (Linux & Windows x64), and zero Python required at runtime.
 
-![Stem Studio — Chords, Guitar Track & Mixer](docs/screenshots/02_studio_chords_scale.png)
+![Stem Studio — Stems, Chords, Guitar Track & Mixer](docs/screenshots/02_studio_stems_chords.png)
 
 ---
 
@@ -20,17 +20,21 @@ Built in pure C++20 (`ggml-vulkan`, SDL3, Dear ImGui, Signalsmith Stretch) — f
 
 ## Screenshots
 
-| Welcome & YouTube Download | Stage 1 — Beat Pivots & Tempo Warp |
+| Welcome, YouTube Download & 18 Themes | Stage 1 — Beat Pivots & Tempo Warp |
 | :---: | :---: |
 | ![Welcome](docs/screenshots/00_welcome_landing.png) | ![Beat & Warp](docs/screenshots/01_stage1_beat_warp.png) |
 
-| Export Modal (MP3 / WAV / FLAC & Chords) | Studio Mixer, Chords & Guitar Capo |
+| Live Stem & Chord Streaming | Export Modal (MP3 / WAV / FLAC & Chords) |
 | :---: | :---: |
-| ![Export](docs/screenshots/05_studio_export.png) | ![Studio](docs/screenshots/02_studio_chords_scale.png) |
+| ![Live Extraction](docs/screenshots/04_live_stem_extract.png) | ![Export](docs/screenshots/03_studio_export_modal.png) |
 
-| Impulse Tracker Theme | Nordic Frost (Light Theme) |
+| On-Demand Single-Stem Extraction | Impulse Tracker Theme |
 | :---: | :---: |
-| ![Impulse Tracker](docs/screenshots/06_theme_impulse_tracker.png) | ![Nordic Frost](docs/screenshots/07_theme_nordic_frost.png) |
+| ![All Stems](docs/screenshots/05_studio_all_extract.png) | ![Impulse Tracker](docs/screenshots/06_theme_impulse_tracker.png) |
+
+| Paper Studio (Light Theme) | Studio Mixer, Chords & Guitar Track |
+| :---: | :---: |
+| ![Paper Studio](docs/screenshots/07_theme_paper_studio.png) | ![Studio](docs/screenshots/02_studio_stems_chords.png) |
 
 ---
 

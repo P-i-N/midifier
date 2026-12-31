@@ -752,11 +752,11 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
                     ui.render_frame();
                     ImGui::Render();
                     ++live_sep_ticks;
-                    // Capture mid-flight once live chords + partial waveforms have started filling in
+                    // Capture mid-flight once ~25-40% of stems + live chords have streamed in
                     if (!captured_live_stems && ui.is_busy() &&
                         ui.project().session.harmony.analyzed &&
-                        ui.project().session.harmony.chords.size() >= 6 &&
-                        live_sep_ticks >= 4) {
+                        ui.project().session.harmony.chords.size() >= 16 &&
+                        live_sep_ticks >= 14) {
                         render_to_png(opt.capture_screenshots_dir / "16_live_stem_extract.png", 2);
                         captured_live_stems = true;
                     }
@@ -765,17 +765,40 @@ int run_offscreen_screenshot_capture(const GuiCliOptions& opt) {
                 ui.wait_for_worker();
             }
 
+            // Pump 2 frames so any post-load `need_zoom_to_fit_` settles before scrolling to the chorus
+            for (int pf = 0; pf < 2; ++pf) {
+                ImGui_ImplVulkan_NewFrame();
+                ImGuiIO& cur_io = ImGui::GetIO();
+                cur_io.DisplaySize = ImVec2(static_cast<float>(kWidth), static_cast<float>(kHeight));
+                cur_io.DeltaTime   = 1.0f / 60.0f;
+                ImGui::NewFrame();
+                ui.render_frame();
+                ImGui::Render();
+            }
+
             auto& proj = ui.project();
             const double dur = std::max(2.0, proj.session.active_duration_sec());
-            proj.ui.loop_enabled   = true;
-            proj.ui.loop_start_sec = std::min(dur * 0.20, 4.0);
-            proj.ui.loop_end_sec   = std::min(dur * 0.65, proj.ui.loop_start_sec + 8.0);
+            // Center Studio screenshots on an energetic full-band region (past quiet intros)
+            const double focus_t = (dur > 40.0) ? std::clamp(dur * 0.28, 12.0, dur - 20.0)
+                                                : std::min(dur * 0.20, 4.0);
+            proj.ui.timeline_px_per_sec = 62.0f;
+            proj.ui.timeline_scroll_s   = static_cast<float>(std::max(0.0, focus_t - 4.0));
+            ui.set_timeline_scroll(proj.ui.timeline_scroll_s);
+            proj.ui.loop_enabled    = true;
+            proj.ui.loop_start_sec  = focus_t;
+            proj.ui.loop_end_sec    = std::min(dur - 0.5, focus_t + 8.0);
             audio.set_loop(true, proj.ui.loop_start_sec, proj.ui.loop_end_sec);
-            audio.seek_seconds(std::min(dur * 0.35, proj.ui.loop_start_sec + 2.2));
-            proj.session.stem_duck_regions[static_cast<size_t>(stem::StemKind::Vocals)].push_back(
-                stem::DuckRegion{proj.ui.loop_start_sec + 0.5, std::min(dur - 0.2, proj.ui.loop_start_sec + 2.5), -18.0f, 35.0f});
+            audio.seek_seconds(std::min(dur - 0.2, focus_t + 2.5));
+            // Place a subtle demonstration duck region on a non-empty harmonic or vocal stem
+            stem::StemKind duck_stem = stem::StemKind::Vocals;
+            if (proj.session.stem_rms_db[static_cast<size_t>(duck_stem)] < -32.0f &&
+                proj.session.stem_rms_db[static_cast<size_t>(stem::StemKind::EGuitar)] > -30.0f) {
+                duck_stem = stem::StemKind::EGuitar;
+            }
+            proj.session.stem_duck_regions[static_cast<size_t>(duck_stem)].push_back(
+                stem::DuckRegion{focus_t + 0.5, std::min(dur - 0.2, focus_t + 2.8), -18.0f, 35.0f});
 
-            ui.select_stem(stem::StemKind::Vocals);
+            ui.select_stem(duck_stem);
             render_to_png(opt.capture_screenshots_dir / "02_studio_stems_chords.png", 4);
 
             ui.open_export_modal();
